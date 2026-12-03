@@ -100,14 +100,27 @@ pub fn behavior_tick(
     // targets by id, never by name: keyed by name alone, every such orbit
     // circled the origin and every such look-at did nothing. Entities with
     // no behaviors are targets too — the lantern a moon orbits — so the
-    // second query covers them.
+    // second query covers them. Two entities can carry one id: a load keeps
+    // Gen's camera and default lights, whose ids (2, 3) a loaded document's
+    // entities may also have. Of those this frame, the one the registry
+    // holds the id for wins (the load registers the document's entity
+    // last); if it holds none of them — it dropped the id when the kept
+    // light was replaced, or the id's new entity is not spawned yet — the
+    // last one seen does, as when ids were keyed by tag alone.
     let mut center_positions: HashMap<String, Vec3> = HashMap::new();
+    let mut by_id: HashMap<u64, (Entity, Vec3)> = HashMap::new();
     let mut note = |entity: Entity, tag: Option<&GenEntity>, at: Vec3| {
         if let Some(name) = registry.get_name(entity) {
             center_positions.insert(name.to_string(), at);
         }
         if let Some(tag) = tag {
-            center_positions.insert(super::compat::id_key(tag.world_id.0), at);
+            let held = registry.get_entity_by_id(&tag.world_id);
+            match by_id.get(&tag.world_id.0) {
+                Some((seen, _)) if held == Some(*seen) => {}
+                _ => {
+                    by_id.insert(tag.world_id.0, (entity, at));
+                }
+            }
         }
     };
     for (entity, transform, _, tag) in query.iter() {
@@ -115,6 +128,9 @@ pub fn behavior_tick(
     }
     for (entity, transform, tag) in targets.iter() {
         note(entity, Some(tag), transform.translation);
+    }
+    for (id, (_, at)) in by_id {
+        center_positions.insert(super::compat::id_key(id), at);
     }
 
     for (_entity, mut transform, behaviors, _) in query.iter_mut() {
@@ -1077,6 +1093,55 @@ mod tests {
             &mut transform,
         );
         near(transform.translation, Vec3::new(3.0, 0.0, 1.0));
+    }
+
+    /// An id the registry gives to an entity not in this frame yet — a
+    /// delete and a spawn under the same id, the new one reserved and not
+    /// spawned — still resolves to the entity that carries it now.
+    #[test]
+    fn an_id_whose_registered_entity_is_not_here_yet_resolves_to_the_one_that_is() {
+        use super::super::registry::GenEntityType;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<NameRegistry>()
+            .init_resource::<BehaviorState>()
+            .add_systems(Update, behavior_tick);
+        let id = localgpt_world_types::EntityId(5);
+        app.world_mut().spawn((
+            Transform::from_xyz(10.0, 0.0, 0.0),
+            GenEntity {
+                entity_type: GenEntityType::Primitive,
+                world_id: id,
+            },
+        ));
+        let reserved = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<NameRegistry>()
+            .insert_with_id("rock".into(), reserved, id);
+        let orbit = BehaviorDef::Orbit {
+            center: Some(super::super::compat::id_key(5)),
+            center_point: None,
+            radius: 1.0,
+            speed: 30.0,
+            axis: [0.0, 1.0, 0.0],
+            phase: 0.0,
+            tilt: 0.0,
+        };
+        let moth = app
+            .world_mut()
+            .spawn((
+                Transform::IDENTITY,
+                EntityBehaviors {
+                    behaviors: vec![instance(orbit, Transform::IDENTITY)],
+                },
+            ))
+            .id();
+        app.update();
+        let at = app.world().get::<Transform>(moth).unwrap().translation;
+        assert!(
+            (at.distance(Vec3::new(10.0, 0.0, 0.0)) - 1.0).abs() < 1e-3,
+            "the moth circles the rock, not the origin: {at}"
+        );
     }
 
     #[test]
