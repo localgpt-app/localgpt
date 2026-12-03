@@ -749,17 +749,24 @@ fn process_gen_commands(
                         || cmd.scale.is_some())
                 {
                     let new_transform = params.transforms.get(entity).copied().unwrap_or_default();
-                    // Update the behaviors' authored transform
+                    // Update the behaviors' authored transform from the
+                    // edit itself: the new transform is a deferred insert,
+                    // so the query still holds the pose the last tick left.
                     if let Ok(mut behaviors) = params.behaviors_query.get_mut(entity) {
                         for bi in &mut behaviors.behaviors {
-                            if cmd.position.is_some() {
-                                bi.base_position = new_transform.translation;
+                            if let Some(p) = cmd.position {
+                                bi.base_position = Vec3::from_array(p);
                             }
-                            if cmd.rotation_degrees.is_some() {
-                                bi.base_rotation = new_transform.rotation;
+                            if let Some(r) = cmd.rotation_degrees {
+                                bi.base_rotation = Quat::from_euler(
+                                    EulerRot::XYZ,
+                                    r[0].to_radians(),
+                                    r[1].to_radians(),
+                                    r[2].to_radians(),
+                                );
                             }
-                            if cmd.scale.is_some() {
-                                bi.base_scale = new_transform.scale;
+                            if let Some(s) = cmd.scale {
+                                bi.base_scale = Vec3::from_array(s);
                             }
                         }
                     }
@@ -8672,6 +8679,167 @@ mod tests {
             !engine.emitter_names.contains("drums"),
             "its sound went with it"
         );
+    }
+
+    /// The first behavior's authored transform: what every frame starts from.
+    fn behavior_base(app: &App, entity: Entity) -> (Vec3, Quat, Vec3) {
+        let behaviors = app.world().get::<EntityBehaviors>(entity).unwrap();
+        let first = &behaviors.behaviors[0];
+        (first.base_position, first.base_rotation, first.base_scale)
+    }
+
+    fn entity_named(app: &App, name: &str) -> Entity {
+        app.world()
+            .resource::<NameRegistry>()
+            .get_entity(name)
+            .unwrap()
+    }
+
+    /// Editing an entity whose behaviors are animating it edits what they
+    /// start from: the new values, with what the edit left alone kept as
+    /// the behaviors already started from, not the pose a tick left.
+    #[test]
+    fn modifying_an_animated_entity_moves_its_behaviors_base() {
+        let workspace = std::env::temp_dir().join(format!("gen-modify-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        link.send(
+            &mut app,
+            GenCommand::SpawnPrimitive(
+                serde_json::from_value(serde_json::json!({
+                    "name": "buoy", "shape": "Cuboid", "position": [1.0, 0.0, 0.0],
+                }))
+                .unwrap(),
+            ),
+        );
+        let resp = link.send(
+            &mut app,
+            GenCommand::AddBehavior(AddBehaviorCmd {
+                entity: "buoy".into(),
+                behavior_id: None,
+                behavior: BehaviorDef::Bob {
+                    axis: [0.0, 1.0, 0.0],
+                    amplitude: 0.5,
+                    frequency: 1.0,
+                    phase: 0.0,
+                },
+            }),
+        );
+        assert!(
+            matches!(resp, GenResponse::BehaviorAdded { .. }),
+            "{resp:?}"
+        );
+        let buoy = entity_named(&app, "buoy");
+        // Where a tick left it: up its bob and, for the test, turned.
+        *app.world_mut().get_mut::<Transform>(buoy).unwrap() =
+            Transform::from_xyz(1.0, 0.4, 0.0).with_rotation(Quat::from_rotation_y(1.0));
+
+        let mut cmd = modify_cmd("buoy");
+        cmd.position = Some([4.0, 0.0, -2.0]);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+
+        let (position, rotation, scale) = behavior_base(&app, buoy);
+        assert_eq!(position, Vec3::new(4.0, 0.0, -2.0), "the edit is the base");
+        assert_eq!(rotation, Quat::IDENTITY, "the authored rotation is kept");
+        assert_eq!(scale, Vec3::ONE);
+
+        // A turn and a size: the bases are what the command set the
+        // transform to, and the position it left alone stays the base.
+        *app.world_mut().get_mut::<Transform>(buoy).unwrap() =
+            Transform::from_xyz(4.0, 0.3, -2.0).with_scale(Vec3::splat(0.7));
+        let mut cmd = modify_cmd("buoy");
+        cmd.rotation_degrees = Some([10.0, 90.0, -20.0]);
+        cmd.scale = Some([2.0, 1.0, 3.0]);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        let set = *app.world().get::<Transform>(buoy).unwrap();
+        let (position, rotation, scale) = behavior_base(&app, buoy);
+        assert_eq!(position, Vec3::new(4.0, 0.0, -2.0), "not the bob's height");
+        assert_eq!(rotation, set.rotation, "the rotation the command set");
+        assert!(
+            rotation.abs_diff_eq(
+                Quat::from_euler(
+                    EulerRot::XYZ,
+                    10f32.to_radians(),
+                    90f32.to_radians(),
+                    -20f32.to_radians()
+                ),
+                1e-6
+            ),
+            "{rotation}"
+        );
+        assert_eq!(scale, Vec3::new(2.0, 1.0, 3.0));
+        assert_eq!(scale, set.scale);
+
+        // And the next ticks pose it about the edit.
+        app.add_systems(Update, behaviors::behavior_tick);
+        for _ in 0..3 {
+            app.update();
+        }
+        let at = app.world().get::<Transform>(buoy).unwrap().translation;
+        assert!(
+            at.xz() == Vec2::new(4.0, -2.0) && at.y.abs() <= 0.5,
+            "bobbing about the edit, not undone: {at}"
+        );
+    }
+
+    /// Committed ops into a [`command_app`], applied by the live canvas's
+    /// applier, the way the canvas and a session apply them.
+    #[derive(Resource, Default)]
+    struct Ops {
+        ops: Vec<wt::EditOp>,
+    }
+
+    fn apply_ops(mut ops: ResMut<Ops>, mut applier: super::super::ops_apply::OpsApplier) {
+        let list = std::mem::take(&mut ops.ops);
+        applier.apply_ops(&list);
+    }
+
+    fn world_entity(value: serde_json::Value) -> wt::WorldEntity {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// A patch that replaces an animated entity's behaviors, and moves
+    /// nothing, keeps the authored transform they start from.
+    #[test]
+    fn replacing_an_animated_entitys_behaviors_keeps_its_authored_transform() {
+        let workspace = std::env::temp_dir().join(format!("gen-rebehave-{}", std::process::id()));
+        let (mut app, _link) = command_app(&workspace);
+        app.init_resource::<Ops>().add_systems(Update, apply_ops);
+        app.world_mut().resource_mut::<Ops>().ops = vec![wt::EditOp::SpawnEntity {
+            entity: world_entity(serde_json::json!({
+                "id": 7, "name": "buoy", "transform": {"position": [1.0, 0.0, 0.0]},
+                "behaviors": [{"Bob": {"axis": [0.0, 1.0, 0.0], "amplitude": 0.5, "frequency": 1.0}}]
+            })),
+        }];
+        app.update();
+        app.update();
+        let buoy = entity_named(&app, "buoy");
+        assert_eq!(behavior_base(&app, buoy).0, Vec3::new(1.0, 0.0, 0.0));
+        // Where a tick left it.
+        *app.world_mut().get_mut::<Transform>(buoy).unwrap() =
+            Transform::from_xyz(1.0, 0.4, 0.0).with_rotation(Quat::from_rotation_y(1.0));
+
+        let patch = wt::EntityPatch {
+            behaviors: Some(vec![
+                serde_json::from_value(
+                    serde_json::json!({"Spin": {"axis": [0.0, 1.0, 0.0], "speed": 30.0}}),
+                )
+                .unwrap(),
+            ]),
+            ..Default::default()
+        };
+        app.world_mut().resource_mut::<Ops>().ops = vec![wt::EditOp::ModifyEntity {
+            id: wt::EntityId(7),
+            patch,
+        }];
+        app.update();
+        let (position, rotation, scale) = behavior_base(&app, buoy);
+        assert_eq!(position, Vec3::new(1.0, 0.0, 0.0), "not the bob's crest");
+        assert_eq!(rotation, Quat::IDENTITY);
+        assert_eq!(scale, Vec3::ONE);
     }
 
     /// A child spawned in the same frame as its parent keeps its offset from

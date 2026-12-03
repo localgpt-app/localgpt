@@ -339,11 +339,23 @@ impl OpsApplier<'_, '_> {
         }
 
         if let Some(defs) = &patch.behaviors {
-            let base = self
+            // The authored transform: what the behaviors it had start from,
+            // since its transform now is mid-animation (a transform in this
+            // patch already set both), else where it stands.
+            let mut base = self
                 .transforms
                 .get(bevy_entity)
                 .copied()
                 .unwrap_or_default();
+            if let Ok(had) = self.behaviors_query.get(bevy_entity)
+                && let Some(first) = had.behaviors.first()
+            {
+                base = Transform {
+                    translation: first.base_position,
+                    rotation: first.base_rotation,
+                    scale: first.base_scale,
+                };
+            }
             let mut instances = Vec::with_capacity(defs.len());
             for def in defs {
                 instances.push(BehaviorInstance {
