@@ -5391,8 +5391,24 @@ fn modify_entity(
         };
         Some((entity, old, new))
     });
+    // The same parent, or none before and after, is no change of
+    // frame: a round trip through it could only blur a transform.
+    let change = reframe
+        .filter(|(_, old, new)| old != new)
+        .map(|(_, old, new)| {
+            let frame = |parent: Option<Entity>| {
+                parent
+                    .and_then(|e| params.globals.get(e).ok().copied())
+                    .unwrap_or(GlobalTransform::IDENTITY)
+            };
+            ParentChange {
+                old: frame(old),
+                new: frame(new),
+            }
+        });
     let resp = handle_modify_entity(
         cmd.clone(),
+        change.as_ref(),
         commands,
         &params.registry,
         &mut params.materials,
@@ -5400,34 +5416,27 @@ fn modify_entity(
         &params.transforms,
         &params.authored,
     );
-    // Reparented in place: keep where the behaviors' authored
-    // pose is in the world, as the reparent keeps the entity's,
-    // so they animate about it in the new parent's frame.
+    // The parent a later edit of this entity in this frame reframes from.
     if let GenResponse::Modified { .. } = &resp
         && let Some((entity, _, new)) = reframe
     {
         pending_parents.insert(entity, new);
     }
-    // The same parent, or none before and after, is no change of
-    // frame: a round trip through it could only blur the base.
+    // Reparented: keep where the behaviors' authored pose is in the
+    // world, as the entity's transform keeps its place, so they animate
+    // about it in the new parent's frame.
     if let GenResponse::Modified { .. } = &resp
-        && let Some((entity, old, new)) = reframe
-        && old != new
+        && let Some((entity, _, _)) = reframe
+        && let Some(change) = &change
         && let Ok(mut behaviors) = params.behaviors_query.get_mut(entity)
     {
-        let frame = |parent: Option<Entity>| {
-            parent
-                .and_then(|e| params.globals.get(e).ok().copied())
-                .unwrap_or(GlobalTransform::IDENTITY)
-        };
-        let (old, new) = (frame(old), frame(new));
         for bi in &mut behaviors.behaviors {
             let base = Transform {
                 translation: bi.base_position,
                 rotation: bi.base_rotation,
                 scale: bi.base_scale,
             };
-            let moved = old.mul_transform(base).reparented_to(&new);
+            let moved = change.carry(base);
             bi.base_position = moved.translation;
             bi.base_rotation = moved.rotation;
             bi.base_scale = moved.scale;
@@ -5508,8 +5517,29 @@ fn modify_entity(
     (resp, record)
 }
 
+/// A parent edit that changes the parent: the old and the new parent's
+/// global transforms (identity for none), read before the edit applies.
+struct ParentChange {
+    old: GlobalTransform,
+    new: GlobalTransform,
+}
+
+impl ParentChange {
+    /// A transform local to the old parent, as the same place in the world
+    /// local to the new one.
+    fn carry(&self, local: Transform) -> Transform {
+        self.old.mul_transform(local).reparented_to(&self.new)
+    }
+}
+
+/// Apply an edit to the scene and the entity's record. With a parent
+/// change, the edit's position, rotation and scale are local to the new
+/// parent, as a spawn's and the saved record's are; what it leaves alone
+/// keeps its place in the world.
+#[allow(clippy::too_many_arguments)]
 fn handle_modify_entity(
     cmd: ModifyEntityCmd,
+    change: Option<&ParentChange>,
     commands: &mut Commands,
     registry: &NameRegistry,
     materials: &mut ResMut<Assets<StandardMaterial>>,
@@ -5531,8 +5561,13 @@ fn handle_modify_entity(
     let mut entity_commands = commands.entity(entity);
 
     // Update transform
-    if cmd.position.is_some() || cmd.rotation_degrees.is_some() || cmd.scale.is_some() {
+    if cmd.position.is_some()
+        || cmd.rotation_degrees.is_some()
+        || cmd.scale.is_some()
+        || change.is_some()
+    {
         let current = transforms.get(entity).copied().unwrap_or_default();
+        let current = change.map_or(current, |change| change.carry(current));
         let new_transform = Transform {
             translation: cmd
                 .position
@@ -5608,16 +5643,18 @@ fn handle_modify_entity(
         });
     }
 
-    // Update parent
+    // Update parent. The transform above is already local to it: a
+    // reparent in place would recompute it from the stale global one and
+    // drop the edit.
     if let Some(parent_opt) = &cmd.parent {
         match parent_opt {
             Some(parent_name) => {
                 if let Some(parent_entity) = registry.get_entity(parent_name) {
-                    commands.entity(entity).set_parent_in_place(parent_entity);
+                    commands.entity(entity).insert(ChildOf(parent_entity));
                 }
             }
             None => {
-                commands.entity(entity).remove_parent_in_place();
+                commands.entity(entity).remove::<ChildOf>();
             }
         }
     }
@@ -9172,6 +9209,102 @@ mod tests {
             position.abs_diff_eq(Vec3::new(-7.0, 0.0, 1.0), 1e-5),
             "in the dock's frame: {position}"
         );
+    }
+
+    /// A Gen app with a turned, scaled `dock` at x = 10 and a still root
+    /// `boat` at x = 2, its globals propagated.
+    fn turned_dock_and_boat(name: &str) -> (App, CommandLink) {
+        let workspace = std::env::temp_dir().join(format!("gen-{name}-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        app.add_plugins(bevy::transform::TransformPlugin);
+        for spawn in [
+            serde_json::json!({
+                "name": "dock", "shape": "Cuboid", "position": [10.0, 0.0, 0.0],
+                "rotation_degrees": [0.0, 90.0, 0.0], "scale": [2.0, 2.0, 2.0],
+            }),
+            serde_json::json!({"name": "boat", "shape": "Cuboid", "position": [2.0, 0.0, 0.0]}),
+        ] {
+            let resp = link.send(
+                &mut app,
+                GenCommand::SpawnPrimitive(serde_json::from_value(spawn).unwrap()),
+            );
+            assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        }
+        app.update();
+        (app, link)
+    }
+
+    /// An edit that sets a position and a new parent together puts the
+    /// entity at that position in the new parent's frame, as a spawn and
+    /// the saved record read it; what the edit leaves alone keeps its
+    /// place in the world. Through either tool.
+    #[test]
+    fn a_position_and_a_parent_in_one_edit_place_it_in_the_new_frame() {
+        for batch in [false, true] {
+            let (mut app, mut link) = turned_dock_and_boat("move-reparent");
+            let (dock, boat) = (entity_named(&app, "dock"), entity_named(&app, "boat"));
+            let dock_global = *app.world().get::<GlobalTransform>(dock).unwrap();
+
+            let mut cmd = modify_cmd("boat");
+            cmd.parent = Some(Some("dock".into()));
+            cmd.position = Some([1.0, 0.5, 0.0]);
+            let resp = if batch {
+                link.send(&mut app, modify_batch(vec![cmd]))
+            } else {
+                link.send(&mut app, GenCommand::ModifyEntity(cmd))
+            };
+            assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+            app.update();
+            assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), dock);
+            let local = *app.world().get::<Transform>(boat).unwrap();
+            assert!(
+                local
+                    .translation
+                    .abs_diff_eq(Vec3::new(1.0, 0.5, 0.0), 1e-5),
+                "batch {batch}: the edit's position, in the dock's frame: {}",
+                local.translation
+            );
+            // The rotation and scale it left alone keep the world's: none.
+            let kept = GlobalTransform::IDENTITY.reparented_to(&dock_global);
+            assert!(local.rotation.abs_diff_eq(kept.rotation, 1e-5), "{local:?}");
+            assert!(local.scale.abs_diff_eq(kept.scale, 1e-5), "{local:?}");
+            let global = app.world().get::<GlobalTransform>(boat).unwrap();
+            assert!(
+                global
+                    .translation()
+                    .abs_diff_eq(dock_global.transform_point(Vec3::new(1.0, 0.5, 0.0)), 1e-4),
+                "{}",
+                global.translation()
+            );
+
+            // A turn and a way out of the dock: the turn is the world's
+            // now, and the position it left alone stays where it is.
+            let before = app
+                .world()
+                .get::<GlobalTransform>(boat)
+                .unwrap()
+                .translation();
+            let mut cmd = modify_cmd("boat");
+            cmd.parent = Some(None);
+            cmd.rotation_degrees = Some([0.0, 45.0, 0.0]);
+            let resp = if batch {
+                link.send(&mut app, modify_batch(vec![cmd]))
+            } else {
+                link.send(&mut app, GenCommand::ModifyEntity(cmd))
+            };
+            assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+            app.update();
+            assert!(app.world().get::<ChildOf>(boat).is_none());
+            let local = *app.world().get::<Transform>(boat).unwrap();
+            assert!(
+                local
+                    .rotation
+                    .abs_diff_eq(Quat::from_rotation_y(45f32.to_radians()), 1e-5),
+                "batch {batch}: {local:?}"
+            );
+            assert!(local.translation.abs_diff_eq(before, 1e-4), "{local:?}");
+            assert!(local.scale.abs_diff_eq(Vec3::ONE, 1e-5), "{local:?}");
+        }
     }
 
     /// Committed ops into a [`command_app`], applied by the live canvas's
