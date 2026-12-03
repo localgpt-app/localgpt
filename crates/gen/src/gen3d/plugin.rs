@@ -748,7 +748,6 @@ fn process_gen_commands(
                         || cmd.rotation_degrees.is_some()
                         || cmd.scale.is_some())
                 {
-                    let new_transform = params.transforms.get(entity).copied().unwrap_or_default();
                     // Update the behaviors' authored transform from the
                     // edit itself: the new transform is a deferred insert,
                     // so the query still holds the pose the last tick left.
@@ -770,8 +769,9 @@ fn process_gen_commands(
                             }
                         }
                     }
-                    // Update NPC wander center / patrol waypoints
-                    if cmd.position.is_some()
+                    // Update NPC wander center / patrol waypoints, the
+                    // center from the edit, not the pose the walk left.
+                    if let Some(new_pos) = cmd.position
                         && let Ok(mut npc_beh) = params.npc_behaviors.get_mut(entity)
                     {
                         match npc_beh.as_mut() {
@@ -780,7 +780,7 @@ fn process_gen_commands(
                                 target_position,
                                 ..
                             } => {
-                                *spawn_position = new_transform.translation;
+                                *spawn_position = Vec3::from_array(new_pos);
                                 *target_position = None; // reset target
                             }
                             crate::character::npc::NpcBehavior::Patrol {
@@ -8783,6 +8783,59 @@ mod tests {
             at.xz() == Vec2::new(4.0, -2.0) && at.y.abs() <= 0.5,
             "bobbing about the edit, not undone: {at}"
         );
+    }
+
+    /// Moving a wandering NPC moves the centre it wanders about to the
+    /// edit, not to wherever its walk had taken it; an edit that leaves the
+    /// position alone keeps the centre.
+    #[test]
+    fn moving_a_wandering_npc_moves_its_wander_centre_to_the_edit() {
+        use crate::character::npc::NpcBehavior;
+        let workspace = std::env::temp_dir().join(format!("gen-wander-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        link.send(
+            &mut app,
+            GenCommand::SpawnPrimitive(
+                serde_json::from_value(serde_json::json!({
+                    "name": "guard", "shape": "Cuboid", "position": [1.0, 0.0, 0.0],
+                }))
+                .unwrap(),
+            ),
+        );
+        let guard = entity_named(&app, "guard");
+        app.world_mut()
+            .entity_mut(guard)
+            .insert(NpcBehavior::Wander {
+                spawn_position: Vec3::new(1.0, 0.0, 0.0),
+                radius: 5.0,
+                target_position: Some(Vec3::new(3.0, 0.0, 2.0)),
+                speed: 1.0,
+                wait_timer: 0.0,
+            });
+        // Where its walk had taken it.
+        *app.world_mut().get_mut::<Transform>(guard).unwrap() = Transform::from_xyz(2.5, 0.0, 1.5);
+
+        let wander_centre = |app: &App| match app.world().get::<NpcBehavior>(guard).unwrap() {
+            NpcBehavior::Wander { spawn_position, .. } => *spawn_position,
+            other => panic!("{other:?}"),
+        };
+
+        let mut cmd = modify_cmd("guard");
+        cmd.position = Some([10.0, 0.0, -4.0]);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        assert_eq!(wander_centre(&app), Vec3::new(10.0, 0.0, -4.0));
+
+        // A turn only: the centre stays where the last edit put it.
+        *app.world_mut().get_mut::<Transform>(guard).unwrap() =
+            Transform::from_xyz(11.0, 0.0, -3.0);
+        let mut cmd = modify_cmd("guard");
+        cmd.rotation_degrees = Some([0.0, 45.0, 0.0]);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        assert_eq!(wander_centre(&app), Vec3::new(10.0, 0.0, -4.0));
     }
 
     /// Committed ops into a [`command_app`], applied by the live canvas's
