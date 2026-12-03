@@ -127,7 +127,7 @@ simple_tool!(
 simple_tool!(
     VerifyTool,
     "world_verify",
-    "Check this world's integrity: that folding the log over the base equals manifest.json, and every asset matches its hash.",
+    "Check this world's integrity: that folding the log over the base equals manifest.json, and every placed entity's mesh and texture matches its hash.",
     GET,
     "/verify"
 );

@@ -42,7 +42,7 @@ An open `.world` package's tools over stdio, forwarded to the app that has the w
 | `world_undo` | Take back the newest edit by appending its inverse (`author`, `at`) |
 | `world_log`, `world_tips` | The history, and where it ends: every branch tip, the head, the entry on screen |
 | `world_goto` | Show an entry in the app's window; nothing is written (`tip`) |
-| `world_verify` | Whether the fold of the log still equals the head, and the assets their hashes |
+| `world_verify` | Whether the fold of the log still equals the head, and the placed entities' meshes and textures their hashes |
 | `world_lint` | What each camera sees, in numbers, and what is probably a mistake, each finding with a stable `code` and a hint; nothing is rendered (`at`) |
 | `world_find` | Which entities a phrase means, as the person looking at the world means it — or the question to ask them (`phrase`; `camera`, `at`) |
 | `world_link` | The world as a link that opens in a browser with nothing uploaded (`at`) |

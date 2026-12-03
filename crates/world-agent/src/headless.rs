@@ -62,7 +62,8 @@ pub enum Command {
     },
     /// Every committed batch.
     Log,
-    /// Check that the fold still equals the head and the assets match.
+    /// Check that the fold still equals the head, and the placed entities'
+    /// meshes and textures their hashes.
     Verify,
     /// The git history, when the package is in git.
     History { rev: Option<String> },
@@ -283,7 +284,7 @@ pub fn run(dir: &Path, command: Command) -> Result<Report, HeadlessError> {
             let problems = world.verify();
             if problems.is_empty() {
                 Ok(Report::one(format!(
-                    "ok: fold(base, {} entries) == manifest.json, and every asset matches its hash",
+                    "ok: fold(base, {} entries) == manifest.json, and every placed entity's mesh and texture matches its hash",
                     world.entries().len()
                 )))
             } else {

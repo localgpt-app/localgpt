@@ -61,7 +61,7 @@ The native panels run on macOS, Windows and Linux, though the last two are newer
 
 ## A world is a package, and agents edit it from outside
 
-A `.world` is a folder: `manifest.json` is the world now, `ops.jsonl` is every change ever made to it, `assets/` holds meshes, textures and sounds by content hash, and `AGENTS.md` tells an agent how to change it. The format is the [Open World Format](https://openworldformat.org): the state at any revision is a fold of the log over the base, and `manifest.json` is that fold at the head, written down. Rendering, editing, undo, branches, replay and multiplayer are reads over one history.
+A `.world` is a folder: `manifest.json` is the world now, `ops.jsonl` is every change ever made to it, `assets/` holds the files it uses (meshes, textures and the soundtrack by content hash; an entity's own sound under the name it was given), and `AGENTS.md` tells an agent how to change it. The format is the [Open World Format](https://openworldformat.org): the state at any revision is a fold of the log over the base, and `manifest.json` is that fold at the head, written down. Rendering, editing, undo, branches, replay and multiplayer are reads over one history.
 
 Open one as a live canvas. No agent runs in the window:
 

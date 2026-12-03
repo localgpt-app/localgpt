@@ -17,7 +17,7 @@ scene-1.world/
 ├── ops.jsonl          # every committed batch, append-only; the log
 ├── package.json       # the head revision and the hash of manifest.json's bytes
 ├── snapshots/         # base.json, the oldest state the log folds over
-├── assets/            # meshes, textures, sounds, stored by SHA-256
+├── assets/            # meshes, textures and the soundtrack, stored by SHA-256; an entity's own sound by the name it was given
 ├── AGENTS.md          # how to change this world, for any agent that reads it
 └── .live/
     ├── endpoint.json  # the API's URL and token while the canvas is open
@@ -72,8 +72,8 @@ A program calls the [API](#routes) itself: its URL and bearer token are in `.liv
 - **The reply is a receipt:** `revision`, the entry's `id` and `parent`, `head`, `branch`, one line per op under `changes`, `spawned` names and ids, `stored` assets, `warnings` (a behavior left without its target, say) and `on_screen`.
 - **`expected_revision`** (`--expected-revision`) pins a batch to the world the agent read; if anyone moved it since, the batch is refused naming both revisions — read again, then decide again.
 - **A `patch` holds only what changes.** `transform`, `material` and `light` merge; `behaviors`, `shape`, `parent`, `audio`, `mesh_asset` and `ext-*` blocks are replaced whole; `null` removes a field.
-- **Assets are files.** Write a `.glb`, `.png` or sound into `assets/` under any name and reference it by that path in an op; the authority stores an immutable copy named by its hash and points the world there. New bytes make a new version; the old one stays for the history that used it.
-- **Op kinds:** `SpawnEntity`, `ModifyEntity`, `DeleteEntity` (takes children with it), `SetEnvironment`, `SetCamera`, `ModifyWorld`, `Batch`. `ModifyWorld` changes the world's scene-wide fields — its `soundtrack`, `tours`, `environment`, `camera`, `avatar` — and a field that is one value merges, so `{"ModifyWorld": {"patch": {"soundtrack": {"sections": [0, 0.3, 0.7]}}}}` cuts the song again and leaves the rest. A song's file is written into `assets/` and stored like any asset; `AGENTS.md` in the folder says which numbers the timeline draws from.
+- **Assets are files.** Write a `.glb`, `.png` or sound into `assets/` under any name and reference it by that path in an op; for an entity's mesh, its material's textures and the world's soundtrack, the authority stores an immutable copy named by its hash and points the world there. New bytes make a new version; the old one stays for the history that used it. An entity's own sound file (`audio.source`'s `File` `path`) is not copied or renamed: the world uses it by the path as written.
+- **Op kinds:** `SpawnEntity`, `ModifyEntity`, `DeleteEntity` (takes children with it), `SetEnvironment`, `SetCamera`, `ModifyWorld`, `Batch`. `ModifyWorld` changes the world's scene-wide fields — its `soundtrack`, `tours`, `environment`, `camera`, `avatar` — and a field that is one value merges, so `{"ModifyWorld": {"patch": {"soundtrack": {"sections": [0, 0.3, 0.7]}}}}` cuts the song again and leaves the rest. A song's file is written into `assets/` and stored by its hash, like a mesh or texture; `AGENTS.md` in the folder says which numbers the timeline draws from.
 - **Review.** With `--review` on, the reply is `proposed` (HTTP 202) and the batch waits on the canvas for the person to accept (Enter) or reject (Esc); `GET /proposals` (`localgpt world proposals`) reports its status.
 
 An agent that speaks MCP but has no shell gets the same calls as tools from the shim, which reads `.live/endpoint.json` and serves the open canvas over stdio — submit, undo, log, tips, goto, verify, screenshot, selection — with every refusal handed back verbatim:
@@ -104,7 +104,7 @@ The history is a tree, and the canvas can show any point in it without writing a
 - **The history panel** in the [desktop app](/docs/app/#package) draws the log as `git log --graph` does: newest at the top, one lane per branch, main's head and the entry on screen marked. Click an entry to seek there; the transport under it steps through the entries in write order, scrubs, and plays them, so you watch the world being made. Every move is a seek — `POST /goto` — so nothing is written.
 - **Replay.** `localgpt-gen --replay <ops.jsonl | package | .world archive>` rebuilds a world batch by batch in the window as a time-lapse, loading each commit's own assets.
 - **Git.** In a package made with `--git`, every batch is a commit authored by whoever sent it; `localgpt world history` walks them, and a `git checkout` under the open app is followed within a moment.
-- **Verify.** `GET /verify` or `localgpt world verify` checks that folding the log gives the manifest, and that the assets match their hashes.
+- **Verify.** `GET /verify` or `localgpt world verify` checks that folding the log gives the manifest, and that the meshes and textures of the world's placed entities match their hashes (a creation's parts, the soundtrack and an entity's own sound are not checked).
 - **Guards.** A direct write to `manifest.json` is put back as it was and noted in `.live/refusals.jsonl` (`GET /refusals`) and in the history's status line: the world changes only through ops.
 
 ## The API at a glance {#routes}
