@@ -728,142 +728,10 @@ fn process_gen_commands(
                 &mut params.next_entity_id,
             ),
             GenCommand::ModifyEntity(cmd) => {
-                // Snapshot before modify so we can undo
-                let pre_snapshot = params.registry.get_entity(&cmd.name).and_then(|e| {
-                    params
-                        .registry
-                        .get_id(e)
-                        .map(|id| snapshot_entity(&cmd.name, e, id, &snap_queries!(params)))
-                });
-                // A new parent: the frames the behaviors' authored transform
-                // moves between, read before the reparent is applied. The
-                // old parent is one an earlier edit this frame set, if any.
-                let reframe = cmd.parent.as_ref().and_then(|parent| {
-                    let entity = params.registry.get_entity(&cmd.name)?;
-                    let old = match pending_parents.get(&entity) {
-                        Some(&pending) => pending,
-                        None => params.parent_query.get(entity).ok().map(|c| c.parent()),
-                    };
-                    let new = match parent {
-                        Some(name) => Some(params.registry.get_entity(name)?),
-                        None => None,
-                    };
-                    Some((entity, old, new))
-                });
-                let resp = handle_modify_entity(
-                    cmd.clone(),
-                    &mut commands,
-                    &params.registry,
-                    &mut params.materials,
-                    &params.material_handles,
-                    &params.transforms,
-                    &params.authored,
-                );
-                // Reparented in place: keep where the behaviors' authored
-                // pose is in the world, as the reparent keeps the entity's,
-                // so they animate about it in the new parent's frame.
-                if let GenResponse::Modified { .. } = &resp
-                    && let Some((entity, _, new)) = reframe
-                {
-                    pending_parents.insert(entity, new);
-                }
-                // The same parent, or none before and after, is no change of
-                // frame: a round trip through it could only blur the base.
-                if let GenResponse::Modified { .. } = &resp
-                    && let Some((entity, old, new)) = reframe
-                    && old != new
-                    && let Ok(mut behaviors) = params.behaviors_query.get_mut(entity)
-                {
-                    let frame = |parent: Option<Entity>| {
-                        parent
-                            .and_then(|e| params.globals.get(e).ok().copied())
-                            .unwrap_or(GlobalTransform::IDENTITY)
-                    };
-                    let (old, new) = (frame(old), frame(new));
-                    for bi in &mut behaviors.behaviors {
-                        let base = Transform {
-                            translation: bi.base_position,
-                            rotation: bi.base_rotation,
-                            scale: bi.base_scale,
-                        };
-                        let moved = old.mul_transform(base).reparented_to(&new);
-                        bi.base_position = moved.translation;
-                        bi.base_rotation = moved.rotation;
-                        bi.base_scale = moved.scale;
-                    }
-                }
-                // GAP-P0-02/04: Update behavior anchors + NPC wander center
-                // when entity position/scale changes
-                if let GenResponse::Modified { .. } = &resp
-                    && let Some(entity) = params.registry.get_entity(&cmd.name)
-                    && (cmd.position.is_some()
-                        || cmd.rotation_degrees.is_some()
-                        || cmd.scale.is_some())
-                {
-                    // Update the behaviors' authored transform from the
-                    // edit itself: the new transform is a deferred insert,
-                    // so the query still holds the pose the last tick left.
-                    if let Ok(mut behaviors) = params.behaviors_query.get_mut(entity) {
-                        for bi in &mut behaviors.behaviors {
-                            if let Some(p) = cmd.position {
-                                bi.base_position = Vec3::from_array(p);
-                            }
-                            if let Some(r) = cmd.rotation_degrees {
-                                bi.base_rotation = Quat::from_euler(
-                                    EulerRot::XYZ,
-                                    r[0].to_radians(),
-                                    r[1].to_radians(),
-                                    r[2].to_radians(),
-                                );
-                            }
-                            if let Some(s) = cmd.scale {
-                                bi.base_scale = Vec3::from_array(s);
-                            }
-                        }
-                    }
-                    // Update NPC wander center / patrol waypoints, the
-                    // center from the edit, not the pose the walk left.
-                    if let Some(new_pos) = cmd.position
-                        && let Ok(mut npc_beh) = params.npc_behaviors.get_mut(entity)
-                    {
-                        match npc_beh.as_mut() {
-                            crate::character::npc::NpcBehavior::Wander {
-                                spawn_position,
-                                target_position,
-                                ..
-                            } => {
-                                *spawn_position = Vec3::from_array(new_pos);
-                                *target_position = None; // reset target
-                            }
-                            crate::character::npc::NpcBehavior::Patrol {
-                                points,
-                                current_index,
-                                ..
-                            } => {
-                                // Shift all patrol points by the position delta
-                                if let Some(new_pos) = cmd.position {
-                                    let delta = Vec3::from_array(new_pos)
-                                        - pre_snapshot
-                                            .as_ref()
-                                            .map(|s| Vec3::from_array(s.transform.position))
-                                            .unwrap_or(Vec3::ZERO);
-                                    for pt in points.iter_mut() {
-                                        *pt += delta;
-                                    }
-                                    *current_index = 0;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if let GenResponse::Modified { .. } = &resp
-                    && let Some(old_we) = pre_snapshot
-                {
+                let (resp, record) =
+                    modify_entity(&cmd, &mut params, &mut commands, &mut pending_parents);
+                if let Some((old_we, new_we)) = record {
                     let id = old_we.id;
-                    let mut new_we = old_we.clone();
-                    apply_modify_to_snapshot(&mut new_we, &cmd);
-                    params.dirty_tracker.mark_dirty(id);
                     params.undo_stack.record(
                         wt::EditOp::Batch {
                             ops: vec![wt::EditOp::delete(id), wt::EditOp::spawn(new_we)],
@@ -1023,38 +891,17 @@ fn process_gen_commands(
                 let mut redo_ops = Vec::new();
 
                 for cmd in entities {
-                    // Snapshot before modify
-                    let pre_snapshot = params.registry.get_entity(&cmd.name).and_then(|e| {
-                        params
-                            .registry
-                            .get_id(e)
-                            .map(|id| snapshot_entity(&cmd.name, e, id, &snap_queries!(params)))
-                    });
-
-                    let resp = handle_modify_entity(
-                        cmd.clone(),
-                        &mut commands,
-                        &params.registry,
-                        &mut params.materials,
-                        &params.material_handles,
-                        &params.transforms,
-                        &params.authored,
-                    );
-
+                    let (resp, record) =
+                        modify_entity(&cmd, &mut params, &mut commands, &mut pending_parents);
                     match &resp {
                         GenResponse::Modified { name } => {
                             results.push(format!("Modified: {}", name));
-                            if let Some(old_we) = pre_snapshot {
+                            if let Some((old_we, new_we)) = record {
                                 let id = old_we.id;
-                                params.dirty_tracker.mark_dirty(id);
-                                if let Some(_new_ent) = params.registry.get_entity(name) {
-                                    let mut new_we = old_we.clone();
-                                    apply_modify_to_snapshot(&mut new_we, &cmd);
-                                    undo_ops.push(wt::EditOp::delete(id));
-                                    undo_ops.push(wt::EditOp::spawn(old_we));
-                                    redo_ops.push(wt::EditOp::delete(id));
-                                    redo_ops.push(wt::EditOp::spawn(new_we));
-                                }
+                                undo_ops.push(wt::EditOp::delete(id));
+                                undo_ops.push(wt::EditOp::spawn(old_we));
+                                redo_ops.push(wt::EditOp::delete(id));
+                                redo_ops.push(wt::EditOp::spawn(new_we));
                             }
                         }
                         GenResponse::Error { message } => {
@@ -5511,6 +5358,156 @@ fn validate_delete_batch(names: &[String], registry: &NameRegistry) -> Vec<Strin
     problems
 }
 
+/// One entity edit, as `gen_modify_entity` and each item of
+/// `gen_modify_batch` apply it: the scene, the behaviors' bases, an NPC's
+/// wander centre or patrol and, on a new parent, the change of frame.
+/// Answers the response and, when it applied, the entity before and after
+/// for the undo history.
+fn modify_entity(
+    cmd: &ModifyEntityCmd,
+    params: &mut GenCommandParams,
+    commands: &mut Commands,
+    pending_parents: &mut std::collections::HashMap<Entity, Option<Entity>>,
+) -> (GenResponse, Option<(wt::WorldEntity, wt::WorldEntity)>) {
+    // Snapshot before modify so we can undo
+    let pre_snapshot = params.registry.get_entity(&cmd.name).and_then(|e| {
+        params
+            .registry
+            .get_id(e)
+            .map(|id| snapshot_entity(&cmd.name, e, id, &snap_queries!(params)))
+    });
+    // A new parent: the frames the behaviors' authored transform
+    // moves between, read before the reparent is applied. The
+    // old parent is one an earlier edit this frame set, if any.
+    let reframe = cmd.parent.as_ref().and_then(|parent| {
+        let entity = params.registry.get_entity(&cmd.name)?;
+        let old = match pending_parents.get(&entity) {
+            Some(&pending) => pending,
+            None => params.parent_query.get(entity).ok().map(|c| c.parent()),
+        };
+        let new = match parent {
+            Some(name) => Some(params.registry.get_entity(name)?),
+            None => None,
+        };
+        Some((entity, old, new))
+    });
+    let resp = handle_modify_entity(
+        cmd.clone(),
+        commands,
+        &params.registry,
+        &mut params.materials,
+        &params.material_handles,
+        &params.transforms,
+        &params.authored,
+    );
+    // Reparented in place: keep where the behaviors' authored
+    // pose is in the world, as the reparent keeps the entity's,
+    // so they animate about it in the new parent's frame.
+    if let GenResponse::Modified { .. } = &resp
+        && let Some((entity, _, new)) = reframe
+    {
+        pending_parents.insert(entity, new);
+    }
+    // The same parent, or none before and after, is no change of
+    // frame: a round trip through it could only blur the base.
+    if let GenResponse::Modified { .. } = &resp
+        && let Some((entity, old, new)) = reframe
+        && old != new
+        && let Ok(mut behaviors) = params.behaviors_query.get_mut(entity)
+    {
+        let frame = |parent: Option<Entity>| {
+            parent
+                .and_then(|e| params.globals.get(e).ok().copied())
+                .unwrap_or(GlobalTransform::IDENTITY)
+        };
+        let (old, new) = (frame(old), frame(new));
+        for bi in &mut behaviors.behaviors {
+            let base = Transform {
+                translation: bi.base_position,
+                rotation: bi.base_rotation,
+                scale: bi.base_scale,
+            };
+            let moved = old.mul_transform(base).reparented_to(&new);
+            bi.base_position = moved.translation;
+            bi.base_rotation = moved.rotation;
+            bi.base_scale = moved.scale;
+        }
+    }
+    // GAP-P0-02/04: Update behavior anchors + NPC wander center
+    // when entity position/scale changes
+    if let GenResponse::Modified { .. } = &resp
+        && let Some(entity) = params.registry.get_entity(&cmd.name)
+        && (cmd.position.is_some() || cmd.rotation_degrees.is_some() || cmd.scale.is_some())
+    {
+        // Update the behaviors' authored transform from the
+        // edit itself: the new transform is a deferred insert,
+        // so the query still holds the pose the last tick left.
+        if let Ok(mut behaviors) = params.behaviors_query.get_mut(entity) {
+            for bi in &mut behaviors.behaviors {
+                if let Some(p) = cmd.position {
+                    bi.base_position = Vec3::from_array(p);
+                }
+                if let Some(r) = cmd.rotation_degrees {
+                    bi.base_rotation = Quat::from_euler(
+                        EulerRot::XYZ,
+                        r[0].to_radians(),
+                        r[1].to_radians(),
+                        r[2].to_radians(),
+                    );
+                }
+                if let Some(s) = cmd.scale {
+                    bi.base_scale = Vec3::from_array(s);
+                }
+            }
+        }
+        // Update NPC wander center / patrol waypoints, the
+        // center from the edit, not the pose the walk left.
+        if let Some(new_pos) = cmd.position
+            && let Ok(mut npc_beh) = params.npc_behaviors.get_mut(entity)
+        {
+            match npc_beh.as_mut() {
+                crate::character::npc::NpcBehavior::Wander {
+                    spawn_position,
+                    target_position,
+                    ..
+                } => {
+                    *spawn_position = Vec3::from_array(new_pos);
+                    *target_position = None; // reset target
+                }
+                crate::character::npc::NpcBehavior::Patrol {
+                    points,
+                    current_index,
+                    ..
+                } => {
+                    // Shift all patrol points by the position delta
+                    if let Some(new_pos) = cmd.position {
+                        let delta = Vec3::from_array(new_pos)
+                            - pre_snapshot
+                                .as_ref()
+                                .map(|s| Vec3::from_array(s.transform.position))
+                                .unwrap_or(Vec3::ZERO);
+                        for pt in points.iter_mut() {
+                            *pt += delta;
+                        }
+                        *current_index = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let record = match (&resp, pre_snapshot) {
+        (GenResponse::Modified { .. }, Some(old_we)) => {
+            let mut new_we = old_we.clone();
+            apply_modify_to_snapshot(&mut new_we, cmd);
+            params.dirty_tracker.mark_dirty(old_we.id);
+            Some((old_we, new_we))
+        }
+        _ => None,
+    };
+    (resp, record)
+}
+
 fn handle_modify_entity(
     cmd: ModifyEntityCmd,
     commands: &mut Commands,
@@ -9103,6 +9100,78 @@ mod tests {
         assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
         app.update();
         assert_eq!(behavior_base(&app, boat), under_dock, "the same dock");
+    }
+
+    fn modify_batch(entities: Vec<ModifyEntityCmd>) -> GenCommand {
+        GenCommand::ModifyBatch {
+            entities,
+            expected_revision: None,
+        }
+    }
+
+    /// `gen_modify_batch` edits as `gen_modify_entity` does: a move sets
+    /// the behaviors' base and a wandering NPC's centre from the edit, and a
+    /// new parent moves the base into its frame.
+    #[test]
+    fn a_batch_edit_updates_bases_wander_and_frame_as_a_single_edit_does() {
+        use crate::character::npc::NpcBehavior;
+        let (mut app, mut link) = dock_and_bobbing_boat("batch-edit", [1.0, 1.0, 1.0]);
+        let resp = link.send(
+            &mut app,
+            GenCommand::SpawnPrimitive(
+                serde_json::from_value(serde_json::json!({
+                    "name": "guard", "shape": "Cuboid", "position": [1.0, 0.0, 5.0],
+                }))
+                .unwrap(),
+            ),
+        );
+        assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        let (dock, boat, guard) = (
+            entity_named(&app, "dock"),
+            entity_named(&app, "boat"),
+            entity_named(&app, "guard"),
+        );
+        app.world_mut()
+            .entity_mut(guard)
+            .insert(NpcBehavior::Wander {
+                spawn_position: Vec3::new(1.0, 0.0, 5.0),
+                radius: 5.0,
+                target_position: None,
+                speed: 1.0,
+                wait_timer: 0.0,
+            });
+        // Where a tick left them.
+        *app.world_mut().get_mut::<Transform>(boat).unwrap() = Transform::from_xyz(2.0, 0.4, 0.0);
+        *app.world_mut().get_mut::<Transform>(guard).unwrap() = Transform::from_xyz(2.5, 0.0, 6.0);
+        app.update();
+
+        let mut boat_cmd = modify_cmd("boat");
+        boat_cmd.position = Some([3.0, 0.0, 1.0]);
+        let mut guard_cmd = modify_cmd("guard");
+        guard_cmd.position = Some([-4.0, 0.0, 2.0]);
+        let resp = link.send(&mut app, modify_batch(vec![boat_cmd, guard_cmd]));
+        assert!(matches!(resp, GenResponse::BatchResult { .. }), "{resp:?}");
+        app.update();
+        assert_eq!(behavior_base(&app, boat).0, Vec3::new(3.0, 0.0, 1.0));
+        match app.world().get::<NpcBehavior>(guard).unwrap() {
+            NpcBehavior::Wander { spawn_position, .. } => {
+                assert_eq!(*spawn_position, Vec3::new(-4.0, 0.0, 2.0))
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // A new parent: the base moves into the dock's frame.
+        let mut cmd = modify_cmd("boat");
+        cmd.parent = Some(Some("dock".into()));
+        let resp = link.send(&mut app, modify_batch(vec![cmd]));
+        assert!(matches!(resp, GenResponse::BatchResult { .. }), "{resp:?}");
+        app.update();
+        assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), dock);
+        let (position, _, _) = behavior_base(&app, boat);
+        assert!(
+            position.abs_diff_eq(Vec3::new(-7.0, 0.0, 1.0), 1e-5),
+            "in the dock's frame: {position}"
+        );
     }
 
     /// Committed ops into a [`command_app`], applied by the live canvas's
