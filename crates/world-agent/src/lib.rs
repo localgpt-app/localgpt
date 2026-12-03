@@ -9,6 +9,8 @@
 //!   in it is probably a mistake — arithmetic over the document, no renderer.
 //! - [`find`]: which entities a phrase like "the red chair on the left"
 //!   means, resolved by rule against a view.
+//! - [`presentation`]: a world at a second — each entity's track, then its
+//!   behaviors — the one evaluator the timed lint and Gen's canvas share.
 //! - [`session`]: `.world` packages on disk and in their transport form.
 //! - [`starter`]: the worlds a fresh install opens.
 //! - [`agent_env`]: the environment variables that tell an agent in a shell
@@ -33,6 +35,7 @@ pub mod live;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod paths;
+pub mod presentation;
 pub mod session;
 pub mod starter;
 

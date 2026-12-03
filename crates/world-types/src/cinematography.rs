@@ -1,7 +1,7 @@
 //! The `ext-cinematography` extension's typed surface: the
 //! `openworldformat` crate's `cinematography` module — the normative
-//! crop math, the aim look-at, the pinhole projection, the shot list
-//! and the conformance outcome runner — re-exported so
+//! crop math, the aim look-at, the pinhole projection, the shot list,
+//! the keyed tracks and the conformance outcome runner — re-exported so
 //! `wt::cinematography` keeps working, plus what LocalGPT's *writers*
 //! need that a reader's reference doesn't carry: a default component to
 //! build on, the component as the JSON it rides `WorldEntity::extra`

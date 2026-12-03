@@ -1,0 +1,54 @@
+{
+  "what": "A camera spawned with its track in the same block, the second key at the first key's time: a spawn is read as strictly as a patch, and the refusal points into the spawned entity.",
+  "source": "seed",
+  "world": "yard",
+  "batch": [
+    {
+      "SpawnEntity": {
+        "entity": {
+          "name": "dolly",
+          "transform": {
+            "position": [
+              -2.0,
+              2.0,
+              6.0
+            ]
+          },
+          "ext-cinematography": {
+            "camera": {
+              "focal_length_mm": 35,
+              "aim_entity": "crate"
+            },
+            "track": {
+              "channels": {
+                "translation": [
+                  {
+                    "time_s": 0,
+                    "value": [
+                      0.0,
+                      0.0,
+                      0.0
+                    ]
+                  },
+                  {
+                    "time_s": 0,
+                    "value": [
+                      1.0,
+                      0.0,
+                      0.0
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "rejected": [
+      "op 0: /SpawnEntity/entity/ext-cinematography/track/channels/translation/1/time_s"
+    ]
+  }
+}

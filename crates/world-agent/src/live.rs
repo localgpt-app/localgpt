@@ -1148,6 +1148,10 @@ impl Ingest {
     /// Bind, read strictly, store assets, apply to the trial.
     fn op(&mut self, mut raw: Value) -> Result<EditOp, String> {
         self.bind(&mut raw)?;
+        // A track that does not read is refused here, with the format's own
+        // pointer to the key: committed, it would fail every sample of the
+        // world after it.
+        unreadable_track(&raw)?;
         // A value of the wrong type is refused with the pointer to it, as a
         // field the format lacks is below: "invalid type: string, expected
         // an array of length 4" says what, and in an entity of thirty
@@ -1168,8 +1172,16 @@ impl Ingest {
                 pointer => format!("{pointer}: {}", e.inner()),
             }
         })?;
+        // The format also reads a placed copy's `instance_of`, an override
+        // and a creation from an array, where the walk above finds no
+        // block: the op as read holds each as an object, so its tracks are
+        // read again there, before the keys the format lacks, so which
+        // refusal comes first does not change. The pointer then names the
+        // read form's keys.
+        let read = to_value(&op);
+        unreadable_track(&read)?;
         let mut unknown = Vec::new();
-        dropped_keys(&raw, &to_value(&op), String::new(), &mut unknown);
+        dropped_keys(&raw, &read, String::new(), &mut unknown);
         unknown_entity_keys(&op, &mut unknown);
         if !unknown.is_empty() {
             return Err(unknown
@@ -1565,6 +1577,84 @@ fn unknown_entity_keys(op: &EditOp, out: &mut Vec<String>) {
         ),
         EditOp::Batch { ops } => ops.iter().for_each(|op| unknown_entity_keys(op, out)),
         _ => {}
+    }
+}
+
+/// Every `ext-cinematography.track` an op carries, read as the format reads
+/// it (`cinematography::track_of`, the one strict parser there is): a spawned
+/// entity's, a patch's, a creation part's in a world patch, and a placed
+/// copy's override of a part, at any depth of `Batch`. A patch's block
+/// replaces the entity's whole, so the block in the op is the block the
+/// world would hold. The error is the format's, the carrier's place in the
+/// op before the format's own pointer:
+/// `/ModifyEntity/patch/ext-cinematography/track/channels/translation/1/time_s: …`.
+fn unreadable_track(raw: &Value) -> Result<(), String> {
+    use wt::cinematography::{EXTENSION_NAME, track_of};
+
+    let mut blocks = Vec::new();
+    track_carriers(raw, "", &mut blocks);
+    for (carrier, block) in blocks {
+        let mut probe = WorldEntity::new(0, "probe");
+        probe
+            .extra
+            .insert(EXTENSION_NAME.to_string(), block.clone());
+        track_of(&probe).map_err(|e| format!("{carrier}{e}"))?;
+    }
+    Ok(())
+}
+
+/// The `ext-cinematography` blocks of one op, each with the path of the
+/// entity or patch that carries it: where [`unreadable_track`] looks.
+fn track_carriers<'a>(op: &'a Value, at: &str, out: &mut Vec<(String, &'a Value)>) {
+    let Some((kind, body)) = op.as_object().and_then(|op| op.iter().next()) else {
+        return;
+    };
+    let at = format!("{at}/{kind}");
+    let items = |value: Option<&'a Value>| value.and_then(Value::as_array).into_iter().flatten();
+    match kind.as_str() {
+        "SpawnEntity" => entity_track_carriers(body.get("entity"), format!("{at}/entity"), out),
+        "ModifyEntity" => entity_track_carriers(body.get("patch"), format!("{at}/patch"), out),
+        "ModifyWorld" => {
+            for (c, creation) in items(body.pointer("/patch/creations")).enumerate() {
+                for (p, part) in items(creation.get("parts")).enumerate() {
+                    let path = format!("{at}/patch/creations/{c}/parts/{p}");
+                    entity_track_carriers(Some(part), path, out);
+                }
+            }
+        }
+        "Batch" => {
+            for (i, inner) in items(body.get("ops")).enumerate() {
+                track_carriers(inner, &format!("{at}/ops/{i}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An entity's (or a patch's) block, and those of its placed copy's
+/// overrides, which replace the part's block as a patch does.
+fn entity_track_carriers<'a>(
+    entity: Option<&'a Value>,
+    at: String,
+    out: &mut Vec<(String, &'a Value)>,
+) {
+    use wt::cinematography::EXTENSION_NAME;
+
+    let Some(entity) = entity else {
+        return;
+    };
+    if let Some(block) = entity.get(EXTENSION_NAME) {
+        out.push((at.clone(), block));
+    }
+    let overrides = entity
+        .pointer("/instance_of/overrides")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for (o, part) in overrides.enumerate() {
+        if let Some(block) = part.pointer("/patch").and_then(|p| p.get(EXTENSION_NAME)) {
+            out.push((format!("{at}/instance_of/overrides/{o}/patch"), block));
+        }
     }
 }
 
@@ -2590,9 +2680,47 @@ full block back with its change. Read the entity from `manifest.json` first
                "size": "MCU", "description": "her, from the doorway"}}}}}
   ```
 
-Reorder the shot list by patching `shot.order` the same way. To try a
-treatment without touching main, send the revision batch `"at"` the entry it
-builds on — the branch is the treatment.
+Reorder the shot list by patching `shot.order` the same way.
+
+A `track` beside `camera` and `shot` keys that entity's local translation,
+rotation and scale at given seconds — an actor's root and a camera take the
+same form. Each channel is a nonempty list of keys whose times increase
+strictly; a key is `{"time_s": 0, "value": [x, y, z]}` with optional
+`interpolation` (`linear` or `step`) and `easing` (`linear`, `ease_in`,
+`ease_out`, `ease_in_out`) for the interval to the next key. Rotation is
+intrinsic XYZ Euler degrees. `clip` is `{"start_s": 0, "end_s": 4}`
+(otherwise the first and last key times); `pre`/`post` are `hold` (default),
+`base` or `loop`. The entity's `behaviors` run after its track, in array
+order, and an orbit's `center` or a look-at's `target` is that entity where
+it stands at the same second, its own track and behaviors run. That place is
+in the target's own parent's frame, and the behavior writes in its own
+entity's parent's frame, so the two meet only under one parent: a look-at at
+`MAYA.head` from outside MAYA reads the head's offset from MAYA. A camera
+follows across parents with `aim_entity`. A track is set
+with the entity's ordinary `ModifyEntity` patch (no op is its own), and a
+keyed path is a track, not a `PathFollow`. When a camera already has `camera`
+or `shot`, send those blocks back too: the extension patch replaces the whole
+block. A track that does not read refuses the whole batch, naming the op and
+the field's pointer, wherever it is: an entity's own block, a creation's
+part or a placed copy's override. A key the block does not have (`trak`) is
+kept: the receipt warns of it in an entity's own block, and `localgpt world
+lint` of it in a creation's part once a copy is placed. The canvas does not
+draw a placed copy's parts, so a track on a part shows in `localgpt world
+lint --time-s` alone.
+
+```json
+{"ModifyEntity": {"id": "MAYA", "patch": {"ext-cinematography": {"track": {
+  "clip": {"start_s": 0, "end_s": 4},
+  "channels": {"translation": [
+    {"time_s": 0, "value": [0, 0, 0]},
+    {"time_s": 2, "value": [2, 0, 0]},
+    {"time_s": 4, "value": [4, 0, 0]}
+  ]}
+}}}}}
+```
+
+To try a treatment without touching main, send the revision batch `"at"` the
+entry it builds on — the branch is the treatment.
 
 - The previs board is a printable page the open app serves (see "The API
   underneath"): `$URL/board` for the entry on screen, `?tip=<id>` for any
@@ -2612,10 +2740,22 @@ builds on — the branch is the treatment.
   that replaces a field whole.
 - `localgpt world screenshot` — renders the view now and prints the PNG's
   path, and whether it shows the head; shots are saved as
-  `.live/shot-N.png`, each kept. It is the person's camera: look at
-  `.live/preview.png` first to see whether your corner of the world is in
-  frame. There is no framing it from here short of `SetCamera`, which moves
-  the shared camera and is a recorded change like any other.
+  `.live/shot-N.png`, each kept. `--time-s 2` samples tracks and behaviors at
+  that second without moving the shared playhead; `--camera dolly` looks
+  through that camera entity (its name, or its id as `#5` (quote it in a
+  shell: `'#5'`); a bare number that is no entity's name is read as an id;
+  alone, at the playhead's time), resolving its parents, aim and focus at
+  the same time. Both need the open app's renderer, use a temporary
+  offscreen view, and change neither the person's camera, the selected shot
+  nor the playhead; the actors on screen stand at that moment for the few
+  frames it takes. A picture shows the canvas as it is drawn, a proposal
+  waiting for the person or a replay included, while `revision` and `tip`
+  name the committed entry. JSON adds `time_s` and `camera`
+  (`{id, name}`, or null from the person's view). A bad time, an entity the
+  world lacks or one with no camera, or a track that does not read is
+  refused with the reason before anything is drawn. With neither argument it
+  remains the person's camera: look at `.live/preview.png` first to see
+  whether your corner of the world is in frame.
 - `localgpt world selection` — what the person has selected; "this" means it.
 - `localgpt world undo` — undoes the head's newest change by appending its
   inverse: a new entry under your name, with a receipt like a batch's and
@@ -2635,11 +2775,18 @@ builds on — the branch is the treatment.
   `focus-out-of-frame`, `dangling-target`, `line-crossed`, `shot-timing`,
   `duplicate` and `tiny-world`; the notes, which are often deliberate, are
   `sunk`, `carried-not-run` and `nothing-to-draw`. `--at` as for `show`,
-  `--strict` to exit 1 on a warning, `--json` for every number.
+  `--time-s 2` to read the world at that second (the authored transform,
+  then the track, then the behaviors), `--strict` to exit 1 on a warning,
+  `--json` for every number. A timed JSON report adds `time_s`, `poses`
+  (sorted by numeric id: each entity's `local` position, rotation and scale
+  as keyed, and its `origin` through its parents), and each shot's resolved
+  `position`, `forward`, `up` and nullable `focus_distance_m`. It is still
+  arithmetic only: closed-package lint needs no app or renderer.
 - `localgpt world find the red chair on the left` — which entities a phrase
   means, as the person looking at the world means it: left, right, front and
   back are theirs while the app is open (`--camera 1A` reads them through a
-  shot instead). It answers `#12 chair-a`, or asks (`Which one: chair-a or
+  shot instead, named as for `screenshot`, and the answer says which shot
+  and its id). It answers `#12 chair-a`, or asks (`Which one: chair-a or
   chair-b?`, exit status 1) rather than guess; a word it has no rule for
   comes back as `not understood`, for you to settle. `selection` is what
   they clicked; this is what they said.
@@ -2795,6 +2942,59 @@ mod tests {
         std::fs::remove_dir_all(dir.join("snapshots")).unwrap();
         let err = LiveWorld::open(&dir).err().expect("no base under edits");
         assert!(err.0.contains("snapshots/base.json is missing"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_invalid_track_key_refuses_the_whole_batch_with_its_op_and_pointer() {
+        let (dir, mut live) = world();
+        live.submit(
+            &json!([{"ModifyEntity": {"id": "crate", "patch": {
+                "ext-cinematography": {"track": {"channels": {"translation": [
+                    {"time_s": 0, "value": [0, 0.5, 0]},
+                    {"time_s": 4, "value": [4, 0.5, 0]}
+                ]}}}}
+            }}]),
+            "person",
+            None,
+        )
+        .unwrap();
+        let manifest_before = std::fs::read(dir.join(MANIFEST)).unwrap();
+        let log_before = std::fs::read(dir.join(LOG)).unwrap();
+        let ground_before = on_disk(&dir).entities[0].material.clone();
+        let rejected = live
+            .submit(
+                &json!([
+                    {"ModifyEntity": {"id": "ground", "patch": {"material": {"color": [1, 0, 0, 1]}}}},
+                    {"ModifyEntity": {"id": "crate", "patch": {"ext-cinematography": {"track": {
+                        "channels": {"translation": [
+                            {"time_s": 0, "value": [99, 0, 0]},
+                            {"time_s": 0, "value": [100, 0, 0]}
+                        ]}
+                    }}}}}
+                ]),
+                "person",
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(rejected.errors.len(), 1);
+        assert!(
+            rejected.errors[0].starts_with("op 1: "),
+            "{:?}",
+            rejected.errors
+        );
+        assert!(
+            rejected.errors[0].contains("/ext-cinematography/track/channels/translation/1/time_s")
+        );
+        assert_eq!(live.revision(), 1);
+        assert_eq!(std::fs::read(dir.join(MANIFEST)).unwrap(), manifest_before);
+        assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), log_before);
+        assert_eq!(on_disk(&dir).entities[0].material, ground_before);
+        assert_eq!(
+            on_disk(&dir).entities[1].extra["ext-cinematography"]["track"]["channels"]["translation"]
+                [1]["value"],
+            json!([4, 0.5, 0])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

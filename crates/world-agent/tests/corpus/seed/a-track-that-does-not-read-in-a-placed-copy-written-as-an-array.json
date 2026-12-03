@@ -1,0 +1,60 @@
+{
+  "what": "A copy placed with `instance_of` written as an array (the creation, then the overrides), one part re-keyed with the second key at the first key's time: the format reads the array as the object, so the track is read as strictly as in the object form.",
+  "source": "seed",
+  "world": "yard",
+  "batch": [
+    {
+      "ModifyWorld": {
+        "patch": {
+          "creations": [
+            {
+              "id": 1,
+              "name": "walker",
+              "bbox_half": [0.3, 0.9, 0.3],
+              "parts": [
+                {
+                  "id": 1,
+                  "name": "body",
+                  "transform": {"position": [0.0, 0.9, 0.0]},
+                  "shape": {"Capsule": {"radius": 0.25, "half_length": 0.6}}
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "SpawnEntity": {
+        "entity": {
+          "name": "walker-1",
+          "instance_of": [
+            1,
+            [
+              {
+                "part": "body",
+                "patch": {
+                  "ext-cinematography": {
+                    "track": {
+                      "channels": {
+                        "translation": [
+                          {"time_s": 0, "value": [0.0, 0.0, 0.0]},
+                          {"time_s": 0, "value": [1.0, 0.0, 0.0]}
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          ]
+        }
+      }
+    }
+  ],
+  "expect": {
+    "rejected": [
+      "/ext-cinematography/track/channels/translation/1/time_s"
+    ]
+  }
+}

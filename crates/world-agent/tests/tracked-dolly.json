@@ -1,0 +1,93 @@
+{
+  "what": "The tracked-dolly scene, as the batches an author sends: `stage` by spawns alone, `keys` by patches alone, and `refused`, a right op beside a track whose two keys share a time. An actor root is keyed 4 m along X and round a half turn in 4 s; its body and head are parented to it; a dolly tracks beside, aiming and focusing on the head. At 0, 2 and 4 s the actor is at x = 0, 2, 4 turned 0, 90, 180 degrees about Y, the head's origin is [x, 1.6, 0], the dolly is at [x - 2, 2, 6], and the focus distance is sqrt(4 + 0.16 + 36) = sqrt(40.16) = 6.3371918 m throughout.",
+  "stage": {
+    "message": "stage an actor and a dolly",
+    "ops": [
+      {"SpawnEntity": {"entity": {
+        "name": "ground",
+        "shape": {"Plane": {"x": 20.0, "z": 20.0}},
+        "material": {"color": [0.25, 0.28, 0.32, 1.0]}
+      }}},
+      {"SpawnEntity": {"entity": {
+        "name": "actor",
+        "transform": {"position": [0, 0, 0]}
+      }}},
+      {"SpawnEntity": {"entity": {
+        "name": "actor.body",
+        "parent": "actor",
+        "transform": {"position": [0, 0.85, 0]},
+        "shape": {"Capsule": {"radius": 0.25, "half_length": 0.6}}
+      }}},
+      {"SpawnEntity": {"entity": {
+        "name": "actor.head",
+        "parent": "actor",
+        "transform": {"position": [0, 1.6, 0]},
+        "shape": {"Sphere": {"radius": 0.15}}
+      }}},
+      {"SpawnEntity": {"entity": {
+        "name": "dolly",
+        "transform": {"position": [-2, 2, 6]},
+        "ext-cinematography": {
+          "camera": {
+            "focal_length_mm": 35, "aspect_ratio": 2.39, "aim": [0, 1.6, 0],
+            "aim_entity": "actor.head", "focus_distance_m": 6,
+            "focus_entity": "actor.head", "f_stop": 2.8
+          },
+          "shot": {
+            "scene": "1", "order": 1, "in_s": 0, "out_s": 4, "size": "MS",
+            "description": "Tracked dolly"
+          }
+        }
+      }}}
+    ]
+  },
+  "keys": {
+    "message": "key the walk and the dolly",
+    "ops": [
+      {"ModifyEntity": {"id": "actor", "patch": {"ext-cinematography": {"track": {
+        "clip": {"start_s": 0, "end_s": 4}, "pre": "hold", "post": "hold",
+        "channels": {
+          "translation": [
+            {"time_s": 0, "value": [0, 0, 0]},
+            {"time_s": 2, "value": [2, 0, 0]},
+            {"time_s": 4, "value": [4, 0, 0]}
+          ],
+          "rotation": [
+            {"time_s": 0, "value": [0, 0, 0]},
+            {"time_s": 2, "value": [0, 90, 0]},
+            {"time_s": 4, "value": [0, 180, 0]}
+          ]
+        }
+      }}}}},
+      {"ModifyEntity": {"id": "dolly", "patch": {"ext-cinematography": {
+        "camera": {
+          "focal_length_mm": 35, "aspect_ratio": 2.39, "aim": [0, 1.6, 0],
+          "aim_entity": "actor.head", "focus_distance_m": 6,
+          "focus_entity": "actor.head", "f_stop": 2.8
+        },
+        "shot": {
+          "scene": "1", "order": 1, "in_s": 0, "out_s": 4, "size": "MS",
+          "description": "Tracked dolly"
+        },
+        "track": {
+          "clip": {"start_s": 0, "end_s": 4},
+          "channels": {"translation": [
+            {"time_s": 0, "value": [-2, 2, 6]},
+            {"time_s": 4, "value": [2, 2, 6]}
+          ]}
+        }
+      }}}}
+    ]
+  },
+  "refused": {
+    "ops": [
+      {"ModifyEntity": {"id": "ground", "patch": {"material": {"color": [1, 0, 0, 1]}}}},
+      {"ModifyEntity": {"id": "actor", "patch": {"ext-cinematography": {"track": {
+        "channels": {"translation": [
+          {"time_s": 0, "value": [99, 0, 0]},
+          {"time_s": 0, "value": [100, 0, 0]}
+        ]}
+      }}}}}
+    ]
+  }
+}

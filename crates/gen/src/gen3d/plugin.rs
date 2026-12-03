@@ -375,7 +375,7 @@ pub fn setup_gen_app(
         .add_systems(Update, process_pending_world_setup)
         .add_systems(Update, audio::spatial_audio_update)
         .add_systems(Update, audio::auto_infer_audio)
-        .add_systems(Update, behaviors::behavior_tick)
+        .add_systems(Update, behaviors::behavior_tick.in_set(behaviors::Present))
         .add_systems(Update, super::region_dirty::track_region_dirty)
         // FreeFly systems (run when the camera is detached and no shot owns
         // it). A panel never takes them: the window's interface is a page

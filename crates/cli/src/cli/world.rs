@@ -159,6 +159,11 @@ pub enum WorldCommands {
         /// window shows) or `base`
         #[arg(long, value_name = "ENTRY")]
         at: Option<String>,
+        /// Lint the world at this second (zero or more): each entity's track,
+        /// then its behaviors; with --json, adds every pose and each
+        /// camera's view
+        #[arg(long, value_name = "SECONDS", allow_hyphen_values = true)]
+        time_s: Option<f64>,
         /// Exit 1 when anything is a warning (notes never fail)
         #[arg(long)]
         strict: bool,
@@ -176,8 +181,9 @@ pub enum WorldCommands {
         /// The phrase
         #[arg(required = true, value_name = "PHRASE")]
         phrase: Vec<String>,
-        /// Read left, right, front and back through this camera entity (a
-        /// shot's name) instead
+        /// Read left, right, front and back through this camera entity
+        /// instead: its name, or its id as `#5` (quote it in a shell:
+        /// `'#5'`); a bare number that is no entity's name is read as an id
         #[arg(long, value_name = "ENTITY")]
         camera: Option<String>,
         /// The entry: an id, `current` (the default: what the window
@@ -204,10 +210,23 @@ pub enum WorldCommands {
         #[command(flatten)]
         out: Out,
     },
-    /// Render the open app's view, and print the picture's path
+    /// Render the open app's view, or a moment through a camera, and print
+    /// the picture's path
+    ///
+    /// Nothing is committed, and the playhead, the shot on screen and the
+    /// person's camera stay where they were.
     Screenshot {
         /// The world folder; else $LOCALGPT_WORLD_DIR, else the one you're in
         dir: Option<PathBuf>,
+        /// Draw the world at this second (zero or more), without moving the
+        /// playhead; alone, from where the person's camera stands
+        #[arg(long, value_name = "SECONDS", allow_hyphen_values = true)]
+        time_s: Option<f64>,
+        /// Look through this camera entity: its name, or its id as `#5`
+        /// (quote it in a shell: `'#5'`); a bare number that is no entity's
+        /// name is read as an id. Alone, at the playhead's second
+        #[arg(long, value_name = "ENTITY")]
+        camera: Option<String>,
         #[command(flatten)]
         out: Out,
     },
@@ -463,10 +482,12 @@ async fn say(command: WorldCommands) -> Result<Said> {
         C::Lint {
             dir,
             at,
+            time_s,
             strict,
             out,
         } => {
-            let report = lint_report(&world_dir(dir)?, at.as_deref()).await?;
+            let time_s = checked_time(time_s)?;
+            let report = lint_report(&world_dir(dir)?, at.as_deref(), time_s).await?;
             let failed = strict && report.warnings() > 0;
             if out.json {
                 Said::json(&report.to_json(), failed)
@@ -525,11 +546,36 @@ async fn say(command: WorldCommands) -> Result<Said> {
                 Said::out(vec![link])
             }
         }
-        C::Screenshot { dir, out } => {
+        C::Screenshot {
+            dir,
+            time_s,
+            camera,
+            out,
+        } => {
             let dir = world_dir(dir)?;
-            match Api::holding(&dir) {
-                Some(api) => answered(api.get("/screenshot", &[]).await?, out, screenshot_lines),
-                None => needs_app("a screenshot", &dir),
+            // Refused here, before anything is asked of an app.
+            let query = screenshot_query(time_s, camera.as_deref())?;
+            let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let Some(api) = Api::holding(&dir) else {
+                return Ok(needs_app("a screenshot", &dir));
+            };
+            let answer = api.get("/screenshot", &query).await?;
+            if answer.ok() && took_its_own_view(&query, &answer.body) {
+                return Ok(if out.json {
+                    Said::json(&json!({"error": OWN_VIEW}), true)
+                } else {
+                    Said::failed(vec![OWN_VIEW.to_string()])
+                });
+            }
+            match answer.json_line().filter(|_| out.json) {
+                // The reply as the app wrote it: the time it read back is
+                // the number printed, not one parsed and printed again.
+                Some(line) => Said {
+                    out: vec![line],
+                    err: Vec::new(),
+                    failed: !answer.ok(),
+                },
+                None => answered(answer, out, screenshot_lines),
             }
         }
         C::Selection { dir, out } => {
@@ -759,9 +805,58 @@ fn needs_app(what: &str, dir: &Path) -> Said {
 
 /// The lint's report on the world at an entry (the head when `None`): the
 /// commands' and the shim's, so both say the same of the same world.
-pub(crate) async fn lint_report(dir: &Path, at: Option<&str>) -> Result<lint::Report> {
+pub(crate) async fn lint_report(
+    dir: &Path,
+    at: Option<&str>,
+    time_s: Option<f64>,
+) -> Result<lint::Report> {
     let world = world_read(dir, at).await?;
-    lint::lint_json(&world).map_err(|e| anyhow!("{e}"))
+    lint::lint_json_at(&world, time_s).map_err(|e| anyhow!("{e}"))
+}
+
+/// A time an author asked for, when one was: [`lint::checked_time`]'s rule
+/// and words, so the command, the shim and the app refuse it alike.
+pub(crate) fn checked_time(time_s: Option<f64>) -> Result<Option<f64>> {
+    time_s
+        .map(lint::checked_time)
+        .transpose()
+        .map_err(|e| anyhow!("{e}"))
+}
+
+/// What an app that does not take a moment or a camera is told it did. An
+/// app older than `?time_s=` and `&camera=` renders the person's view now
+/// and answers as it always has, so without this the picture would be the
+/// wrong one with no word that it is.
+pub(crate) const OWN_VIEW: &str =
+    "the open app took its own view: it does not take a time or a camera (update it)";
+
+/// Whether a successful `/screenshot` reply ignored the moment or the camera
+/// asked for: every app that takes them says the second it drew.
+pub(crate) fn took_its_own_view(asked: &[(&str, &str)], reply: &Value) -> bool {
+    !asked.is_empty() && reply.get("time_s").is_none()
+}
+
+/// How a camera is named, in the words of every refusal that is about it.
+pub(crate) const CAMERA_NAMING: &str = "camera is an entity's name, or its id as `#5` (quote it in a shell: `'#5'`); a bare number that is no entity's name is read as an id";
+
+/// What `GET /screenshot` is asked: the moment and the camera, when given.
+/// The time travels as its shortest exact spelling, so the app reads back
+/// the number sent.
+pub(crate) fn screenshot_query(
+    time_s: Option<f64>,
+    camera: Option<&str>,
+) -> Result<Vec<(&'static str, String)>> {
+    let mut query = Vec::new();
+    if let Some(time_s) = checked_time(time_s)? {
+        query.push(("time_s", time_s.to_string()));
+    }
+    if let Some(camera) = camera {
+        if camera.trim().is_empty() {
+            bail!("{CAMERA_NAMING}");
+        }
+        query.push(("camera", camera.to_string()));
+    }
+    Ok(query)
 }
 
 /// The world at an entry, for a command that only reads it and must leave
@@ -1213,7 +1308,7 @@ fn refusal_lines(body: &Value) -> Vec<String> {
 }
 
 fn screenshot_lines(shot: &Value) -> Vec<String> {
-    vec![
+    let mut lines = vec![
         text(&shot["path"]),
         format!(
             "of revision {}{}",
@@ -1224,7 +1319,18 @@ fn screenshot_lines(shot: &Value) -> Vec<String> {
                 ", the head"
             }
         ),
-    ]
+    ];
+    // A sampled view says which moment, and through which camera.
+    if let Some(time_s) = shot["time_s"].as_f64() {
+        lines.push(match shot["camera"]["id"].as_u64() {
+            Some(id) => format!(
+                "at {time_s} s through #{id} {}",
+                text(&shot["camera"]["name"])
+            ),
+            None => format!("at {time_s} s, from the person's view"),
+        });
+    }
+    lines
 }
 
 fn selection_lines(selection: &Value, shown: &Value) -> Vec<String> {
@@ -1536,6 +1642,8 @@ mod tests {
         for command in [
             WorldCommands::Screenshot {
                 dir: Some(dir.clone()),
+                time_s: None,
+                camera: None,
                 out: Out::default(),
             },
             WorldCommands::Selection {
@@ -1654,10 +1762,10 @@ mod tests {
                 rule.code
             );
         }
-        // Nothing else in backticks but the example line, the three flags
-        // and `show`: a code the lint no longer has would be one more.
+        // The other backticks are the example line, four flags, `show` and
+        // the eight timed-output fields: no retired rule may hide among them.
         let named = section.matches('`').count() / 2;
-        assert_eq!(named, lint::RULES.len() + 5, "{section}");
+        assert_eq!(named, lint::RULES.len() + 14, "{section}");
     }
 
     /// The user documentation's table of codes is the lint's own list: the
@@ -1807,7 +1915,12 @@ mod tests {
                     .map(|(.., status, reply)| (*status, reply.clone()))
                     .unwrap_or((404, json!({"error": "no such endpoint"})));
                 keep.lock().unwrap().push(request);
-                let text = reply.to_string();
+                // A string is sent as written: a reply in the app's own
+                // spelling, pretty-printed, numbers as it wrote them.
+                let text = match reply {
+                    Value::String(text) => text,
+                    reply => reply.to_string(),
+                };
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
@@ -2024,6 +2137,7 @@ mod tests {
         WorldCommands::Lint {
             dir: Some(dir.to_path_buf()),
             at: None,
+            time_s: None,
             strict,
             out: Out { json },
         }
@@ -2103,6 +2217,446 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// One of the tracked-dolly scene's batches (`stage`, `keys` or
+    /// `refused`) as an author sends it: the fixture the world-agent crate's
+    /// tests share (`tests/tracked-dolly.json`).
+    fn tracked_dolly(batch: &str) -> String {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../world-agent/tests/tracked-dolly.json");
+        let scene: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        json!({"ops": scene[batch]["ops"]}).to_string()
+    }
+
+    fn submitted(dir: &Path, batch: String) -> WorldCommands {
+        WorldCommands::Submit {
+            dir: Some(dir.to_path_buf()),
+            batch: Some(batch),
+            author: "test".into(),
+            message: None,
+            at: None,
+            expected_revision: None,
+            out: Out::default(),
+        }
+    }
+
+    fn timed_lint(dir: &Path, time_s: f64) -> WorldCommands {
+        WorldCommands::Lint {
+            dir: Some(dir.to_path_buf()),
+            at: None,
+            time_s: Some(time_s),
+            strict: false,
+            out: Out { json: true },
+        }
+    }
+
+    fn pose<'a>(report: &'a Value, name: &str) -> &'a Value {
+        report["poses"]
+            .as_array()
+            .and_then(|poses| poses.iter().find(|pose| pose["name"] == name))
+            .unwrap_or_else(|| panic!("no pose for {name}: {report}"))
+    }
+
+    /// Within the format's conformance tolerance, 1e-6, for metres and
+    /// degrees.
+    fn near(actual: &Value, expected: [f64; 3], what: &str) {
+        for (axis, expected) in expected.into_iter().enumerate() {
+            let value = actual[axis].as_f64().unwrap_or(f64::NAN);
+            assert!(
+                (value - expected).abs() <= 1e-6,
+                "{what}: {actual} is not {expected} on axis {axis}"
+            );
+        }
+    }
+
+    /// The tracked-dolly scene through the commands, with no app: a
+    /// parented actor and a dolly staged by spawns and keyed by patches,
+    /// linted at the clip's start, middle and end; verified, and read again
+    /// by a fresh command as a reopened package is; then a batch with a bad
+    /// key refused whole, the files as they were.
+    #[tokio::test]
+    async fn a_keyed_package_lints_at_a_time_with_no_app_and_refuses_a_bad_key_whole() {
+        let dir = package("timed-lint");
+        for (batch, revision) in [("stage", 1), ("keys", 2)] {
+            let said = say(submitted(&dir, tracked_dolly(batch))).await.unwrap();
+            assert!(!said.failed, "{said:?}");
+            let committed = format!("committed revision {revision}");
+            assert!(said.out[0].starts_with(&committed), "{said:?}");
+        }
+        // The head is 2 m across from the lens, 0.4 m below it and 6 m
+        // ahead all the way along: the dolly and the actor move together.
+        let focus = (2.0_f64 * 2.0 + 0.4 * 0.4 + 6.0 * 6.0).sqrt();
+        let mut reports = Vec::new();
+        for (time_s, x, turn) in [(0.0, 0.0, 0.0), (2.0, 2.0, 90.0), (4.0, 4.0, 180.0)] {
+            let said = say(timed_lint(&dir, time_s)).await.unwrap();
+            assert!(!said.failed, "{said:?}");
+            let report: Value = serde_json::from_str(&said.out[0]).unwrap();
+            assert_eq!(report["time_s"], time_s);
+            let actor = pose(&report, "actor");
+            near(&actor["local"]["position"], [x, 0.0, 0.0], "actor");
+            near(
+                &actor["local"]["rotation_degrees"],
+                [0.0, turn, 0.0],
+                "turn",
+            );
+            near(&actor["local"]["scale"], [1.0; 3], "actor's scale");
+            near(
+                &pose(&report, "actor.head")["origin"],
+                [x, 1.6, 0.0],
+                "head",
+            );
+            near(
+                &pose(&report, "dolly")["origin"],
+                [x - 2.0, 2.0, 6.0],
+                "dolly",
+            );
+            let shot = &report["shots"][0];
+            assert_eq!(shot["aims_at"], "actor.head");
+            near(&shot["position"], [x - 2.0, 2.0, 6.0], "the lens");
+            let distance = shot["focus_distance_m"].as_f64().unwrap();
+            assert!(
+                (distance - focus).abs() <= 1e-6,
+                "{distance} is not {focus}"
+            );
+            reports.push(report);
+        }
+        // In text, the second it was read at comes first, then the camera.
+        let said = say(WorldCommands::Lint {
+            dir: Some(dir.clone()),
+            at: None,
+            time_s: Some(2.0),
+            strict: false,
+            out: Out::default(),
+        })
+        .await
+        .unwrap();
+        assert!(!said.failed, "{said:?}");
+        assert_eq!(said.out[0], "at 2 s", "{said:?}");
+        assert!(said.out[1].contains("dolly"), "{said:?}");
+
+        let files =
+            || ["manifest.json", "ops.jsonl"].map(|file| std::fs::read(dir.join(file)).unwrap());
+        let verified = say(WorldCommands::Verify {
+            dir: Some(dir.clone()),
+            out: Out::default(),
+        })
+        .await
+        .unwrap();
+        assert!(!verified.failed, "{verified:?}");
+        // Read again by a fresh command over the files alone: the very
+        // numbers, and nothing written.
+        let before = files();
+        let again = say(timed_lint(&dir, 2.0)).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&again.out[0]).unwrap(),
+            reports[1]
+        );
+        assert_eq!(files(), before, "a lint writes nothing");
+
+        // A right op beside a key at a time already keyed: neither lands.
+        let refused = say(submitted(&dir, tracked_dolly("refused")))
+            .await
+            .unwrap();
+        assert!(refused.failed, "exit 1: {refused:?}");
+        let [error] = &refused.err[..] else {
+            panic!("one reason: {refused:?}")
+        };
+        assert!(
+            error.starts_with(
+                "rejected: op 1: /ModifyEntity/patch/ext-cinematography/track/channels/translation/1/time_s"
+            ),
+            "{error}"
+        );
+        assert_eq!(files(), before, "the refused batch wrote nothing");
+        let again = say(timed_lint(&dir, 2.0)).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&again.out[0]).unwrap(),
+            reports[1]
+        );
+        let verified = say(WorldCommands::Verify {
+            dir: Some(dir.clone()),
+            out: Out::default(),
+        })
+        .await
+        .unwrap();
+        assert!(!verified.failed, "{verified:?}");
+
+        // A time that is not one is refused before anything is read.
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            let error = say(timed_lint(&dir, bad)).await.expect_err("not a time");
+            assert_eq!(error.to_string(), lint::TIME_RULE);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A track that does not read, in a package written by hand (the
+    /// authority would have refused the batch): a timed lint is an error
+    /// that names the entity and the field, never the base pose instead.
+    #[tokio::test]
+    async fn a_timed_lint_of_a_track_that_does_not_read_names_the_entity_and_the_field() {
+        let dir = package("unreadable-track");
+        let manifest = json!({"version": 3, "meta": {"name": "unreadable"}, "entities": [
+            {"id": 1, "name": "walker", "ext-cinematography": {"track": {"channels": {
+                "translation": [{"time_s": 0, "value": [0, 0, 0]},
+                                {"time_s": 0, "value": [1, 0, 0]}]}}}}]});
+        std::fs::write(
+            dir.join(live::MANIFEST),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let error = say(timed_lint(&dir, 1.0))
+            .await
+            .expect_err("a track that does not read")
+            .to_string();
+        assert!(error.starts_with("entity \"walker\" (#1): "), "{error}");
+        assert!(
+            error.contains("/ext-cinematography/track/channels/translation/1/time_s"),
+            "{error}"
+        );
+        // Untimed, the lint reads no track, and reports as it always did.
+        let said = say(WorldCommands::Lint {
+            dir: Some(dir.clone()),
+            at: None,
+            time_s: None,
+            strict: true,
+            out: Out::default(),
+        })
+        .await
+        .unwrap();
+        assert!(!said.failed, "{said:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A screenshot's lines say the moment only when one was asked for:
+    /// through a camera, from the person's view, or neither.
+    #[test]
+    fn a_screenshot_says_its_moment_only_when_it_was_asked_for_one() {
+        let plain = json!({"path": "/w/.live/shot-1.png", "revision": 3, "tip": "sha256:aa",
+                           "at_head": true});
+        assert_eq!(
+            screenshot_lines(&plain),
+            ["/w/.live/shot-1.png", "of revision 3, the head"]
+        );
+        let mut timed = plain.clone();
+        timed["at_head"] = json!(false);
+        timed["time_s"] = json!(1.5);
+        timed["camera"] = Value::Null;
+        assert_eq!(
+            screenshot_lines(&timed),
+            [
+                "/w/.live/shot-1.png",
+                "of revision 3, not the head: the window shows another entry",
+                "at 1.5 s, from the person's view"
+            ]
+        );
+        timed["camera"] = json!({"id": 5, "name": "dolly"});
+        assert_eq!(screenshot_lines(&timed)[2], "at 1.5 s through #5 dolly");
+    }
+
+    /// `world screenshot --time-s --camera` asks the open app for that moment
+    /// through that camera, says which it got, and refuses a time that is
+    /// not one before asking anything.
+    #[tokio::test]
+    async fn a_screenshot_asks_the_app_for_a_moment_and_a_camera_and_says_them() {
+        let reply = json!({"path": "/w/.live/shot-1.png", "revision": 2, "tip": "sha256:aa",
+                           "at_head": true, "time_s": 2.0, "camera": {"id": 5, "name": "dolly"}});
+        let app = fake_app(vec![("GET", "/screenshot", 200, reply.clone())]);
+        let dir = app.dir.path().to_path_buf();
+        let shot = |time_s, camera: Option<&str>, json| WorldCommands::Screenshot {
+            dir: Some(dir.clone()),
+            time_s,
+            camera: camera.map(str::to_string),
+            out: Out { json },
+        };
+        let sent = || app.sent.lock().unwrap().clone();
+
+        let said = say(shot(Some(2.0), Some("dolly"), false)).await.unwrap();
+        assert_eq!(
+            said.out,
+            [
+                "/w/.live/shot-1.png",
+                "of revision 2, the head",
+                "at 2 s through #5 dolly"
+            ]
+        );
+        assert_eq!(
+            sent().last().unwrap().target,
+            "/screenshot?time_s=2&camera=dolly"
+        );
+        let said = say(shot(Some(0.25), Some("#5"), true)).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&said.out[0]).unwrap(), reply);
+        assert_eq!(
+            sent().last().unwrap().target,
+            "/screenshot?time_s=0.25&camera=%235"
+        );
+        // Neither: the person's view now, asked as it always was.
+        say(shot(None, None, false)).await.unwrap();
+        assert_eq!(sent().last().unwrap().target, "/screenshot");
+
+        let asked = sent().len();
+        for bad in [-1.0, f64::NAN, f64::NEG_INFINITY] {
+            let error = say(shot(Some(bad), None, false))
+                .await
+                .expect_err("not a time");
+            assert_eq!(error.to_string(), lint::TIME_RULE);
+        }
+        say(shot(None, Some(" "), false))
+            .await
+            .expect_err("no camera");
+        assert_eq!(sent().len(), asked, "nothing reached the app");
+
+        // The app's refusal is said as it said it, and exits 1.
+        let app = fake_app(vec![(
+            "GET",
+            "/screenshot",
+            404,
+            json!({"error": "no camera entity 'ghost'"}),
+        )]);
+        let said = say(WorldCommands::Screenshot {
+            dir: Some(app.dir.path().to_path_buf()),
+            time_s: None,
+            camera: Some("ghost".into()),
+            out: Out::default(),
+        })
+        .await
+        .unwrap();
+        assert!(said.failed);
+        assert_eq!(said.err, ["no camera entity 'ghost'"]);
+        assert!(said.out.is_empty());
+        // Under --json, the refusal on stdout as one line, and exit 1.
+        let said = say(WorldCommands::Screenshot {
+            dir: Some(app.dir.path().to_path_buf()),
+            time_s: None,
+            camera: Some("ghost".into()),
+            out: Out { json: true },
+        })
+        .await
+        .unwrap();
+        assert!(said.failed, "{said:?}");
+        assert_eq!(said.out, ["{\"error\":\"no camera entity 'ghost'\"}"]);
+        assert!(said.err.is_empty(), "{said:?}");
+
+        // An app older than the moment and the camera answers as it always
+        // has, with the person's view now: that is not what was asked.
+        let older = fake_app(vec![(
+            "GET",
+            "/screenshot",
+            200,
+            json!({"path": "/w/.live/shot-3.png", "revision": 2, "tip": "sha256:aa",
+                   "at_head": true}),
+        )]);
+        let at = |time_s, camera: Option<&str>, json| WorldCommands::Screenshot {
+            dir: Some(older.dir.path().to_path_buf()),
+            time_s,
+            camera: camera.map(str::to_string),
+            out: Out { json },
+        };
+        for (time_s, camera) in [(Some(2.0), None), (None, Some("dolly"))] {
+            let said = say(at(time_s, camera, false)).await.unwrap();
+            assert!(said.failed, "{said:?}");
+            assert_eq!(said.err, [OWN_VIEW]);
+            assert!(said.out.is_empty(), "{said:?}");
+            let said = say(at(time_s, camera, true)).await.unwrap();
+            assert!(said.failed, "{said:?}");
+            assert_eq!(said.out, [json!({"error": OWN_VIEW}).to_string()]);
+            assert!(said.err.is_empty(), "{said:?}");
+        }
+        // Asked for nothing, it is the picture it always was.
+        let said = say(at(None, None, false)).await.unwrap();
+        assert!(!said.failed, "{said:?}");
+        assert_eq!(said.out[0], "/w/.live/shot-3.png");
+
+        // Under --json, the reply as the app wrote it, on one line: the
+        // time it read back is the one printed, not one parsed again.
+        let pretty = "{\n  \"at_head\": true,\n  \"camera\": null,\n  \"path\": \"/w/.live/shot 2.png\",\n  \"revision\": 2,\n  \"time_s\": 0.10\n}\n";
+        let app = fake_app(vec![("GET", "/screenshot", 200, json!(pretty))]);
+        let said = say(WorldCommands::Screenshot {
+            dir: Some(app.dir.path().to_path_buf()),
+            time_s: Some(0.1),
+            camera: None,
+            out: Out { json: true },
+        })
+        .await
+        .unwrap();
+        assert!(!said.failed, "{said:?}");
+        assert_eq!(
+            said.out,
+            [
+                "{\"at_head\":true,\"camera\":null,\"path\":\"/w/.live/shot 2.png\",\"revision\":2,\"time_s\":0.10}"
+            ]
+        );
+    }
+
+    /// Off a real command line: a negative time reaches the command, which
+    /// refuses it in the words the shim and the app use, rather than being
+    /// taken for a flag; a camera's `#id` arrives as written; a time that is
+    /// not a number is clap's to refuse.
+    #[test]
+    fn a_time_and_a_camera_come_off_the_command_line_as_written() {
+        use super::super::{Cli, Commands};
+        use clap::Parser as _;
+
+        let world = |argv: &[&str]| match Cli::try_parse_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?}: {e}"))
+            .command
+        {
+            Commands::World { command } => command,
+            _ => panic!("{argv:?} is not `world`"),
+        };
+        let argv = [
+            "localgpt", "world", "lint", "w.world", "--time-s", "-1", "--json",
+        ];
+        let WorldCommands::Lint {
+            dir, time_s, out, ..
+        } = world(&argv)
+        else {
+            panic!("{argv:?} is not `lint`")
+        };
+        assert_eq!(dir, Some(PathBuf::from("w.world")));
+        assert_eq!(time_s, Some(-1.0));
+        assert!(out.json);
+        assert_eq!(
+            checked_time(time_s).unwrap_err().to_string(),
+            lint::TIME_RULE
+        );
+
+        let argv = [
+            "localgpt",
+            "world",
+            "screenshot",
+            "w.world",
+            "--time-s",
+            "2",
+            "--camera",
+            "#5",
+        ];
+        let WorldCommands::Screenshot {
+            dir,
+            time_s,
+            camera,
+            out,
+        } = world(&argv)
+        else {
+            panic!("{argv:?} is not `screenshot`")
+        };
+        assert_eq!(dir, Some(PathBuf::from("w.world")));
+        assert_eq!(time_s, Some(2.0));
+        assert_eq!(camera.as_deref(), Some("#5"));
+        assert!(!out.json);
+        let argv = ["localgpt", "world", "screenshot", "--time-s=0.25"];
+        let WorldCommands::Screenshot { dir, time_s, .. } = world(&argv) else {
+            panic!("{argv:?} is not `screenshot`")
+        };
+        assert_eq!((dir, time_s), (None, Some(0.25)));
+
+        for argv in [
+            &["localgpt", "world", "lint", "--time-s", "abc"][..],
+            &["localgpt", "world", "screenshot", "--time-s"],
+            &["localgpt", "world", "screenshot", "--camera"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
+
     /// A check must leave what it checks as it found it. An authority that
     /// opens a published package completes it — a base snapshot, the guide
     /// — which is right before a commit and wrong for `lint` run over
@@ -2164,11 +2718,15 @@ mod tests {
     async fn find_resolves_a_phrase_and_asks_rather_than_guesses() {
         let dir = package("find");
         furnish(&dir);
-        // No app, and the world has no opening view: a shot is the view.
-        assert_eq!(
-            lines(find(&dir, "the chair on the left", Some("1A"))).await,
-            ["#3 chair-a", "sides and distance as seen from shot 1A"]
-        );
+        // No app, and the world has no opening view: a shot is the view,
+        // named by its name or its id, and the answer says which it was.
+        for camera in ["1A", "#5", "5"] {
+            assert_eq!(
+                lines(find(&dir, "the chair on the left", Some(camera))).await,
+                ["#3 chair-a", "sides and distance as seen from shot 1A (#5)"],
+                "{camera}"
+            );
+        }
         assert_eq!(
             lines(find(&dir, "the blue chair", None)).await,
             ["#4 chair-b"]

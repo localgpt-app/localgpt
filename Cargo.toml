@@ -48,7 +48,11 @@ rate-limit.new-packages = 10
 # and a pulse turn and breathe about a `pivot` with a `phase`, the `Swing`
 # rocks, and a kind the crate does not know is carried as `Other` — breaking
 # for exhaustive `BehaviorDef` matches.
-openworldformat = "0.5.0"
+# 0.5.3: `ext-cinematography.track` — an entity's local translation, rotation
+# and scale keyed in time (`track_of`, the strict reader that names the field
+# a bad key is in; `transform_at`, `sample_world_at`), which the authority
+# validates and `world-agent::presentation` samples.
+openworldformat = "0.5.3"
 
 # Async runtime
 tokio = { version = "1.50", features = ["full"] }

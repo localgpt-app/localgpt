@@ -33,7 +33,9 @@ use bevy::picking::pointer::{Location, PointerAction, PointerButton, PointerId, 
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
+use localgpt_world_agent::lint;
 use localgpt_world_agent::live::{self, LiveWorld};
+use localgpt_world_agent::presentation::{self, Sampler};
 use localgpt_world_types as wt;
 use serde_json::{Value, json};
 
@@ -100,6 +102,27 @@ pub struct LiveEndpoint {
     pub token: String,
 }
 
+/// A screenshot of a moment (`GET /screenshot?time_s=…&camera=…`): the world
+/// sampled then, rendered offscreen through the camera asked for, or from
+/// where the person's camera stands. Nothing of it is written: the scene is
+/// posed at that moment for the frames the offscreen camera renders, and the
+/// clock's poses are back the frame after ([`capture_sampled_shots`]).
+struct SampledShot {
+    path: PathBuf,
+    /// The document on screen, at `time_s`.
+    sampler: Sampler,
+    time_s: f64,
+    view: Transform,
+    projection: Projection,
+    size: UVec2,
+    /// The offscreen camera and its image, once made.
+    camera: Option<(Entity, Handle<Image>)>,
+    /// The entities posed for it, to hand back to the clock.
+    posed: Vec<Entity>,
+    /// Frames the camera renders before the picture is taken.
+    frames_left: u8,
+}
+
 /// The open live world and the canvas's own bookkeeping.
 #[derive(Resource)]
 pub(crate) struct Live {
@@ -115,6 +138,8 @@ pub(crate) struct Live {
     preview: Option<Timer>,
     /// Screenshots to take this frame.
     shots: Vec<PathBuf>,
+    /// Screenshots of a moment, taken one after another.
+    sampled_shots: VecDeque<SampledShot>,
     shot_count: u32,
     /// Calls the second system answers (camera, selection, screenshots).
     deferred: Vec<Call>,
@@ -134,6 +159,9 @@ pub(crate) struct Live {
     pub(crate) review: bool,
     /// The batch on the canvas awaiting the person's decision.
     proposal: Option<Proposal>,
+    /// A panel's held edit (a drag on a field), shown ahead of the document
+    /// until the commit it lets go as, a seek, a proposal or a replay.
+    held: Vec<Patched>,
     /// Every proposal so far, for `GET /proposals`.
     proposals: Vec<ProposalRecord>,
     /// A person's input, synthesized — the queue `POST /input` fills, one
@@ -607,48 +635,30 @@ pub fn setup_live(app: &mut App, dir: &Path, review: bool) -> anyhow::Result<()>
         dir.display()
     );
 
-    // At main's tip, which is what the scene is built from — once a branch
-    // has been committed, the last line is a branch's.
-    let view = localgpt_world_editor::Editor::open_at(
-        world.base().clone(),
-        world.entries().to_vec(),
-        world.main_tip().as_deref(),
-    )
-    .map_err(|e| anyhow::anyhow!("the history doesn't open as a tree: {e}"))?;
-    app.insert_resource(Live {
-        camera: world.head_manifest().camera.clone(),
-        world,
-        view,
-        calls: Mutex::new(rx),
-        started: false,
-        guard: Timer::from_seconds(0.5, TimerMode::Repeating),
-        preview: None,
-        shots: Vec::new(),
-        shot_count: 0,
-        deferred: Vec::new(),
-        replay: None,
-        history_dirty: true,
-        thumbs_dirty: true,
-        status: None,
-        review: review || std::env::var("LOCALGPT_REVIEW").is_ok_and(|v| v == "1"),
-        proposal: None,
-        proposals: Vec::new(),
-        synthetic: std::env::var("LOCALGPT_SYNTHETIC_INPUT")
-            .is_ok_and(|v| v == "1")
-            .then(VecDeque::new),
-    })
-    .insert_resource(Endpoint(endpoint))
-    .insert_resource(LiveEndpoint { url, token })
-    .init_resource::<LiveHistory>()
-    .init_resource::<LiveReview>()
-    .init_resource::<RenderedPrimary>()
-    .add_message::<SeekTo>()
-    .add_message::<ReviewDecision>()
-    .add_plugins((
-        super::canvas_edit::CanvasEditPlugin,
-        super::shots::ShotsPlugin,
-    ));
+    let (live, presentation) = canvas(world, rx, review)?;
+    app.insert_resource(live)
+        .insert_resource(presentation)
+        .insert_resource(Endpoint(endpoint))
+        .insert_resource(LiveEndpoint { url, token })
+        .init_resource::<LiveHistory>()
+        .init_resource::<LiveReview>()
+        .init_resource::<RenderedPrimary>()
+        .add_message::<SeekTo>()
+        .add_message::<ReviewDecision>()
+        .add_plugins((
+            super::canvas_edit::CanvasEditPlugin,
+            super::shots::ShotsPlugin,
+        ));
     app.add_systems(Update, review_keys.before(live_world))
+        // One clock poses the frame, before the canvas applies what came in
+        // (`live_world`). The person's own edits are not ordered against
+        // it: a drag of an entity the time moves may show a frame late.
+        .add_systems(
+            Update,
+            super::behaviors::present_tick
+                .in_set(super::behaviors::Present)
+                .before(live_world),
+        )
         // After the frame's last propagation: the pose the renderer gets.
         .add_systems(
             PostUpdate,
@@ -660,7 +670,7 @@ pub fn setup_live(app: &mut App, dir: &Path, review: bool) -> anyhow::Result<()>
         )
         .add_systems(
             Update,
-            (live_world, live_view, perform_song)
+            (live_world, live_view, capture_sampled_shots, perform_song)
                 .chain()
                 .after(super::canvas_edit::PersonEdits),
         );
@@ -668,6 +678,49 @@ pub fn setup_live(app: &mut App, dir: &Path, review: bool) -> anyhow::Result<()>
         app.add_systems(Update, offscreen_canvas);
     }
     Ok(())
+}
+
+/// The canvas's bookkeeping over an open package, and its presentation: the
+/// document on screen, shown at the presentation clock's time.
+fn canvas(
+    world: LiveWorld,
+    calls: Receiver<Call>,
+    review: bool,
+) -> anyhow::Result<(Live, super::behaviors::LivePresentation)> {
+    // At main's tip, which is what the scene is built from — once a branch
+    // has been committed, the last line is a branch's.
+    let view = localgpt_world_editor::Editor::open_at(
+        world.base().clone(),
+        world.entries().to_vec(),
+        world.main_tip().as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("the history doesn't open as a tree: {e}"))?;
+    let presentation = super::behaviors::LivePresentation::new(view.doc().to_manifest());
+    let live = Live {
+        camera: world.head_manifest().camera.clone(),
+        world,
+        view,
+        calls: Mutex::new(calls),
+        started: false,
+        guard: Timer::from_seconds(0.5, TimerMode::Repeating),
+        preview: None,
+        shots: Vec::new(),
+        sampled_shots: VecDeque::new(),
+        shot_count: 0,
+        deferred: Vec::new(),
+        replay: None,
+        history_dirty: true,
+        thumbs_dirty: true,
+        status: None,
+        review: review || std::env::var("LOCALGPT_REVIEW").is_ok_and(|v| v == "1"),
+        proposal: None,
+        held: Vec::new(),
+        proposals: Vec::new(),
+        synthetic: std::env::var("LOCALGPT_SYNTHETIC_INPUT")
+            .is_ok_and(|v| v == "1")
+            .then(VecDeque::new),
+    };
+    Ok((live, presentation))
 }
 
 /// A pending proposal is decided from the keyboard: Enter accepts, Esc
@@ -751,6 +804,9 @@ fn propose(
         }
     };
     let changes = live::describe_ops(&ingested.ops);
+    // A held preview ends: the proposal is read against the document, and
+    // shown on it.
+    let_go(live, applier);
     applier.apply_ops(&for_scene(&ingested.ops, live.world.dir()));
     let n = live.proposals.len() as u64 + 1;
     live.proposals.push(ProposalRecord {
@@ -932,6 +988,8 @@ fn seek(
     let delta = live.view.goto(tip).map_err(|e| e.to_string())?;
     note_camera(live, &delta.ops);
     applier.apply_ops(&for_scene(&delta.ops, live.world.dir()));
+    // A held preview ends, as the entry sought stands it.
+    let_go(live, applier);
     live.preview = Some(Timer::from_seconds(0.8, TimerMode::Once));
     live.history_dirty = true;
     live.thumbs_dirty = true;
@@ -1151,28 +1209,11 @@ fn person_edit(
         PersonIntent::Reparent { moved, .. } => moved.iter().map(|m| m.id).collect(),
         _ => Vec::new(),
     };
+    // A held preview ends here: this is the commit it lets go as, or another
+    // edit, and either way the document shows again.
+    let_go(live, applier);
     let refuse = |live: &mut Live, applier: &mut OpsApplier<'_, '_>, why: String| {
-        let ops: Vec<wt::EditOp> = restore
-            .iter()
-            .filter_map(|id| live.view.doc().get(*id))
-            .map(|entity| wt::EditOp::ModifyEntity {
-                id: entity.id,
-                patch: wt::EntityPatch {
-                    name: Some(entity.name.clone()),
-                    transform: Some(entity.transform.clone()),
-                    parent: Some(entity.parent),
-                    // A shape only where there is one: clearing it would
-                    // take a mesh's away.
-                    shape: entity.shape.clone().map(Some),
-                    material: Some(entity.material.clone()),
-                    light: Some(entity.light.clone()),
-                    ..Default::default()
-                },
-            })
-            .collect();
-        if !ops.is_empty() {
-            applier.apply_ops(&for_scene(&ops, live.world.dir()));
-        }
+        put_back(live, applier, &restore);
         eprintln!("[live] refused: {why}");
         live.status = Some(format!("refused: {why}"));
     };
@@ -1396,18 +1437,21 @@ fn person_edit(
 
 /// A panel's held edit on the canvas: each entity as its patch would
 /// leave it, folded as the authority folds a batch, applied to the scene
-/// alone. Nothing is committed, and the next thing the canvas applies —
-/// the commit the drag lets go as, a seek — shows the document again.
-/// While a replay or a proposal holds the canvas, a preview waits for it.
-fn person_preview(live: &Live, applier: &mut OpsApplier<'_, '_>, edits: &[Patched]) {
+/// and held, so the clock draws it too ([`on_screen`]). Nothing is
+/// committed, and the next thing the canvas applies — the commit the drag
+/// lets go as, a seek, a proposal, a replay — shows the document again; so
+/// does a preview of the values the document holds. While a replay or a
+/// proposal holds the canvas, a preview waits for it. `true` when what the
+/// canvas shows changed.
+fn person_preview(live: &mut Live, applier: &mut OpsApplier<'_, '_>, edits: &[Patched]) -> bool {
     if live.replay.is_some() || live.proposal.is_some() {
-        return;
+        return false;
     }
     let ops: Vec<wt::EditOp> = edits
         .iter()
         .filter_map(|edit| {
             let entity = live.view.doc().get(edit.id)?;
-            let shown = live::patched_entity(entity, &edit.patch).ok()?;
+            let shown = previewed(entity, &edit.patch)?;
             let touched = |field: &str| edit.patch.get(field).is_some();
             Some(wt::EditOp::ModifyEntity {
                 id: entity.id,
@@ -1425,6 +1469,106 @@ fn person_preview(live: &Live, applier: &mut OpsApplier<'_, '_>, edits: &[Patche
     if !ops.is_empty() {
         applier.apply_ops(&for_scene(&ops, live.world.dir()));
     }
+    // Held only while it differs from the document: a preview of the values
+    // the document holds is the hand letting go.
+    let differs = edits.iter().any(|edit| {
+        live.view.doc().get(edit.id).is_some_and(|entity| {
+            previewed(entity, &edit.patch).is_some_and(|shown| shown != *entity)
+        })
+    });
+    let held = if differs { edits.to_vec() } else { Vec::new() };
+    let changed = held != live.held;
+    live.held = held;
+    changed
+}
+
+/// End a held preview: what it moved goes back where the view's document
+/// stands it. A commit, a seek, a proposal or a replay does this.
+fn let_go(live: &mut Live, applier: &mut OpsApplier<'_, '_>) {
+    let held: Vec<u64> = std::mem::take(&mut live.held)
+        .iter()
+        .map(|edit| edit.id)
+        .collect();
+    put_back(live, applier, &held);
+}
+
+/// Put these entities of the scene back where the view's document stands
+/// them: what a gesture, a panel or a preview moved ahead of it.
+fn put_back(live: &Live, applier: &mut OpsApplier<'_, '_>, ids: &[u64]) {
+    let ops: Vec<wt::EditOp> = ids
+        .iter()
+        .filter_map(|id| live.view.doc().get(*id))
+        .map(|entity| wt::EditOp::ModifyEntity {
+            id: entity.id,
+            patch: wt::EntityPatch {
+                name: Some(entity.name.clone()),
+                transform: Some(entity.transform.clone()),
+                parent: Some(entity.parent),
+                // A shape only where there is one: clearing it would
+                // take a mesh's away.
+                shape: entity.shape.clone().map(Some),
+                material: Some(entity.material.clone()),
+                light: Some(entity.light.clone()),
+                ..Default::default()
+            },
+        })
+        .collect();
+    if !ops.is_empty() {
+        applier.apply_ops(&for_scene(&ops, live.world.dir()));
+    }
+}
+
+/// An entity as a held edit shows it: the fields a preview draws (name,
+/// transform, shape, material, light) as the patch leaves them, the rest as
+/// the document holds them. `None` for a patch that does not read.
+fn previewed(entity: &wt::WorldEntity, patch: &Value) -> Option<wt::WorldEntity> {
+    let mut shown = entity.clone();
+    let patched = live::patched_entity(&shown, patch).ok()?;
+    let touched = |field: &str| patch.get(field).is_some();
+    if touched("name") {
+        shown.name = patched.name;
+    }
+    if touched("transform") {
+        shown.transform = patched.transform;
+    }
+    if touched("shape") {
+        shown.shape = patched.shape;
+    }
+    if touched("material") {
+        shown.material = patched.material;
+    }
+    if touched("light") {
+        shown.light = patched.light;
+    }
+    Some(shown)
+}
+
+/// The document the scene shows: the replayed frame during a replay, else
+/// the pending proposal, else the entry on screen with a held preview
+/// folded in. What the presentation samples, so what the clock draws and
+/// what a timed screenshot pictures; never what a commit or the lint reads.
+fn on_screen(live: &Live) -> wt::WorldManifest {
+    if let Some(replay) = &live.replay {
+        return replay.shown.clone();
+    }
+    if let Some(proposal) = &live.proposal {
+        return proposal.shown.clone();
+    }
+    let mut manifest = live.view.doc().to_manifest();
+    for edit in &live.held {
+        let Some(shown) = live
+            .view
+            .doc()
+            .get(edit.id)
+            .and_then(|entity| previewed(entity, &edit.patch))
+        else {
+            continue;
+        };
+        if let Some(slot) = manifest.entities.iter_mut().find(|e| e.id == shown.id) {
+            *slot = shown;
+        }
+    }
+    manifest
 }
 
 /// The batch hanging `moved` under `parent` (`None`: at the top), each
@@ -1719,7 +1863,7 @@ const ENDPOINTS: &[(&str, &str)] = &[
     ),
     (
         "GET /screenshot",
-        "render the view now; replies with the PNG's path",
+        "render the view now, or one moment (?time_s=<seconds>) through one camera (&camera=<name or id>: its name, or its id as #5, written %235 in a URL; a bare number that is no entity's name is read as an id) without moving the person's camera, the selected shot or the playhead; the actors on screen stand at that moment for the few frames it takes, and what the song's modulations drive stays at the playhead; replies once the PNG is written, with its path, time_s and camera",
     ),
     ("GET /selection", "what the person has selected"),
     (
@@ -1758,6 +1902,7 @@ pub(super) fn live_world(
     mut snapshot: ResMut<LiveHistory>,
     mut shots_snapshot: ResMut<super::shots::LiveShots>,
     mut review: ResMut<LiveReview>,
+    mut presentation: ResMut<super::behaviors::LivePresentation>,
     mut thumbs_dirty: ResMut<super::shots::ThumbsDirty>,
     mut seeks: MessageReader<SeekTo>,
     mut intents: MessageReader<PersonIntent>,
@@ -1951,6 +2096,10 @@ pub(super) fn live_world(
                                     }
                                 }
                             });
+                            // A held preview ends; the canvas shows the
+                            // replay from here on.
+                            let_go(live, &mut applier);
+                            live.history_dirty = true;
                             live.replay = Some(Replay {
                                 frames,
                                 next: 0,
@@ -2069,8 +2218,10 @@ pub(super) fn live_world(
 
     // A panel's held edits, shown ahead of the document — before the
     // commits, so a drag let go in the same frame lands as committed.
+    // Whether the document the scene shows changed this frame.
+    let mut reshow = false;
     for preview in previews.read() {
-        person_preview(live, &mut applier, &preview.0);
+        reshow |= person_preview(live, &mut applier, &preview.0);
     }
 
     // A person's edits, committed at the entry on screen.
@@ -2142,6 +2293,10 @@ pub(super) fn live_world(
     }
     if live.history_dirty {
         live.history_dirty = false;
+        // Chosen by what holds the canvas: a refusal in the middle of a
+        // replay or a proposal sets this too, and must not put the view's
+        // document back under it.
+        reshow = true;
         snapshot.set_if_neq(publish(live));
         shots_snapshot.set_if_neq(publish_shots(live));
         review.set_if_neq(publish_review(live));
@@ -2217,6 +2372,11 @@ pub(super) fn live_world(
             );
             live.replay = None;
         }
+        // Every frame of it, and the document again once it is over.
+        reshow = true;
+    }
+    if reshow {
+        presentation.show(on_screen(live));
     }
 
     if live.guard.tick(time.delta()).just_finished() {
@@ -2271,12 +2431,199 @@ type Drawn = (
     Option<&'static ChildOf>,
 );
 
+/// What a screenshot of a moment asks for (`?time_s=…&camera=…`), read
+/// against the document on screen: the time, when one is given, and the
+/// camera entity, when one is named ([`referenced`]'s rule: its name, or its
+/// id as `#5`, `%235` in the URL). A refusal is the reply, in the read
+/// endpoints' `{"error": …}` shape: 400 for an argument that is not a time
+/// or a reference, 404 for a camera the document lacks.
+///
+/// [`referenced`]: localgpt_world_agent::find::referenced
+fn screenshot_selection<'a>(
+    query: &str,
+    manifest: &'a wt::WorldManifest,
+) -> Result<(Option<f64>, Option<&'a wt::WorldEntity>), Reply> {
+    let refuse = |status, why: String| Reply::status(status, json!({ "error": why }));
+    let time_s = match param(query, "time_s") {
+        None => None,
+        Some(value) => Some(
+            value
+                .parse::<f64>()
+                .map_err(|_| lint::TIME_RULE.to_string())
+                .and_then(lint::checked_time)
+                .map_err(|why| refuse(400, why))?,
+        ),
+    };
+    let Some(reference) = param(query, "camera") else {
+        return Ok((time_s, None));
+    };
+    if reference.trim().is_empty() {
+        return Err(refuse(
+            400,
+            "camera=<name or id>: an entity's name, or its id as #5, written %235 in a URL; a \
+             bare number that is no entity's name is read as an id"
+                .into(),
+        ));
+    }
+    // The rule `localgpt world find --camera` reads a camera by.
+    let entity = localgpt_world_agent::find::referenced(manifest, &reference).ok_or_else(|| {
+        refuse(
+            404,
+            format!("no entity '{reference}' in the world on screen"),
+        )
+    })?;
+    if wt::cinematography::CameraComponent::of(entity).is_none() {
+        return Err(refuse(
+            404,
+            format!(
+                "'{}' (#{}) is not a camera: it has no ext-cinematography camera",
+                entity.name, entity.id.0
+            ),
+        ));
+    }
+    Ok((time_s, Some(entity)))
+}
+
+/// The screenshot a query asks for, ready to take: the document on screen
+/// sampled at the time asked (the shared playhead's, when only a camera is
+/// named), and the view through that camera at that time — its parents, aim
+/// and focus entities sampled with it — or else from where the person's
+/// camera stands. With it, the reply's `camera`: `{id, name}`, or null.
+fn sampled_screenshot(
+    query: &str,
+    presentation: &super::behaviors::LivePresentation,
+    person: Option<(&Transform, &Projection)>,
+    size: UVec2,
+    path: PathBuf,
+) -> Result<(SampledShot, Value), Reply> {
+    let source = presentation.source();
+    let (time_s, camera) = screenshot_selection(query, source)?;
+    let time_s = time_s.unwrap_or(presentation.clock.at);
+    let mut sampler = Sampler::new(source.clone());
+    sampler
+        .at(time_s)
+        .map_err(|e| Reply::status(422, json!({ "error": presentation::explain(source, &e) })))?;
+    let (view, projection, size, named) = match camera {
+        Some(camera) => {
+            let world = sampler.sampled();
+            let shot = world
+                .entities
+                .iter()
+                .find(|entity| entity.id == camera.id)
+                .and_then(|entity| localgpt_world_bevy::camera::shot_camera_in(entity, world))
+                .ok_or_else(|| {
+                    Reply::status(
+                        404,
+                        json!({ "error": format!("'{}' has no view", camera.name) }),
+                    )
+                })?;
+            let aspect = (shot.frame.aspect as f32).max(0.1);
+            let height = ((size.x as f32 / aspect).round() as u32).clamp(1, 4 * size.x);
+            (
+                shot.transform,
+                Projection::Perspective(shot.projection),
+                UVec2::new(size.x, height),
+                json!({ "id": camera.id.0, "name": camera.name }),
+            )
+        }
+        None => {
+            let (transform, projection) = person.ok_or_else(|| {
+                Reply::status(404, json!({ "error": "no camera to look from: name one" }))
+            })?;
+            (*transform, projection.clone(), size, Value::Null)
+        }
+    };
+    let shot = SampledShot {
+        path,
+        sampler,
+        time_s,
+        view,
+        projection,
+        size,
+        camera: None,
+        posed: Vec::new(),
+        frames_left: SAMPLED_SHOT_FRAMES,
+    };
+    Ok((shot, named))
+}
+
+/// Frames a sampled screenshot's offscreen camera renders before the picture
+/// is taken, as a shot's thumbnail does: a camera made this frame is not
+/// always drawn by it.
+const SAMPLED_SHOT_FRAMES: u8 = 3;
+
+/// Take the sampled screenshots, one at a time. While one is being taken the
+/// scene is posed at its moment, as [`super::behaviors::present_tick`] poses
+/// it at the clock's — the same entities, the same behaviors — and an
+/// offscreen camera renders the view asked for; the picture is taken on its
+/// last frame. The frame after, the clock's poses are already back (the
+/// presentation runs first), what the clock no longer moves is put back where
+/// the document stands it, and the camera is gone. Nothing is committed, and
+/// neither the person's camera, the shot they look through, nor the playhead
+/// is touched.
+fn capture_sampled_shots(
+    mut live: ResMut<Live>,
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    presentation: Res<super::behaviors::LivePresentation>,
+    mut scene: Query<super::behaviors::Presented, super::behaviors::Staged>,
+) {
+    let Some(shot) = live.sampled_shots.front_mut() else {
+        return;
+    };
+    let (camera, image) = shot.camera.get_or_insert_with(|| {
+        let image = super::offscreen::create_offscreen_image(&mut images, shot.size.x, shot.size.y);
+        let camera = commands
+            .spawn((
+                Camera3d::default(),
+                Camera::default(),
+                bevy::camera::RenderTarget::Image(image.clone().into()),
+                shot.projection.clone(),
+                shot.view,
+                Name::new("sampled screenshot"),
+            ))
+            .id();
+        (camera, image)
+    });
+    let (camera, image) = (*camera, image.clone());
+    if shot.frames_left == 0 {
+        // Taken. Whatever the clock does not move now (the document may have
+        // changed meanwhile) goes back where the document stands it.
+        for &entity in &shot.posed {
+            if !presentation.draws(entity)
+                && let Ok((_, mut transform, Some(tag), _)) = scene.get_mut(entity)
+                && let Some(authored) = presentation.sampler().entity(tag.world_id.0)
+            {
+                transform.set_if_neq(localgpt_world_bevy::transform(&authored.transform));
+            }
+        }
+        commands.entity(camera).despawn();
+        live.sampled_shots.pop_front();
+        // A thumbnail rendered while the scene stood at the shot's moment
+        // is rendered again from the clock's.
+        live.thumbs_dirty = true;
+        return;
+    }
+    let posed = &mut shot.posed;
+    super::behaviors::pose_scene(&shot.sampler, shot.time_s, &mut scene, |entity| {
+        if !posed.contains(&entity) {
+            posed.push(entity);
+        }
+    });
+    shot.frames_left -= 1;
+    if shot.frames_left == 0 {
+        commands
+            .spawn(Screenshot::image(image))
+            .observe(save_to_disk(shot.path.clone()));
+    }
+}
+
 /// The view side: the camera, screenshots, the selection.
 #[allow(clippy::too_many_arguments)] // a Bevy system; the repo's convention
 fn live_view(
     mut live: ResMut<Live>,
     mut commands: Commands,
-    mut camera: Query<&mut Transform, With<FlyCam>>,
+    mut camera: Query<(&mut Transform, &Projection), With<FlyCam>>,
     cameras: Query<(&Camera, &GlobalTransform), With<FlyCam>>,
     selection: Option<Res<InspectorSelection>>,
     gen_entities: Query<&GenEntity>,
@@ -2290,10 +2637,12 @@ fn live_view(
     rendered: Res<RenderedPrimary>,
     time: Res<Time>,
     soundtrack: Option<Res<localgpt_world_bevy::modulation::Soundtrack>>,
+    presentation: Res<super::behaviors::LivePresentation>,
+    windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     let live = &mut *live;
     if let Some(def) = live.camera.take()
-        && let Ok(mut transform) = camera.single_mut()
+        && let Ok((mut transform, _)) = camera.single_mut()
     {
         *transform = Transform::from_translation(Vec3::from_array(def.position))
             .looking_at(Vec3::from_array(def.look_at), Vec3::Y);
@@ -2307,20 +2656,60 @@ fn live_view(
                 .dir()
                 .join(live::LIVE)
                 .join(format!("shot-{}.png", live.shot_count));
-            let _ = std::fs::remove_file(&path);
-            live.shots.push(path.clone());
             // What the picture shows, which is the view's entry — not the
             // head's, when the person is looking elsewhere in the history.
-            Reply {
-                status: 200,
-                body: json!({
-                    "path": path,
-                    "revision": live.view.revision(),
-                    "tip": live.view.tip(),
-                    "at_head": live.view.tip().map(str::to_string) == live.world.main_tip(),
-                }),
-                content_type: "application/json",
-                wait_for: Some(path),
+            let mut body = json!({
+                "path": path,
+                "revision": live.view.revision(),
+                "tip": live.view.tip(),
+                "at_head": live.view.tip().map(str::to_string) == live.world.main_tip(),
+            });
+            let sampled = ["time_s", "camera"]
+                .iter()
+                .any(|key| param(&call.query, key).is_some());
+            let taken = if sampled {
+                // As large as the person's view: the window, else the
+                // image the canvas renders into.
+                let size = windows
+                    .single()
+                    .ok()
+                    .map(Window::physical_size)
+                    .or_else(|| offscreen.as_ref().map(|o| UVec2::new(o.width, o.height)))
+                    .filter(|size| size.x > 0 && size.y > 0)
+                    .unwrap_or(UVec2::new(1280, 720))
+                    .min(UVec2::splat(4096));
+                sampled_screenshot(
+                    &call.query,
+                    &presentation,
+                    camera.single().ok(),
+                    size,
+                    path.clone(),
+                )
+                .map(|(shot, named)| {
+                    body["time_s"] = json!(shot.time_s);
+                    body["camera"] = named;
+                    live.sampled_shots.push_back(shot);
+                })
+            } else {
+                live.shots.push(path.clone());
+                Ok(())
+            };
+            match taken {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&path);
+                    // Held until the picture is written: by then the moment
+                    // it shows has been put back.
+                    Reply {
+                        status: 200,
+                        body,
+                        content_type: "application/json",
+                        wait_for: Some(path),
+                    }
+                }
+                Err(refusal) => {
+                    live.shot_count -= 1;
+                    refusal
+                }
             }
         } else {
             // The entity as the person sees it: on a branch, the head may
@@ -2379,6 +2768,13 @@ fn live_view(
         let _ = call.reply.send(reply);
     }
 
+    // A plain picture is of the present: it waits while a screenshot of a
+    // moment holds the scene at another one, and is taken the frame after
+    // the last of those is done. Taken in this frame, no moment's posing
+    // begins in it (the queue is empty).
+    if !live.sampled_shots.is_empty() {
+        return;
+    }
     for path in std::mem::take(&mut live.shots) {
         // The window's surface — or the image the canvas renders into
         // when it has one (headless, or `LOCALGPT_OFFSCREEN_SHOTS=1`).
@@ -2803,6 +3199,593 @@ mod tests {
             assert_eq!(mode(path.parent().unwrap()), 0o700);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_screenshot_selection_resolves_a_moving_camera_and_target_at_one_time() {
+        let manifest: wt::WorldManifest = serde_json::from_value(json!({
+            "version": 3,
+            "meta": {"name": "selection"},
+            "entities": [
+                {"id": 1, "name": "actor", "ext-cinematography": {"track": {"channels": {
+                    "translation": [{"time_s": 0, "value": [0, 0, 0]}, {"time_s": 4, "value": [4, 0, 0]}]
+                }}}},
+                {"id": 2, "name": "dolly", "ext-cinematography": {
+                    "camera": {"aim_entity": 1, "focus_entity": 1},
+                    "track": {"channels": {"translation": [
+                        {"time_s": 0, "value": [-2, 2, 6]}, {"time_s": 4, "value": [2, 2, 6]}
+                    ]}}
+                }}
+            ]
+        }))
+        .unwrap();
+        use super::super::behaviors::LivePresentation;
+        use wt::cinematography::{CameraComponent, focus_distance_of};
+
+        let mut presentation = LivePresentation::new(manifest.clone());
+        let person = Transform::from_xyz(9.0, 9.0, 9.0);
+        let lens = Projection::default();
+        let size = UVec2::new(1280, 720);
+        let take = |presentation: &LivePresentation, query: &str| {
+            sampled_screenshot(
+                query,
+                presentation,
+                Some((&person, &lens)),
+                size,
+                PathBuf::from("shot.png"),
+            )
+        };
+
+        let Ok((shot, named)) = take(&presentation, "time_s=2&camera=dolly") else {
+            panic!("a dolly at two seconds")
+        };
+        assert_eq!(shot.time_s, 2.0);
+        assert_eq!(named, json!({"id": 2, "name": "dolly"}));
+        // Halfway along its keys the dolly is at x = -2 + 4 × 2/4 = 0, and
+        // the actor it aims at at x = 4 × 2/4 = 2: the look runs between.
+        let at = shot.view.translation;
+        assert!((at - Vec3::new(0.0, 2.0, 6.0)).length() < 1e-6, "{at}");
+        let towards = (Vec3::new(2.0, 0.0, 0.0) - at).normalize();
+        assert!(shot.view.forward().dot(towards) > 1.0 - 1e-6);
+        // The picture has the camera's frame, as wide as the person's view.
+        let world = shot.sampler.sampled();
+        let dolly = &world.entities[1];
+        let camera = CameraComponent::of(dolly).unwrap();
+        let looked = localgpt_world_bevy::camera::shot_camera_in(dolly, world).unwrap();
+        // Level: its right stays on the ground.
+        assert!(shot.view.right().y.abs() < 1e-6, "{:?}", shot.view.right());
+        let aspect = looked.frame.aspect as f32;
+        assert_eq!(
+            shot.size,
+            UVec2::new(1280, (1280.0 / aspect).round() as u32)
+        );
+        // Focus at the same moment: √(2² + 2² + 6²).
+        let focus = focus_distance_of(dolly, &camera, world).unwrap();
+        assert!(
+            (focus - (4.0_f64 + 4.0 + 36.0).sqrt()).abs() < 1e-6,
+            "{focus}"
+        );
+        // And the scene is posed for it at that moment: the actor at x = 2.
+        let shown = shot.sampler.shown(&std::collections::HashMap::new());
+        let pose = localgpt_world_bevy::transform(shown.transform(1).unwrap());
+        assert!((pose.translation - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-6);
+
+        // A camera alone is looked through at the playhead's time; a time
+        // alone is taken from where the person stands. The playhead at 3 s
+        // puts the dolly at x = -2 + 4 × 3/4 = 1.
+        presentation.clock.at = 3.0;
+        presentation.sample();
+        let Ok((shot, named)) = take(&presentation, "camera=%232") else {
+            panic!("the dolly by id")
+        };
+        assert_eq!(shot.time_s, 3.0);
+        let at = shot.view.translation;
+        assert!((at - Vec3::new(1.0, 2.0, 6.0)).length() < 1e-6, "{at}");
+        assert_eq!(named["id"], 2);
+        // By the rule `world find --camera` reads a camera by: a bare id,
+        // and a name in another case.
+        for query in ["camera=2", "camera=DOLLY"] {
+            let Ok((_, named)) = take(&presentation, query) else {
+                panic!("{query}: the dolly")
+            };
+            assert_eq!(named, json!({"id": 2, "name": "dolly"}), "{query}");
+        }
+        let Ok((shot, named)) = take(&presentation, "time_s=1.5") else {
+            panic!("the person's view at 1.5 s")
+        };
+        assert_eq!((shot.time_s, named), (1.5, Value::Null));
+        assert_eq!((shot.view, shot.size), (person, size));
+
+        // What cannot be taken is refused, the status saying why.
+        for (query, status) in [
+            ("time_s=-1", 400),
+            ("time_s=NaN", 400),
+            ("time_s=soon", 400),
+            ("camera=", 400),
+            ("camera=ghost", 404),
+            ("camera=%2399", 404),
+            ("camera=actor", 404),
+        ] {
+            match take(&presentation, query) {
+                Ok(_) => panic!("{query} was taken"),
+                Err(reply) => {
+                    assert_eq!(reply.status, status, "{query}: {}", reply.body);
+                    assert!(reply.body["error"].is_string(), "{query}: {}", reply.body);
+                }
+            }
+        }
+        // A track that does not read: 422, naming the entity and the field.
+        let mut broken = manifest;
+        broken.entities[0].extra.insert(
+            wt::cinematography::EXTENSION_NAME.into(),
+            json!({"track": {"channels": {"translation": [
+                {"time_s": 0, "value": [0, 0, 0]}, {"time_s": 0, "value": [1, 0, 0]}]}}}),
+        );
+        match take(&LivePresentation::new(broken), "time_s=1") {
+            Ok(_) => panic!("a broken track was sampled"),
+            Err(reply) => {
+                assert_eq!(reply.status, 422);
+                let why = reply.body["error"].as_str().unwrap();
+                assert!(
+                    why.starts_with("entity \"actor\" (#1): /ext-cinematography/track/"),
+                    "{why}"
+                );
+            }
+        }
+    }
+
+    /// A live canvas with no window: the authority over a package in a
+    /// temporary folder, the scene the ops applier builds, the clock's tick
+    /// and the canvas's systems in `setup_live`'s order — without the API's
+    /// thread, the panels or a renderer. Each frame is 50 ms.
+    struct Canvas {
+        app: App,
+        calls: Sender<Call>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Canvas {
+        /// A package of `entities`, review on or off, the clock held at `at`.
+        fn open(entities: Value, review: bool, at: f64) -> Self {
+            use super::super::{behaviors, plugin, registry, shots};
+            let dir = tempfile::tempdir().unwrap();
+            let manifest = json!({"version": 3, "meta": {"name": "canvas"}, "entities": entities});
+            std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
+            let world = LiveWorld::open(dir.path()).unwrap();
+            let (calls, rx) = channel();
+            let (live, mut presentation) = canvas(world, rx, review).unwrap();
+            presentation.clock = behaviors::PresentationClock {
+                at,
+                playing: false,
+                kept: true,
+            };
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                bevy::asset::AssetPlugin {
+                    file_path: "/".to_string(),
+                    ..default()
+                },
+                bevy::image::ImagePlugin::default(),
+            ))
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Mesh>()
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                Duration::from_millis(50),
+            ))
+            .init_resource::<registry::NameRegistry>()
+            .init_resource::<registry::NextEntityId>()
+            .init_resource::<behaviors::BehaviorState>()
+            .init_resource::<plugin::PendingGltfLoads>()
+            .init_resource::<plugin::PendingWorldSetup>()
+            .init_resource::<LiveHistory>()
+            .init_resource::<LiveReview>()
+            .init_resource::<RenderedPrimary>()
+            .init_resource::<shots::LiveShots>()
+            .init_resource::<shots::ThumbsDirty>()
+            .add_message::<SeekTo>()
+            .add_message::<PersonIntent>()
+            .add_message::<PersonPreview>()
+            .add_message::<shots::ShotOps>()
+            .add_message::<ReviewDecision>()
+            .insert_resource(live)
+            .insert_resource(presentation)
+            .add_systems(Startup, super::super::audio::init_audio_engine)
+            .add_systems(
+                Update,
+                behaviors::present_tick
+                    .in_set(behaviors::Present)
+                    .before(live_world),
+            )
+            .add_systems(
+                Update,
+                (live_world, live_view, capture_sampled_shots).chain(),
+            );
+            // The scene is built from the head on the first frame.
+            app.update();
+            Self {
+                app,
+                calls,
+                _dir: dir,
+            }
+        }
+
+        fn frame(&mut self) {
+            self.app.update();
+        }
+
+        /// A call to the canvas's API, as the agent's process makes it: it
+        /// is answered on the frame that takes it.
+        fn call(&mut self, method: &str, path: &str, query: &str, body: Value) -> (u16, Value) {
+            let answer = self.send(method, path, query, body);
+            self.frame();
+            let reply = answer.recv_timeout(Duration::from_secs(5)).unwrap();
+            (reply.status, reply.body)
+        }
+
+        /// A call sent, for the next frame to take.
+        fn send(&mut self, method: &str, path: &str, query: &str, body: Value) -> Receiver<Reply> {
+            let (reply, answer) = channel();
+            self.calls
+                .send(Call {
+                    method: method.into(),
+                    path: path.into(),
+                    query: query.into(),
+                    body: body.to_string().into_bytes(),
+                    reply,
+                })
+                .unwrap();
+            answer
+        }
+
+        /// How many plain pictures (of the window) have been asked of the
+        /// renderer so far.
+        fn plain_pictures(&mut self) -> usize {
+            let mut pictures = self.app.world_mut().query::<&Screenshot>();
+            pictures
+                .iter(self.app.world())
+                .filter(|shot| matches!(shot.0, bevy::camera::RenderTarget::Window(_)))
+                .count()
+        }
+
+        fn live(&mut self) -> Mut<'_, Live> {
+            self.app.world_mut().resource_mut::<Live>()
+        }
+
+        /// Where the scene draws the entity with this world id.
+        fn drawn(&self, id: u64) -> Vec3 {
+            let registry = self
+                .app
+                .world()
+                .resource::<super::super::registry::NameRegistry>();
+            let entity = registry
+                .get_entity_by_id(&wt::EntityId(id))
+                .unwrap_or_else(|| panic!("no #{id} in the scene"));
+            self.app
+                .world()
+                .get::<Transform>(entity)
+                .unwrap()
+                .translation
+        }
+
+        /// Where the scene draws the entity of this name.
+        fn named(&self, name: &str) -> Vec3 {
+            let registry = self
+                .app
+                .world()
+                .resource::<super::super::registry::NameRegistry>();
+            let entity = registry
+                .get_entity(name)
+                .unwrap_or_else(|| panic!("no {name} in the scene"));
+            self.app
+                .world()
+                .get::<Transform>(entity)
+                .unwrap()
+                .translation
+        }
+    }
+
+    fn near_v(got: Vec3, expected: [f32; 3]) {
+        assert!(
+            got.distance(Vec3::from_array(expected)) < 1e-4,
+            "{got} is not {expected:?}"
+        );
+    }
+
+    /// A prop that bobs a metre at an eighth of a hertz: the crest at 2 s.
+    fn bobbing(id: u64, name: &str, at: [f32; 3]) -> Value {
+        json!({"id": id, "name": name, "transform": {"position": at},
+               "behaviors": [{"Bob": {"amplitude": 1, "frequency": 0.125}}]})
+    }
+
+    fn patched(id: u64, name: &str, patch: Value) -> Patched {
+        Patched {
+            id,
+            name: name.into(),
+            patch,
+        }
+    }
+
+    #[test]
+    fn a_proposed_move_of_a_bobbing_prop_is_drawn_where_it_is_proposed() {
+        let mut canvas = Canvas::open(json!([bobbing(1, "prop", [0.0; 3])]), true, 2.0);
+        canvas.frame();
+        near_v(canvas.drawn(1), [0.0, 1.0, 0.0]);
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "",
+            json!([{"ModifyEntity": {"id": 1, "patch": {"transform": {"position": [5, 0, 0]}}}}]),
+        );
+        assert_eq!(status, 202, "{body}");
+        for _ in 0..4 {
+            canvas.frame();
+            near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
+        }
+        // Rejected: the document's place again, still bobbing.
+        canvas.app.world_mut().write_message(ReviewDecision(false));
+        canvas.frame();
+        canvas.frame();
+        near_v(canvas.drawn(1), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_proposed_moon_circles_the_proposed_planet_before_either_is_accepted() {
+        let mut canvas = Canvas::open(json!([{"id": 1, "name": "sun"}]), true, 1.0);
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "",
+            json!([
+                {"SpawnEntity": {"entity": {"name": "planet", "transform": {"position": [4, 0, 0]}}}},
+                {"SpawnEntity": {"entity": {"name": "moon", "behaviors": [
+                    {"Orbit": {"center": "planet", "radius": 1, "speed": 90}}]}}}
+            ]),
+        );
+        assert_eq!(status, 202, "{body}");
+        canvas.frame();
+        canvas.frame();
+        // A quarter turn about +Y from +X: a metre toward −Z of the planet.
+        near_v(canvas.named("moon"), [4.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn a_held_preview_of_a_bobbing_prop_holds_and_a_commit_meanwhile_shows() {
+        let mut canvas = Canvas::open(
+            json!([
+                bobbing(1, "prop", [0.0; 3]),
+                bobbing(2, "lamp", [0.0, 0.0, 3.0])
+            ]),
+            false,
+            2.0,
+        );
+        canvas.frame();
+        let held = vec![patched(
+            1,
+            "prop",
+            json!({"transform": {"position": [5, 0, 0]}}),
+        )];
+        canvas
+            .app
+            .world_mut()
+            .write_message(PersonPreview(held.clone()));
+        // The frame the message lands on draws it as applied; every frame
+        // after, the clock draws it, bob and all, with no message more.
+        canvas.frame();
+        for _ in 0..4 {
+            canvas.frame();
+            near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
+        }
+        // An agent commits while the drag is held: the lamp moves, and the
+        // prop stays in the hand.
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "author=agent",
+            json!([{"ModifyEntity": {"id": 2, "patch": {"transform": {"position": [0, 0, 7]}}}}]),
+        );
+        assert_eq!(status, 200, "{body}");
+        canvas.frame();
+        near_v(canvas.drawn(2), [0.0, 1.0, 7.0]);
+        near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
+        // The drag lets go as a commit: the document holds it now.
+        canvas.app.world_mut().write_message(PersonIntent::Patch {
+            edits: held,
+            what: "move prop".into(),
+        });
+        canvas.frame();
+        canvas.frame();
+        assert!(canvas.live().held.is_empty());
+        near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
+        let committed = canvas.live().view.doc().get(1).unwrap().transform.position;
+        assert_eq!(committed, [5.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_replayed_frame_is_drawn_from_its_own_document_and_a_refusal_meanwhile_keeps_it() {
+        let mut canvas = Canvas::open(json!([bobbing(1, "prop", [0.0; 3])]), false, 2.0);
+        canvas.frame();
+        near_v(canvas.drawn(1), [0.0, 1.0, 0.0]);
+        // From a view at the head, one frame back: the prop stood at
+        // [3, 0, 0] then.
+        let head = canvas.live().world.head_manifest().clone();
+        let mut then = head.clone();
+        then.entities[0].transform.position = [3.0, 0.0, 0.0];
+        let dir = canvas.live().world.dir().to_path_buf();
+        let (_, assets) = channel();
+        canvas.live().replay = Some(Replay {
+            frames: vec![live::Snapshot {
+                commit: "c1".into(),
+                author: "someone".into(),
+                subject: "then".into(),
+                manifest: then,
+            }],
+            next: 0,
+            timer: Timer::from_seconds(0.01, TimerMode::Repeating),
+            shown: head,
+            roots: std::collections::HashMap::from([("c1".to_string(), Ok(dir))]),
+            assets: Mutex::new(assets),
+        });
+        for _ in 0..10 {
+            if canvas.live().replay.as_ref().is_some_and(|r| r.next == 1) {
+                break;
+            }
+            canvas.frame();
+        }
+        canvas.live().replay.as_mut().unwrap().timer.pause();
+        canvas.frame();
+        near_v(canvas.drawn(1), [3.0, 1.0, 0.0]);
+        // A person's edit meanwhile is refused; the frame stays on screen.
+        canvas.app.world_mut().write_message(PersonIntent::Patch {
+            edits: vec![patched(1, "prop", json!({"name": "crate"}))],
+            what: "rename".into(),
+        });
+        canvas.frame();
+        canvas.frame();
+        let status = canvas.live().status.clone().unwrap_or_default();
+        assert!(status.starts_with("refused"), "{status}");
+        near_v(canvas.drawn(1), [3.0, 1.0, 0.0]);
+        // Over: the document's prop again.
+        canvas.live().replay.as_mut().unwrap().timer.unpause();
+        for _ in 0..10 {
+            if canvas.live().replay.is_none() {
+                break;
+            }
+            canvas.frame();
+        }
+        canvas.frame();
+        near_v(canvas.drawn(1), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_timed_screenshot_during_a_proposal_pictures_the_proposal_at_that_time() {
+        let mut canvas = Canvas::open(json!([{"id": 1, "name": "actor"}]), true, 1.0);
+        canvas.app.world_mut().spawn((
+            Transform::from_xyz(0.0, 2.0, 8.0),
+            Projection::default(),
+            FlyCam,
+        ));
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "",
+            json!([{"ModifyEntity": {"id": 1, "patch": {"ext-cinematography": {"track": {
+                "channels": {"translation": [
+                    {"time_s": 0, "value": [0, 0, 0]}, {"time_s": 4, "value": [4, 0, 0]}]}}}}}}]),
+        );
+        assert_eq!(status, 202, "{body}");
+        canvas.frame();
+        canvas.frame();
+        // The proposal's keys play at the playhead before it is accepted.
+        near_v(canvas.drawn(1), [1.0, 0.0, 0.0]);
+        let (status, body) = canvas.call("GET", "/screenshot", "time_s=3", Value::Null);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["time_s"], json!(3.0));
+        // For the frames the picture takes, the actor stands at 3 s.
+        near_v(canvas.drawn(1), [3.0, 0.0, 0.0]);
+        for _ in 0..10 {
+            if canvas.live().sampled_shots.is_empty() {
+                break;
+            }
+            near_v(canvas.drawn(1), [3.0, 0.0, 0.0]);
+            canvas.frame();
+        }
+        assert!(canvas.live().sampled_shots.is_empty());
+        // Then at the playhead's second again.
+        canvas.frame();
+        near_v(canvas.drawn(1), [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_plain_picture_waits_for_a_timed_one_and_shows_the_present() {
+        // The actor keyed 0 → 4 m over four seconds; the playhead at 0.
+        let mut canvas = Canvas::open(
+            json!([{"id": 1, "name": "actor",
+                    "ext-cinematography": {"track": {"channels": {"translation": [
+                        {"time_s": 0, "value": [0, 0, 0]}, {"time_s": 4, "value": [4, 0, 0]}]}}}}]),
+            false,
+            0.0,
+        );
+        canvas.app.world_mut().spawn((
+            Transform::from_xyz(0.0, 2.0, 8.0),
+            Projection::default(),
+            FlyCam,
+        ));
+        canvas.frame();
+        let before = canvas.plain_pictures();
+        fn thumbs(canvas: &mut Canvas) -> Mut<'_, super::super::shots::ThumbsDirty> {
+            canvas
+                .app
+                .world_mut()
+                .resource_mut::<super::super::shots::ThumbsDirty>()
+        }
+        thumbs(&mut canvas).0 = false;
+        // An agent asks for both at once: the present, and two seconds in.
+        let plain = canvas.send("GET", "/screenshot", "", Value::Null);
+        let timed = canvas.send("GET", "/screenshot", "time_s=2", Value::Null);
+        let mut taken_at = None;
+        for frame in 0..12 {
+            canvas.frame();
+            let x = canvas.drawn(1).x;
+            let busy = !canvas.live().sampled_shots.is_empty();
+            if taken_at.is_none() && canvas.plain_pictures() > before {
+                taken_at = Some(frame);
+                assert!(!busy, "frame {frame}: a moment is still being taken");
+                assert!(
+                    x.abs() < 1e-5,
+                    "frame {frame}: the plain picture saw x = {x}"
+                );
+            }
+            if busy {
+                assert!((x - 2.0).abs() < 1e-5, "frame {frame}: x = {x}");
+                assert!(
+                    taken_at.is_none(),
+                    "frame {frame}: the plain one came first"
+                );
+            }
+        }
+        assert!(taken_at.is_some(), "the plain picture was taken");
+        assert_eq!(canvas.plain_pictures(), before + 1);
+        for reply in [plain, timed] {
+            assert_eq!(reply.try_recv().unwrap().status, 200);
+        }
+        // The thumbnails are told to render again from the clock's poses.
+        assert!(thumbs(&mut canvas).0);
+    }
+
+    #[test]
+    fn the_lint_reports_the_look_the_picture_has_for_a_camera_with_no_level_right() {
+        let world: wt::WorldManifest = serde_json::from_value(json!({
+            "version": 3, "meta": {"name": "overhead"},
+            "entities": [
+                {"id": 1, "name": "crate", "shape": {"Cuboid": {"x": 1.0, "y": 1.0, "z": 1.0}}},
+                {"id": 2, "name": "top", "transform": {"position": [0, 6, 0]},
+                 "ext-cinematography": {"camera": {"aim_entity": 1}}},
+                {"id": 3, "name": "worm", "transform": {"position": [0, -6, 0]},
+                 "ext-cinematography": {"camera": {"aim_entity": 1}}},
+                {"id": 4, "name": "on", "transform": {"position": [0, 0, 5], "rotation_degrees": [0, 40, 0]},
+                 "ext-cinematography": {"camera": {"aim": [0, 0, 5]}}}
+            ]
+        }))
+        .unwrap();
+        for time in [None, Some(2.0)] {
+            let report = lint::lint_at(&world, time).unwrap();
+            for name in ["top", "worm", "on"] {
+                let shot = report.shots.iter().find(|s| s.name == name).unwrap();
+                let entity = world
+                    .entities
+                    .iter()
+                    .find(|e| e.name.as_str() == name)
+                    .unwrap();
+                let picture = localgpt_world_bevy::camera::shot_camera_in(entity, &world)
+                    .unwrap()
+                    .transform;
+                let as_vec = |v: [f64; 3]| Vec3::from_array(v.map(|c| c as f32));
+                near_v(*picture.forward(), as_vec(shot.view.forward).to_array());
+                near_v(*picture.up(), as_vec(shot.view.up).to_array());
+            }
+        }
     }
 
     #[test]

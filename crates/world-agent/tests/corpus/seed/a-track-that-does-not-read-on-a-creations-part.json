@@ -1,0 +1,72 @@
+{
+  "what": "A reusable creation whose part is keyed, the second key at the first key's time: every copy placed would carry it, so it is refused where the creation is defined.",
+  "source": "seed",
+  "world": "yard",
+  "batch": [
+    {
+      "ModifyWorld": {
+        "patch": {
+          "creations": [
+            {
+              "id": 1,
+              "name": "walker",
+              "bbox_half": [
+                0.3,
+                0.9,
+                0.3
+              ],
+              "parts": [
+                {
+                  "id": 1,
+                  "name": "body",
+                  "transform": {
+                    "position": [
+                      0.0,
+                      0.9,
+                      0.0
+                    ]
+                  },
+                  "shape": {
+                    "Capsule": {
+                      "radius": 0.25,
+                      "half_length": 0.6
+                    }
+                  },
+                  "ext-cinematography": {
+                    "track": {
+                      "channels": {
+                        "translation": [
+                          {
+                            "time_s": 0,
+                            "value": [
+                              0.0,
+                              0.0,
+                              0.0
+                            ]
+                          },
+                          {
+                            "time_s": 0,
+                            "value": [
+                              1.0,
+                              0.0,
+                              0.0
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "expect": {
+    "rejected": [
+      "op 0: /ModifyWorld/patch/creations/0/parts/0/ext-cinematography/track/channels/translation/1/time_s"
+    ]
+  }
+}

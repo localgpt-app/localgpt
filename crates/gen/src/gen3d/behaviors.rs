@@ -10,13 +10,151 @@
 //! and a spin, pulse or swing acts about a pivot that stays where the
 //! authored transform put it. Every frame starts from the authored transform
 //! again, so nothing accumulates and a seek lands where the clock says.
+//!
+//! The arithmetic is not here: a behavior runs through [`Pose::run`]
+//! (`localgpt_world_agent::presentation`), the one evaluator the lint and a
+//! live package's sampled world use too. This module is the Bevy side of it: the
+//! components, the commands, and the ticks.
+//!
+//! A world loaded into Gen runs on [`BehaviorState::elapsed`] ([`behavior_tick`]),
+//! and an orbit's `center` or a look-at's `target` is read where that
+//! entity was drawn the frame before. A live package runs on the
+//! [`PresentationClock`] instead ([`present_tick`]): its tracks and its
+//! behaviors are one function of that time, which the desktop timeline
+//! plays, pauses and seeks, and which runs by itself when nothing keeps it;
+//! a `center` or a `target` is read where that entity is at the same time,
+//! as the lint reads it.
 
 use bevy::prelude::*;
-use std::collections::HashMap;
-use std::f32::consts::TAU;
+use localgpt_world_agent::presentation::{Pose, Sampler};
+use localgpt_world_types as wt;
+use std::collections::{HashMap, HashSet};
 
 use super::commands::*;
 use super::registry::{GenEntity, NameRegistry};
+
+/// The systems that pose the scene for the frame: [`behavior_tick`], and on a
+/// live package [`present_tick`]. What reads a pose (a shot's look-through,
+/// its thumbnail, a screenshot) runs after them; what sets the clock, before.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Present;
+
+/// The time a live package is shown at, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PresentationClock {
+    pub at: f64,
+    /// Whether it runs: one nothing keeps advances by frame time while it
+    /// does.
+    pub playing: bool,
+    /// Something keeps it — the desktop timeline, for a world with a running
+    /// time — and sets `at` and `playing` every frame; Gen leaves it alone.
+    /// Kept by nothing (standalone, or a world whose timeline has no length),
+    /// it runs by itself, so a world of behaviors alone still moves.
+    pub kept: bool,
+}
+
+impl Default for PresentationClock {
+    fn default() -> Self {
+        Self {
+            at: 0.0,
+            playing: true,
+            kept: false,
+        }
+    }
+}
+
+/// A live package as shown: the document on screen, sampled at the clock's
+/// time ([`Sampler`]): its tracks, then its behaviors. The actors the scene
+/// draws, the shot a person looks through and the thumbnails all come from
+/// this one sample — the actors less any behavior a person has hidden on the
+/// timeline, which the shots do not leave out.
+#[derive(Resource)]
+pub struct LivePresentation {
+    pub clock: PresentationClock,
+    sampler: Sampler,
+    /// Counts every change to [`LivePresentation::sampled`]: a frame that
+    /// moved something, a seek, another document.
+    generation: u64,
+    /// The last sampling failure, said once rather than every frame.
+    failed: Option<String>,
+    /// The entities [`present_tick`] posed this frame: the ones the time
+    /// moves now.
+    drawn: HashSet<Entity>,
+}
+
+impl LivePresentation {
+    pub fn new(source: wt::WorldManifest) -> Self {
+        let mut presentation = Self {
+            clock: PresentationClock::default(),
+            sampler: Sampler::new(source),
+            generation: 0,
+            failed: None,
+            drawn: HashSet::new(),
+        };
+        presentation.sample();
+        presentation
+    }
+
+    /// Show another document (an edit, a seek through the history): sampled
+    /// afresh at the clock's time. The same document again changes nothing.
+    pub fn show(&mut self, source: wt::WorldManifest) {
+        if *self.sampler.source() == source {
+            return;
+        }
+        self.sampler = Sampler::new(source);
+        self.generation += 1;
+        self.sample();
+    }
+
+    /// The document shown, as authored.
+    pub fn source(&self) -> &wt::WorldManifest {
+        self.sampler.source()
+    }
+
+    /// The document at the clock's time.
+    pub fn sampled(&self) -> &wt::WorldManifest {
+        self.sampler.sampled()
+    }
+
+    /// The sampler, at the clock's time.
+    pub fn sampler(&self) -> &Sampler {
+        &self.sampler
+    }
+
+    /// Changes whenever [`LivePresentation::sampled`] does.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether the time moves this entity now: [`present_tick`] posed it
+    /// this frame.
+    pub(crate) fn draws(&self, entity: Entity) -> bool {
+        self.drawn.contains(&entity)
+    }
+
+    /// Sample at the clock's time. An entity whose track does not read
+    /// stands where it was authored, its behaviors still running, and the
+    /// rest of the world plays ([`Sampler::drawn_at`]); the track is named
+    /// once. A time that is not one leaves the last sample standing.
+    pub(crate) fn sample(&mut self) {
+        let (changed, why) = match self.sampler.drawn_at(self.clock.at) {
+            Ok((changed, unread)) => (changed, unread.join("; ")),
+            Err(e) => (false, e.to_string()),
+        };
+        if changed {
+            self.generation += 1;
+        }
+        if why.is_empty() {
+            self.failed = None;
+        } else if self.failed.as_ref() != Some(&why) {
+            warn!(
+                "the world is drawn at {} s without a track: {why}",
+                self.clock.at
+            );
+            self.failed = Some(why);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Bevy components & resources
@@ -34,6 +172,17 @@ pub struct BehaviorInstance {
     pub base_rotation: Quat,
     /// The authored scale, likewise: a pulse scales it.
     pub base_scale: Vec3,
+}
+
+impl BehaviorInstance {
+    /// The authored transform the behaviors start from.
+    pub fn base(&self) -> Transform {
+        Transform {
+            translation: self.base_position,
+            rotation: self.base_rotation,
+            scale: self.base_scale,
+        }
+    }
 }
 
 /// Component holding all behaviors for a gen entity.
@@ -74,10 +223,14 @@ impl BehaviorState {
 // Behavior tick system
 // ---------------------------------------------------------------------------
 
-/// Advance behavior time and apply all behaviors to their entities.
+/// Advance behavior time and apply all behaviors to their entities. A
+/// `center` or a `target` is where that entity was drawn the frame before
+/// (this frame's poses are written after every position is read). On a live
+/// package [`present_tick`] does this on the presentation clock.
 pub fn behavior_tick(
     time: Res<Time>,
     mut state: ResMut<BehaviorState>,
+    live: Option<Res<LivePresentation>>,
     registry: Res<NameRegistry>,
     mut query: Query<(
         Entity,
@@ -87,7 +240,7 @@ pub fn behavior_tick(
     )>,
     targets: Query<(Entity, &Transform, &GenEntity), Without<EntityBehaviors>>,
 ) {
-    if state.paused {
+    if state.paused || live.is_some() {
         return;
     }
 
@@ -138,6 +291,126 @@ pub fn behavior_tick(
     }
 }
 
+/// What [`present_tick`] reads and writes, and a sampled screenshot poses:
+/// everything the scene draws for a world entity, and anything with
+/// behaviors ([`Staged`]).
+pub(crate) type Presented = (
+    Entity,
+    &'static mut Transform,
+    Option<&'static GenEntity>,
+    Option<&'static EntityBehaviors>,
+);
+
+/// The entities time may move: a world entity, or anything with behaviors
+/// (a placed copy's part has no place in the document, and moves on the same
+/// clock) — never the person's camera, whose `GenEntity` id is Gen's own
+/// and may be a document entity's too.
+pub(crate) type Staged = (
+    Or<(With<GenEntity>, With<EntityBehaviors>)>,
+    Without<super::plugin::FlyCam>,
+);
+
+/// A live package's pose for the frame. The clock moves, when nothing keeps
+/// it; the document is sampled at its time; and every entity whose pose
+/// depends on the time is put where the sample says ([`pose_scene`]).
+///
+/// Nothing else is written: an entity that stands still is left to the
+/// person's hand mid-drag. One that stopped depending on the time (an edit
+/// took its track or its last behavior away, or a person hid them) is put
+/// back where the document stands it, once.
+pub fn present_tick(
+    time: Res<Time>,
+    state: Res<BehaviorState>,
+    mut live: ResMut<LivePresentation>,
+    mut scene: Query<Presented, Staged>,
+) {
+    let live = &mut *live;
+    if !live.clock.kept && live.clock.playing && !state.paused {
+        live.clock.at += time.delta_secs_f64();
+    }
+    live.sample();
+    // The time the sample holds: a track that does not read keeps the last.
+    let t = live.sampler.time().unwrap_or(live.clock.at);
+    let mut now = HashSet::with_capacity(live.drawn.len());
+    pose_scene(&live.sampler, t, &mut scene, |entity| {
+        now.insert(entity);
+    });
+    for &entity in live.drawn.difference(&now) {
+        if let Ok((_, mut transform, Some(tag), _)) = scene.get_mut(entity)
+            && let Some(authored) = live.sampler.entity(tag.world_id.0)
+        {
+            transform.set_if_neq(localgpt_world_bevy::transform(&authored.transform));
+        }
+    }
+    live.drawn = now;
+}
+
+/// Put every entity of `scene` the time moves where `sampler`'s sample has
+/// it, with the behaviors the entity carries now: the document's, less any a
+/// person has hidden on the timeline. A document entity is drawn where
+/// [`Sampler::shown`] puts it — with nothing hidden, the sample's own pose,
+/// and what reads it follows it where it is drawn. Anything else with
+/// behaviors (a placed copy's part, which the document does not hold) runs
+/// them at `t` from its own base, reading the document's entities where they
+/// are shown. `posed` hears of every entity put.
+pub(crate) fn pose_scene(
+    sampler: &Sampler,
+    t: f64,
+    scene: &mut Query<Presented, Staged>,
+    mut posed: impl FnMut(Entity),
+) {
+    let mut instead = HashMap::new();
+    for (_, _, tag, behaviors) in scene.iter() {
+        let Some(authored) = tag.and_then(|tag| sampler.entity(tag.world_id.0)) else {
+            continue;
+        };
+        let carried: Vec<wt::BehaviorDef> = behaviors.map_or_else(Vec::new, |b| {
+            b.behaviors.iter().map(|b| as_format(&b.def)).collect()
+        });
+        if carried != authored.behaviors {
+            instead.insert(authored.id.0, carried);
+        }
+    }
+    let shown = sampler.shown(&instead);
+    for (entity, mut transform, tag, behaviors) in scene.iter_mut() {
+        let pose = match tag.and_then(|tag| sampler.entity(tag.world_id.0)) {
+            Some(authored) => shown
+                .transform(authored.id.0)
+                .map(localgpt_world_bevy::transform),
+            None => behaviors.and_then(|b| {
+                let first = b.behaviors.first()?;
+                Some(self::posed(
+                    first.base(),
+                    b.behaviors.iter().map(|b| &b.def),
+                    t,
+                    &|r| shown.position(&super::compat::entity_ref(r)),
+                ))
+            }),
+        };
+        if let Some(pose) = pose {
+            transform.set_if_neq(pose);
+            posed(entity);
+        }
+    }
+}
+
+/// A behavior as the format holds it: Gen spells a reference by id as an
+/// `__id_<n>` name, which is the id again here.
+fn as_format(def: &BehaviorDef) -> wt::BehaviorDef {
+    let mut def = wt::BehaviorDef::from(def);
+    match &mut def {
+        wt::BehaviorDef::Orbit {
+            center: Some(reference),
+            ..
+        }
+        | wt::BehaviorDef::LookAt { target: reference } => {
+            *reference = super::compat::entity_ref(reference);
+        }
+        _ => {}
+    }
+    def
+}
+
 /// Pose an entity at folded time `t`: its authored transform, then every
 /// behavior in array order, each from what the ones before it left — so two
 /// spins compose, a bob rides a wheel, and a seek lands where the clock says.
@@ -152,252 +425,58 @@ pub fn pose(
     let Some(first) = behaviors.first() else {
         return;
     };
-    transform.translation = first.base_position;
-    transform.rotation = first.base_rotation;
-    transform.scale = first.base_scale;
-    for behavior in behaviors {
-        apply_behavior(&behavior.def, t, centers, transform);
-    }
+    *transform = posed(first.base(), behaviors.iter().map(|b| &b.def), t, &|r| {
+        nearby(centers, r)
+    });
 }
 
-/// Keep a local point where it stood: the rotation or scale just changed from
-/// (`q0`, `s0`) to what `transform` holds now, so move the entity by what that
-/// change did to `pivot` — a point in its local frame, metres, before its
-/// scale. The pivot stays where the authored transform put it; at the origin
-/// nothing moves.
-fn hold_pivot(transform: &mut Transform, pivot: Vec3, q0: Quat, s0: Vec3) {
-    let before = q0 * (s0 * pivot);
-    let after = transform.rotation * (transform.scale * pivot);
-    transform.translation += before - after;
-}
-
+/// One behavior at `t` from what `transform` holds.
+#[cfg(test)]
 fn apply_behavior(
     def: &BehaviorDef,
     t: f64,
     centers: &HashMap<String, Vec3>,
     transform: &mut Transform,
 ) {
-    match def {
-        BehaviorDef::Orbit {
-            center,
-            center_point,
-            radius,
-            speed,
-            axis,
-            phase,
-            tilt,
-        } => {
-            let center_pos = if let Some(name) = center {
-                centers.get(name).copied().unwrap_or(Vec3::ZERO)
-            } else if let Some(point) = center_point {
-                Vec3::from_array(*point)
-            } else {
-                Vec3::ZERO
-            };
+    *transform = posed(*transform, [def], t, &|r| nearby(centers, r));
+}
 
-            let angle_rad = (speed * t as f32 + phase).to_radians();
-            let orbit_axis = Vec3::from_array(*axis).normalize_or(Vec3::Y);
+/// Where the entity a reference names stands among Gen's own `centers`: a
+/// name, or an id as its `__id_<n>` key.
+fn nearby(centers: &HashMap<String, Vec3>, reference: &wt::EntityRef) -> Option<[f64; 3]> {
+    let at = match reference {
+        wt::EntityRef::Name(name) => centers.get(name.as_str()),
+        wt::EntityRef::Id(id) => centers.get(&super::compat::id_key(id.0)),
+    };
+    at.map(|at| at.to_array().map(f64::from))
+}
 
-            // Build an orthonormal basis around the orbit axis
-            let (tangent, bitangent) = orbit_axis.any_orthonormal_pair();
-
-            // Apply tilt (rotation of the orbit plane)
-            let tilt_rad = tilt.to_radians();
-            let tilted_tangent =
-                tangent * tilt_rad.cos() + orbit_axis.cross(tangent) * tilt_rad.sin();
-
-            let offset = (tilted_tangent * angle_rad.cos() + bitangent * angle_rad.sin()) * *radius;
-
-            transform.translation = center_pos + offset;
-        }
-
-        BehaviorDef::Spin {
-            axis,
-            speed,
-            phase,
-            pivot,
-        } => {
-            // Absolute in folded time, composed onto what the frame left — the
-            // authored rotation, or an earlier behavior's — about the pivot.
-            let spin_axis = Vec3::from_array(*axis).normalize_or(Vec3::Y);
-            let angle = (speed * t as f32 + phase).to_radians();
-            let q0 = transform.rotation;
-            transform.rotation = q0 * Quat::from_axis_angle(spin_axis, angle);
-            let scale = transform.scale;
-            hold_pivot(transform, Vec3::from_array(*pivot), q0, scale);
-        }
-
-        BehaviorDef::Bob {
-            axis,
-            amplitude,
-            frequency,
-            phase,
-        } => {
-            // Along its axis from what the frame left: the authored position,
-            // or where a spin about a pivot ahead of it moved the entity.
-            let bob_axis = Vec3::from_array(*axis).normalize_or(Vec3::Y);
-            let offset = (TAU * frequency * t as f32 + phase.to_radians()).sin() * *amplitude;
-            transform.translation += bob_axis * offset;
-        }
-
-        BehaviorDef::LookAt { target } => {
-            if let Some(target_pos) = centers.get(target) {
-                let direction = *target_pos - transform.translation;
-                if direction.length_squared() > 0.0001 {
-                    transform.look_at(*target_pos, Vec3::Y);
-                }
-            }
-        }
-
-        BehaviorDef::Pulse {
-            min_scale,
-            max_scale,
-            frequency,
-            phase,
-            pivot,
-        } => {
-            let wave = (TAU * frequency * t as f32 + phase.to_radians()).sin();
-            let factor = *min_scale + (*max_scale - *min_scale) * (wave * 0.5 + 0.5);
-            let s0 = transform.scale;
-            transform.scale = s0 * factor;
-            let q = transform.rotation;
-            hold_pivot(transform, Vec3::from_array(*pivot), q, s0);
-        }
-
-        BehaviorDef::Swing {
-            axis,
-            amplitude,
-            frequency,
-            phase,
-            pivot,
-        } => {
-            // A pendulum about the hinge through the pivot — hung from its
-            // top with `[0, h/2, 0]`.
-            let hinge = Vec3::from_array(*axis).normalize_or(Vec3::X);
-            let angle =
-                amplitude.to_radians() * (TAU * frequency * t as f32 + phase.to_radians()).sin();
-            let q0 = transform.rotation;
-            transform.rotation = q0 * Quat::from_axis_angle(hinge, angle);
-            let scale = transform.scale;
-            hold_pivot(transform, Vec3::from_array(*pivot), q0, scale);
-        }
-
-        BehaviorDef::PathFollow {
-            waypoints,
-            speed,
-            mode,
-            orient_to_path,
-        } => {
-            if waypoints.len() < 2 {
-                return;
-            }
-
-            // Compute total path length and segment lengths
-            let mut segment_lengths = Vec::with_capacity(waypoints.len() - 1);
-            let mut total_length: f32 = 0.0;
-            for i in 0..waypoints.len() - 1 {
-                let a = Vec3::from_array(waypoints[i]);
-                let b = Vec3::from_array(waypoints[i + 1]);
-                let len = a.distance(b);
-                segment_lengths.push(len);
-                total_length += len;
-            }
-            if total_length < 0.001 {
-                return;
-            }
-
-            // Distance traveled along path
-            let raw_distance = speed * t as f32;
-
-            let effective_distance = match mode {
-                PathMode::Loop => raw_distance % total_length,
-                PathMode::PingPong => {
-                    let cycle = total_length * 2.0;
-                    let pos = raw_distance % cycle;
-                    if pos <= total_length {
-                        pos
-                    } else {
-                        cycle - pos
-                    }
-                }
-                PathMode::Once => raw_distance.min(total_length),
-            };
-
-            // Find which segment and interpolate. A walk that runs out of
-            // segments is at the end of the last one: rounding in the f32 sum
-            // can leave the remainder a hair over the last length. It faces
-            // along the last leg that has a length (a repeated last waypoint
-            // has none).
-            let mut remaining = effective_distance;
-            let mut pos = Vec3::from_array(waypoints[waypoints.len() - 1]);
-            let mut direction = waypoints
-                .windows(2)
-                .rev()
-                .map(|leg| {
-                    (Vec3::from_array(leg[1]) - Vec3::from_array(leg[0])).normalize_or(Vec3::ZERO)
-                })
-                .find(|d| *d != Vec3::ZERO)
-                .unwrap_or(Vec3::ZERO);
-            for (i, seg_len) in segment_lengths.iter().enumerate() {
-                if remaining <= *seg_len {
-                    let frac = if *seg_len > 0.001 {
-                        remaining / *seg_len
-                    } else {
-                        0.0
-                    };
-                    let a = Vec3::from_array(waypoints[i]);
-                    let b = Vec3::from_array(waypoints[i + 1]);
-                    pos = a.lerp(b, frac);
-                    direction = (b - a).normalize_or(Vec3::ZERO);
-                    break;
-                }
-                remaining -= *seg_len;
-            }
-
-            transform.translation = pos;
-
-            if *orient_to_path && direction.length_squared() > 0.001 {
-                let target = transform.translation + direction;
-                transform.look_at(target, Vec3::Y);
-            }
-        }
-
-        BehaviorDef::Bounce {
-            height,
-            gravity,
-            damping,
-            surface_y,
-        } => {
-            // Simulate bouncing: each bounce cycle has a parabolic arc.
-            // Time for one full bounce at a given height h: t = 2 * sqrt(2h/g)
-            let base_velocity = (2.0 * gravity * height).sqrt();
-            let mut vel = base_velocity;
-            let mut time_remaining = t as f32;
-            let mut bounce_count = 0u32;
-
-            // Skip through completed bounces
-            loop {
-                if vel < 0.01 || bounce_count > 100 {
-                    // Settled
-                    transform.translation.y = *surface_y;
-                    return;
-                }
-                let bounce_duration = 2.0 * vel / gravity;
-                if time_remaining <= bounce_duration {
-                    break;
-                }
-                time_remaining -= bounce_duration;
-                vel *= damping.sqrt(); // damping applies to energy, sqrt for velocity
-                bounce_count += 1;
-            }
-
-            // Within current bounce: y = v*t - 0.5*g*t^2
-            let y = vel * time_remaining - 0.5 * gravity * time_remaining * time_remaining;
-            transform.translation.y = surface_y + y.max(0.0);
-        }
-
-        // Carried, never run: the entity draws where it was authored.
-        BehaviorDef::Other(_) => {}
+/// `base` after `behaviors` at `t`, in array order, each from what the ones
+/// before it left: [`Pose::run`], the shared evaluator. What no behavior
+/// touched is `base`'s, bit for bit.
+fn posed<'a>(
+    base: Transform,
+    behaviors: impl IntoIterator<Item = &'a BehaviorDef>,
+    t: f64,
+    target: &dyn Fn(&wt::EntityRef) -> Option<[f64; 3]>,
+) -> Transform {
+    let mut pose = Pose {
+        position: base.translation.to_array().map(f64::from),
+        rotation: base.rotation.to_array().map(f64::from),
+        scale: base.scale.to_array().map(f64::from),
+    };
+    let mut turned = false;
+    for def in behaviors {
+        turned |= pose.run(&wt::BehaviorDef::from(def), t, target);
+    }
+    Transform {
+        translation: Vec3::from_array(pose.position.map(|v| v as f32)),
+        rotation: if turned {
+            Quat::from_array(pose.rotation.map(|v| v as f32)).normalize()
+        } else {
+            base.rotation
+        },
+        scale: Vec3::from_array(pose.scale.map(|v| v as f32)),
     }
 }
 
@@ -1142,6 +1221,251 @@ mod tests {
             (at.distance(Vec3::new(10.0, 0.0, 0.0)) - 1.0).abs() < 1e-3,
             "the moth circles the rock, not the origin: {at}"
         );
+    }
+
+    /// A planet keyed along X that bobs, a moon that orbits it, and a rock
+    /// nothing moves — in a Bevy world as a live package's scene holds them,
+    /// with [`present_tick`] posing it.
+    fn presented() -> (App, wt::WorldManifest, [Entity; 3]) {
+        let manifest: wt::WorldManifest = serde_json::from_value(serde_json::json!({
+            "version": 3, "meta": {"name": "presented"},
+            "entities": [
+                {"id": 1, "name": "planet",
+                 "behaviors": [{"Bob": {"amplitude": 1, "frequency": 0.125}}],
+                 "ext-cinematography": {"track": {"channels": {"translation": [
+                    {"time_s": 0, "value": [0, 0, 0]}, {"time_s": 4, "value": [4, 0, 0]}]}}}},
+                {"id": 2, "name": "moon", "transform": {"position": [0, 3, 0]},
+                 "behaviors": [{"Orbit": {"center": 1, "radius": 1, "speed": 30}},
+                               {"LookAt": {"target": 1}}]},
+                {"id": 3, "name": "rock", "transform": {"position": [5, 0, 0]}}
+            ]
+        }))
+        .unwrap();
+        let (app, spawned) = presenting(&manifest);
+        (app, manifest, [spawned[0], spawned[1], spawned[2]])
+    }
+
+    /// A live package's scene of `manifest`, with [`present_tick`] posing it.
+    fn presenting(manifest: &wt::WorldManifest) -> (App, Vec<Entity>) {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<BehaviorState>()
+            .insert_resource(LivePresentation::new(manifest.clone()))
+            .add_systems(Update, present_tick.in_set(Present));
+        let spawned = manifest.entities.iter().map(|authored| {
+            let at = localgpt_world_bevy::transform(&authored.transform);
+            let mut entity = app.world_mut().spawn((
+                at,
+                GenEntity {
+                    entity_type: super::super::registry::GenEntityType::Primitive,
+                    world_id: authored.id,
+                },
+            ));
+            if !authored.behaviors.is_empty() {
+                entity.insert(EntityBehaviors {
+                    behaviors: authored
+                        .behaviors
+                        .iter()
+                        .map(|def| instance(BehaviorDef::from(def), at))
+                        .collect(),
+                });
+            }
+            entity.id()
+        });
+        let spawned: Vec<Entity> = spawned.collect();
+        (app, spawned)
+    }
+
+    #[test]
+    fn one_track_that_does_not_read_stops_nothing_else_on_the_canvas() {
+        // The actor's track has two keys at one time; the prop bobs.
+        let manifest: wt::WorldManifest = serde_json::from_value(serde_json::json!({
+            "version": 3, "meta": {"name": "broken"},
+            "entities": [
+                {"id": 1, "name": "actor", "transform": {"position": [1, 0, 0]},
+                 "ext-cinematography": {"track": {"channels": {"translation": [
+                    {"time_s": 0, "value": [0, 0, 0]}, {"time_s": 0, "value": [4, 0, 0]}]}}}},
+                {"id": 2, "name": "prop", "transform": {"position": [0, 0, 3]},
+                 "behaviors": [{"Bob": {"amplitude": 1, "frequency": 0.125}}]}
+            ]
+        }))
+        .unwrap();
+        let (mut app, spawned) = presenting(&manifest);
+        held(&mut app, 2.0);
+        app.update();
+        near(
+            drawn(&app, spawned[1]).translation,
+            Vec3::new(0.0, 1.0, 3.0),
+        );
+        near(
+            drawn(&app, spawned[0]).translation,
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        held(&mut app, 6.0);
+        app.update();
+        near(
+            drawn(&app, spawned[1]).translation,
+            Vec3::new(0.0, -1.0, 3.0),
+        );
+        // The lint and a timed picture still refuse it.
+        assert!(localgpt_world_agent::presentation::sample_at(&manifest, 2.0).is_err());
+    }
+
+    fn held(app: &mut App, at: f64) {
+        app.world_mut().resource_mut::<LivePresentation>().clock = PresentationClock {
+            at,
+            playing: false,
+            kept: true,
+        };
+    }
+
+    fn drawn(app: &App, entity: Entity) -> Transform {
+        *app.world().get::<Transform>(entity).unwrap()
+    }
+
+    #[test]
+    fn a_live_package_is_drawn_where_its_sample_says_and_only_what_time_moves_is_touched() {
+        let (mut app, manifest, [planet, moon, rock]) = presented();
+        // The person's camera keeps the id Gen gave it, which here is the
+        // keyed planet's: it is still the person's, never posed as the planet.
+        let eye = Transform::from_xyz(5.0, 5.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y);
+        let person = app
+            .world_mut()
+            .spawn((
+                eye,
+                super::super::plugin::FlyCam,
+                GenEntity {
+                    entity_type: super::super::registry::GenEntityType::Camera,
+                    world_id: wt::EntityId(1),
+                },
+            ))
+            .id();
+        for t in [0.0, 1.5, 2.0, 4.0, 0.25] {
+            held(&mut app, t);
+            // The rock is mid-drag in the person's hand: nothing time does
+            // may put it back.
+            let hand = Transform::from_xyz(5.0, 0.0, t as f32);
+            *app.world_mut().get_mut::<Transform>(rock).unwrap() = hand;
+            app.update();
+            let sampled = localgpt_world_agent::presentation::sample_at(&manifest, t).unwrap();
+            for (entity, authored) in [planet, moon].into_iter().zip(&sampled.entities) {
+                let expected = localgpt_world_bevy::transform(&authored.transform);
+                let got = drawn(&app, entity);
+                near(got.translation, expected.translation);
+                assert!(
+                    got.rotation.dot(expected.rotation).abs() > 1.0 - 1e-5,
+                    "{} at {t}: {:?} is not {:?}",
+                    authored.name,
+                    got.rotation,
+                    expected.rotation
+                );
+            }
+            assert_eq!(drawn(&app, rock), hand, "at {t}");
+            assert_eq!(drawn(&app, person), eye, "at {t}");
+        }
+        // Two seconds in: the planet is 2 m along its keys and at the bob's
+        // crest, sin(2π × 0.125 × 2) = 1; the moon circles the planet where
+        // it is drawn, bob and all, and faces it.
+        held(&mut app, 2.0);
+        app.update();
+        near(drawn(&app, planet).translation, Vec3::new(2.0, 1.0, 0.0));
+        let from_centre = drawn(&app, moon).translation - Vec3::new(2.0, 1.0, 0.0);
+        assert!((from_centre.length() - 1.0).abs() < 1e-4, "{from_centre}");
+        assert!(drawn(&app, moon).forward().dot(-from_centre.normalize()) > 1.0 - 1e-4);
+    }
+
+    #[test]
+    fn a_follower_is_drawn_where_the_timed_lint_puts_it() {
+        // The lint and the canvas at one second agree on every entity the
+        // time moves, the moon that reads the bobbing planet among them.
+        let (mut app, manifest, [planet, moon, _]) = presented();
+        for t in [0.0, 0.7, 2.0, 3.3] {
+            held(&mut app, t);
+            app.update();
+            let report = localgpt_world_agent::lint::lint_at(&manifest, Some(t)).unwrap();
+            for (entity, id) in [(planet, 1), (moon, 2)] {
+                let pose = report.poses.iter().find(|pose| pose.id == id).unwrap();
+                assert_eq!(
+                    drawn(&app, entity),
+                    localgpt_world_bevy::transform(&pose.local),
+                    "#{id} at {t}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_behavior_is_not_drawn_and_what_stops_moving_goes_back_once() {
+        let (mut app, _, [planet, moon, _]) = presented();
+        held(&mut app, 2.0);
+        app.update();
+        near(drawn(&app, planet).translation, Vec3::new(2.0, 1.0, 0.0));
+        // The person hides the bob on the timeline: the keys still walk it,
+        // and the moon follows it where it is drawn, not where it would bob.
+        let mut shown = app.world_mut().get_mut::<EntityBehaviors>(planet).unwrap();
+        shown.behaviors.clear();
+        app.update();
+        near(drawn(&app, planet).translation, Vec3::new(2.0, 0.0, 0.0));
+        held(&mut app, 3.0);
+        app.update();
+        near(drawn(&app, planet).translation, Vec3::new(3.0, 0.0, 0.0));
+        let from_centre = drawn(&app, moon).translation - Vec3::new(3.0, 0.0, 0.0);
+        assert!((from_centre.length() - 1.0).abs() < 1e-4, "{from_centre}");
+
+        // The moon's behaviors are hidden too: nothing moves it now, so it
+        // goes back where the document stands it — once, and then it is the
+        // person's to drag.
+        app.world_mut()
+            .get_mut::<EntityBehaviors>(moon)
+            .unwrap()
+            .behaviors
+            .clear();
+        app.update();
+        assert_eq!(drawn(&app, moon), Transform::from_xyz(0.0, 3.0, 0.0));
+        let hand = Transform::from_xyz(7.0, 7.0, 7.0);
+        *app.world_mut().get_mut::<Transform>(moon).unwrap() = hand;
+        held(&mut app, 3.5);
+        app.update();
+        assert_eq!(drawn(&app, moon), hand);
+    }
+
+    #[test]
+    fn the_clock_runs_by_itself_unless_something_keeps_it_or_it_is_paused() {
+        let (mut app, _, [planet, ..]) = presented();
+        let clock = |app: &App| app.world().resource::<LivePresentation>().clock;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(500));
+        // Kept by nothing, playing: frame time moves it, and the keys with it.
+        app.world_mut().resource_mut::<LivePresentation>().clock = PresentationClock {
+            at: 1.0,
+            playing: true,
+            kept: false,
+        };
+        app.update();
+        assert_eq!(clock(&app).at, 1.5);
+        assert_eq!(drawn(&app, planet).translation.x, 1.5);
+        // Gen's pause holds it.
+        app.world_mut().resource_mut::<BehaviorState>().paused = true;
+        app.update();
+        assert_eq!(clock(&app).at, 1.5);
+        app.world_mut().resource_mut::<BehaviorState>().paused = false;
+        // So does a stop.
+        app.world_mut()
+            .resource_mut::<LivePresentation>()
+            .clock
+            .playing = false;
+        app.update();
+        assert_eq!(clock(&app).at, 1.5);
+        // And a clock something keeps is that keeper's to move.
+        app.world_mut().resource_mut::<LivePresentation>().clock = PresentationClock {
+            at: 2.0,
+            playing: true,
+            kept: true,
+        };
+        app.update();
+        assert_eq!(clock(&app).at, 2.0);
+        assert_eq!(drawn(&app, planet).translation.x, 2.0);
     }
 
     #[test]

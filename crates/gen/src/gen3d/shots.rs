@@ -32,6 +32,7 @@ use localgpt_world_bevy::camera::{self, ShotCamera};
 use localgpt_world_types as wt;
 use serde_json::{Value, json};
 
+use super::behaviors::{LivePresentation, Present};
 use super::offscreen;
 use super::plugin::FlyCam;
 
@@ -56,7 +57,9 @@ impl Plugin for ShotsPlugin {
                     drive_shot_view,
                     sync_shot_thumbs,
                 )
-                    .chain(),
+                    .chain()
+                    // The frame posed first: the shot and the scene at one time.
+                    .after(Present),
             );
     }
 }
@@ -66,9 +69,10 @@ impl Plugin for ShotsPlugin {
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct LiveShots {
     pub shots: Vec<ShotEntry>,
-    /// The document the shots came from — what resolves a shot's view
-    /// (`aim_entity`, origins through parents) when the canvas looks
-    /// through it or renders its thumbnail.
+    /// The document the shots came from, as published, which the desktop
+    /// timeline reads its rows and running time from. A shot's view is not
+    /// resolved from it: the look-through and the thumbnails read the
+    /// camera from the presentation's sample at the playhead's second.
     pub manifest: wt::WorldManifest,
 }
 
@@ -211,12 +215,23 @@ fn restore_free_camera(
     }
 }
 
+/// A shot of the list as its camera stands at the presentation clock's time:
+/// the camera, its parents and its aim and focus entities all sampled at that
+/// one moment, so a dolly that tracks an actor keeps it in frame.
+fn sampled_shot(id: u64, shots: &LiveShots, presentation: &LivePresentation) -> Option<ShotCamera> {
+    shots.shots.iter().find(|entry| entry.row.entity_id == id)?;
+    let world = presentation.sampled();
+    let entity = world.entities.iter().find(|entity| entity.id.0 == id)?;
+    camera::shot_camera_in(entity, world)
+}
+
 /// Serve the asks: entering saves the free camera once, leaving
 /// restores it.
 fn apply_look_through(
     mut looks: MessageReader<LookThrough>,
     mut view: ResMut<ShotView>,
     shots: Res<LiveShots>,
+    presentation: Res<LivePresentation>,
     mut camera: Query<(&mut Transform, &mut Projection, &mut Camera), With<FlyCam>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
 ) {
@@ -225,11 +240,7 @@ fn apply_look_through(
             restore_free_camera(&mut view, &mut camera);
             continue;
         };
-        let shot = shots
-            .shots
-            .iter()
-            .find(|e| e.row.entity_id == id)
-            .and_then(|e| camera::shot_camera_in(&e.entity, &shots.manifest));
+        let shot = sampled_shot(id, &shots, &presentation);
         let (Some(shot), Ok((mut transform, mut projection, mut camera))) =
             (shot, camera.single_mut())
         else {
@@ -260,17 +271,14 @@ fn apply_look_through(
 fn drive_shot_view(
     mut view: ResMut<ShotView>,
     shots: Res<LiveShots>,
+    presentation: Res<LivePresentation>,
     mut camera: Query<(&mut Transform, &mut Projection, &mut Camera), With<FlyCam>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
 ) {
     let Some(id) = view.active else {
         return;
     };
-    let shot = shots
-        .shots
-        .iter()
-        .find(|e| e.row.entity_id == id)
-        .and_then(|e| camera::shot_camera_in(&e.entity, &shots.manifest));
+    let shot = sampled_shot(id, &shots, &presentation);
     match shot {
         Some(shot) => {
             if let Ok((mut transform, mut projection, mut camera)) = camera.single_mut() {
@@ -297,6 +305,12 @@ fn drive_shot_view(
 #[derive(Resource, Default)]
 pub struct ShotThumbs {
     thumbs: Vec<Thumb>,
+    /// The presentation's [`LivePresentation::generation`] the thumbnails
+    /// were last placed and rendered at.
+    generation: u64,
+    /// Seconds since then, and whether the clock was playing a frame ago.
+    since: f32,
+    was_playing: bool,
     /// Shots whose thumbnail finished a render since the last
     /// [`ShotThumbs::take_rendered`].
     rendered: Vec<u64>,
@@ -335,15 +349,43 @@ struct Thumb {
     frames_left: u8,
 }
 
+/// How often a playing clock's moving world re-renders the thumbnails.
+const THUMB_REFRESH_S: f32 = 0.5;
+
+/// Whether the thumbnails should catch up with the presentation now: it
+/// changed, and the clock is not playing (a seek, an edit while paused), or
+/// has just stopped, or played on long enough since the last refresh.
+fn thumbs_due(moved: bool, playing: bool, was_playing: bool, since: f32) -> bool {
+    moved && (!playing || !was_playing || since >= THUMB_REFRESH_S)
+}
+
+#[allow(clippy::too_many_arguments)] // a Bevy system; the repo's convention
 fn sync_shot_thumbs(
     mut commands: Commands,
+    time: Res<Time>,
     shots: Res<LiveShots>,
+    presentation: Res<LivePresentation>,
     mut dirty: ResMut<ThumbsDirty>,
     mut thumbs: ResMut<ShotThumbs>,
     mut images: ResMut<Assets<Image>>,
     mut cameras: Query<&mut Camera>,
 ) {
-    if shots.is_changed() {
+    // Placed from, and rendering, the same sample the scene is posed at.
+    let playing = presentation.clock.playing;
+    thumbs.since += time.delta_secs();
+    let due = thumbs_due(
+        thumbs.generation != presentation.generation(),
+        playing,
+        thumbs.was_playing,
+        thumbs.since,
+    );
+    thumbs.was_playing = playing;
+    if due {
+        thumbs.generation = presentation.generation();
+        thumbs.since = 0.0;
+        dirty.0 = true;
+    }
+    if shots.is_changed() || due {
         let want: Vec<u64> = shots.shots.iter().map(|e| e.row.entity_id).collect();
         thumbs.thumbs.retain(|t| {
             let keep = want.contains(&t.entity_id);
@@ -352,23 +394,28 @@ fn sync_shot_thumbs(
             }
             keep
         });
+        let world = presentation.sampled();
         for entry in &shots.shots {
             let id = entry.row.entity_id;
-            // The view resolved in the document on screen: a shot that
-            // tracks an actor stands where the actor is now.
-            let Some(shot) = camera::shot_camera_in(&entry.entity, &shots.manifest) else {
+            let Some(doc_entity) = world.entities.iter().find(|entity| entity.id.0 == id) else {
+                continue;
+            };
+            let Some(shot) = camera::shot_camera_in(doc_entity, world) else {
                 continue;
             };
             match thumbs.thumbs.iter_mut().find(|t| t.entity_id == id) {
                 // Placed as before: nothing to re-place (what moved
                 // inside the frame is the dirty flag's business).
                 Some(thumb)
-                    if thumb.doc_entity == entry.entity && thumb.placed == shot.transform => {}
+                    if thumb.doc_entity == *doc_entity && thumb.placed == shot.transform => {}
                 // The shot changed, or its actor moved it: re-place, re-render.
                 Some(thumb) => {
-                    thumb.doc_entity = entry.entity.clone();
+                    thumb.doc_entity = doc_entity.clone();
                     thumb.placed = shot.transform;
-                    thumb.frames_left = thumb.frames_left.max(2);
+                    // Active on this frame and the next: the next is posed
+                    // from the new sample whichever runs first this frame,
+                    // this or a change of document.
+                    thumb.frames_left = thumb.frames_left.max(3);
                     commands
                         .entity(thumb.camera)
                         .insert((shot.transform, Projection::Perspective(shot.projection)));
@@ -393,7 +440,7 @@ fn sync_shot_thumbs(
                         entity_id: id,
                         camera,
                         image,
-                        doc_entity: entry.entity.clone(),
+                        doc_entity: doc_entity.clone(),
                         placed: shot.transform,
                         frames_left: 3,
                     });
@@ -405,7 +452,7 @@ fn sync_shot_thumbs(
     if dirty.0 {
         dirty.0 = false;
         for thumb in &mut thumbs.thumbs {
-            thumb.frames_left = thumb.frames_left.max(2);
+            thumb.frames_left = thumb.frames_left.max(3);
         }
     }
     let thumbs = &mut *thumbs;
@@ -537,6 +584,167 @@ mod tests {
         assert!(reorder_ops(&entries, 1, 2).is_none());
         assert!(reorder_ops(&entries, 5, 0).is_none(), "not a row");
         assert!(reorder_ops(&entries, 0, 3).is_none(), "not a gap");
+    }
+
+    #[test]
+    fn a_shot_is_looked_through_where_the_playhead_has_it() {
+        // A dolly keyed −2 → 2 m along X over four seconds, aiming at an
+        // actor keyed 0 → 4 m: the view comes from the sample at the
+        // clock's time, not from the document as authored.
+        let manifest: wt::WorldManifest = serde_json::from_value(json!({
+            "version": 3,
+            "meta": {"name": "keyed"},
+            "entities": [
+                {"id": 1, "name": "actor", "ext-cinematography": {"track": {"channels": {
+                    "translation": [{"time_s": 0, "value": [0, 0, 0]},
+                                    {"time_s": 4, "value": [4, 0, 0]}]}}}},
+                {"id": 2, "name": "1A", "transform": {"position": [-2, 2, 6]},
+                 "ext-cinematography": {
+                    "camera": {"aim_entity": 1},
+                    "shot": {"scene": "1", "order": 1},
+                    "track": {"channels": {"translation": [
+                        {"time_s": 0, "value": [-2, 2, 6]},
+                        {"time_s": 4, "value": [2, 2, 6]}]}}
+                 }}
+            ]
+        }))
+        .unwrap();
+        let row = localgpt_previs::shots::shot_list(&manifest).remove(0);
+        let shots = LiveShots {
+            shots: vec![ShotEntry {
+                entity: manifest.entities[1].clone(),
+                row,
+            }],
+            manifest: manifest.clone(),
+        };
+        let mut presentation = LivePresentation::new(manifest);
+        for t in [0.0, 2.0, 3.0] {
+            presentation.clock.at = t;
+            presentation.sample();
+            let view = sampled_shot(2, &shots, &presentation).unwrap().transform;
+            let t = t as f32;
+            let dolly = Vec3::new(-2.0 + t, 2.0, 6.0);
+            assert!(
+                (view.translation - dolly).length() < 1e-5,
+                "at {t}: {view:?}"
+            );
+            let towards = (Vec3::new(t, 0.0, 0.0) - dolly).normalize();
+            assert!((*view.forward() - towards).length() < 1e-5, "at {t}");
+        }
+        // Only a shot in the list is looked through.
+        assert!(sampled_shot(1, &shots, &presentation).is_none());
+    }
+
+    /// The document the canvas shows next, for a stand-in of `live_world`.
+    #[derive(Resource, Default)]
+    struct Next(Option<wt::WorldManifest>);
+
+    fn show_next(mut next: ResMut<Next>, mut presentation: ResMut<LivePresentation>) {
+        if let Some(document) = next.0.take() {
+            presentation.show(document);
+        }
+    }
+
+    #[test]
+    fn a_thumbnail_renders_last_from_the_frame_the_new_document_is_posed() {
+        use super::super::behaviors::{BehaviorState, PresentationClock, present_tick};
+        use super::super::registry::{GenEntity, GenEntityType};
+        // Paused at 2 s; a commit gives the actor its keys. The thumbnails
+        // run after the document changes, in the same frame: the order the
+        // schedule leaves open, and the one that went wrong.
+        let still: wt::WorldManifest = serde_json::from_value(json!({
+            "version": 3, "meta": {"name": "thumbs"},
+            "entities": [
+                {"id": 1, "name": "actor"},
+                {"id": 2, "name": "1A", "transform": {"position": [0, 2, 6]},
+                 "ext-cinematography": {"camera": {"aim_entity": 1},
+                                        "shot": {"scene": "1", "order": 1}}}
+            ]
+        }))
+        .unwrap();
+        let mut keyed = still.clone();
+        keyed.entities[0].extra.insert(
+            "ext-cinematography".into(),
+            json!({"track": {"channels": {"translation": [
+                {"time_s": 0, "value": [0, 0, 0]}, {"time_s": 4, "value": [4, 0, 0]}]}}}),
+        );
+        let row = localgpt_previs::shots::shot_list(&still).remove(0);
+        let mut presentation = LivePresentation::new(still.clone());
+        presentation.clock = PresentationClock {
+            at: 2.0,
+            playing: false,
+            kept: true,
+        };
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin {
+                file_path: "/".to_string(),
+                ..default()
+            },
+            bevy::image::ImagePlugin::default(),
+        ))
+        .insert_resource(LiveShots {
+            shots: vec![ShotEntry {
+                entity: still.entities[1].clone(),
+                row,
+            }],
+            manifest: still.clone(),
+        })
+        .insert_resource(presentation)
+        .init_resource::<BehaviorState>()
+        .init_resource::<ThumbsDirty>()
+        .init_resource::<ShotThumbs>()
+        .init_resource::<Next>()
+        .add_systems(
+            Update,
+            (
+                present_tick.in_set(Present),
+                show_next.after(Present),
+                sync_shot_thumbs.after(show_next),
+            ),
+        );
+        let actor = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                GenEntity {
+                    entity_type: GenEntityType::Primitive,
+                    world_id: wt::EntityId(1),
+                },
+            ))
+            .id();
+        for _ in 0..4 {
+            app.update();
+        }
+        app.world_mut().resource_mut::<Next>().0 = Some(keyed);
+        let mut last_active = None;
+        for _ in 0..6 {
+            app.update();
+            let camera = app.world().resource::<ShotThumbs>().thumbs[0].camera;
+            if app.world().get::<Camera>(camera).unwrap().is_active {
+                last_active = Some(app.world().get::<Transform>(actor).unwrap().translation);
+            }
+        }
+        let posed = last_active.expect("the thumbnail rendered again");
+        assert!(
+            (posed - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-5,
+            "its last frame drew the actor at {posed}"
+        );
+    }
+
+    #[test]
+    fn thumbnails_follow_a_jump_at_once_and_a_playing_clock_twice_a_second() {
+        // Nothing changed: nothing to do, whatever the clock.
+        assert!(!thumbs_due(false, false, false, 9.0));
+        assert!(!thumbs_due(false, true, true, 9.0));
+        // A seek or an edit while paused, and the moment play stops.
+        assert!(thumbs_due(true, false, false, 0.0));
+        assert!(thumbs_due(true, false, true, 0.0));
+        // The first frame of play, then no more often than the refresh.
+        assert!(thumbs_due(true, true, false, 0.0));
+        assert!(!thumbs_due(true, true, true, THUMB_REFRESH_S - 0.01));
+        assert!(thumbs_due(true, true, true, THUMB_REFRESH_S));
     }
 
     #[test]
