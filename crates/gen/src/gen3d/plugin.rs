@@ -8789,10 +8789,14 @@ mod tests {
     /// applier, the way the canvas and a session apply them.
     #[derive(Resource, Default)]
     struct Ops {
+        rebuild: Option<Vec<wt::WorldEntity>>,
         ops: Vec<wt::EditOp>,
     }
 
     fn apply_ops(mut ops: ResMut<Ops>, mut applier: super::super::ops_apply::OpsApplier) {
+        if let Some(entities) = ops.rebuild.take() {
+            applier.rebuild_scene(&entities);
+        }
         let list = std::mem::take(&mut ops.ops);
         applier.apply_ops(&list);
     }
@@ -8840,6 +8844,163 @@ mod tests {
         assert_eq!(position, Vec3::new(1.0, 0.0, 0.0), "not the bob's crest");
         assert_eq!(rotation, Quat::IDENTITY);
         assert_eq!(scale, Vec3::ONE);
+    }
+
+    /// A document's id reference means the document's entity, even where
+    /// the camera Gen keeps through a load holds the same id.
+    #[test]
+    fn an_id_reference_resolves_to_the_documents_entity_not_the_kept_camera() {
+        let workspace = std::env::temp_dir().join(format!("gen-idref-{}", std::process::id()));
+        let (mut app, _link) = command_app(&workspace);
+        app.init_resource::<Ops>()
+            .add_systems(Update, (apply_ops, behaviors::behavior_tick).chain());
+
+        // The default scene's camera, id 2, as `setup_default_scene` makes it.
+        let camera_id = wt::EntityId(2);
+        let camera = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(5.0, 5.0, 5.0),
+                Name::new("main_camera"),
+                GenEntity {
+                    entity_type: GenEntityType::Camera,
+                    world_id: camera_id,
+                },
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<NameRegistry>()
+            .insert_with_id("main_camera".into(), camera, camera_id);
+
+        // A world whose id 2 is a turning lantern, a moth orbiting it by id
+        // and a sign looking at it by id. Loaded with clear, the camera stays.
+        app.world_mut().resource_mut::<Ops>().rebuild = Some(vec![
+            world_entity(serde_json::json!({
+                "id": 2, "name": "lantern", "transform": {"position": [10.0, 0.0, 0.0]},
+                "behaviors": [{"Spin": {"axis": [0.0, 1.0, 0.0], "speed": 30.0}}]
+            })),
+            world_entity(serde_json::json!({
+                "id": 3, "name": "moth", "transform": {"position": [11.0, 0.0, 0.0]},
+                "behaviors": [{"Orbit": {"center": 2, "radius": 1.0, "speed": 30.0}}]
+            })),
+            world_entity(serde_json::json!({
+                "id": 4, "name": "sign", "transform": {"position": [16.0, 0.0, 0.0]},
+                "behaviors": [{"LookAt": {"target": 2}}]
+            })),
+        ]);
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(
+            app.world().get_entity(camera).is_ok(),
+            "the load keeps the camera"
+        );
+        let at = |name: &str| {
+            *app.world()
+                .get::<Transform>(entity_named(&app, name))
+                .unwrap()
+        };
+        let lantern = at("lantern").translation;
+        let moth = at("moth").translation;
+        assert!(
+            (moth.distance(lantern) - 1.0).abs() < 1e-3,
+            "the moth circles the lantern, not the camera: {moth}"
+        );
+        // Authored facing -Z, the sign turns west to the lantern; facing the
+        // camera, or not turning at all, it would not face -X.
+        let sign = at("sign");
+        let toward = (lantern - sign.translation).normalize();
+        assert!(toward.distance(Vec3::NEG_X) < 1e-3, "{toward}");
+        assert!(
+            sign.forward().as_vec3().distance(toward) < 1e-3,
+            "the sign faces the lantern: {:?}",
+            sign.forward()
+        );
+        // The camera still answers to its name at runtime.
+        assert_eq!(
+            app.world()
+                .resource::<NameRegistry>()
+                .get_entity("main_camera"),
+            Some(camera)
+        );
+    }
+
+    /// The default light, kept through a load, shares id 3 with the
+    /// document's beacon; replacing the light by name takes the id out of
+    /// the registry, and a reference to 3 still means the beacon.
+    #[test]
+    fn an_id_reference_survives_replacing_the_kept_light() {
+        let workspace = std::env::temp_dir().join(format!("gen-idlight-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        app.init_resource::<Ops>()
+            .add_systems(Update, (apply_ops, behaviors::behavior_tick).chain());
+
+        // The default scene's light, id 3, as `setup_default_scene` makes it.
+        let light_id = wt::EntityId(3);
+        let light = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 10.0, 0.0),
+                Name::new("main_light"),
+                GenEntity {
+                    entity_type: GenEntityType::Light,
+                    world_id: light_id,
+                },
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<NameRegistry>()
+            .insert_with_id("main_light".into(), light, light_id);
+        app.world_mut()
+            .resource_mut::<NextEntityId>()
+            .ensure_at_least(4);
+
+        // A world with no lights of its own: a still beacon, id 3, and a
+        // moth orbiting it by id. The light stays.
+        app.world_mut().resource_mut::<Ops>().ops = vec![
+            wt::EditOp::SpawnEntity {
+                entity: world_entity(serde_json::json!({
+                    "id": 3, "name": "beacon", "transform": {"position": [10.0, 0.0, 0.0]}
+                })),
+            },
+            wt::EditOp::SpawnEntity {
+                entity: world_entity(serde_json::json!({
+                    "id": 4, "name": "moth", "transform": {"position": [11.0, 0.0, 0.0]},
+                    "behaviors": [{"Orbit": {"center": 3, "radius": 1.0, "speed": 30.0}}]
+                })),
+            },
+        ];
+        let around_the_beacon = |app: &App, when: &str| {
+            let at = |name: &str| {
+                app.world()
+                    .get::<Transform>(entity_named(app, name))
+                    .unwrap()
+                    .translation
+            };
+            let (moth, beacon) = (at("moth"), at("beacon"));
+            assert!(
+                (moth.distance(beacon) - 1.0).abs() < 1e-3,
+                "{when}, the moth circles the beacon: {moth}"
+            );
+        };
+        for _ in 0..4 {
+            app.update();
+        }
+        around_the_beacon(&app, "loaded");
+
+        // `gen_set_light` replaces the light under its name.
+        let resp = link.send(
+            &mut app,
+            GenCommand::SetLight(
+                serde_json::from_value(serde_json::json!({"name": "main_light"})).unwrap(),
+            ),
+        );
+        assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(app.world().get_entity(light).is_err(), "the old light went");
+        around_the_beacon(&app, "with the light replaced");
     }
 
     /// A child spawned in the same frame as its parent keeps its offset from
