@@ -5404,6 +5404,7 @@ fn modify_entity(
             ParentChange {
                 old: frame(old),
                 new: frame(new),
+                parent: new.and_then(|e| params.registry.get_id(e)),
             }
         });
     let resp = handle_modify_entity(
@@ -5508,7 +5509,7 @@ fn modify_entity(
     let record = match (&resp, pre_snapshot) {
         (GenResponse::Modified { .. }, Some(old_we)) => {
             let mut new_we = old_we.clone();
-            apply_modify_to_snapshot(&mut new_we, cmd);
+            apply_modify_to_snapshot(&mut new_we, cmd, change.as_ref());
             params.dirty_tracker.mark_dirty(old_we.id);
             Some((old_we, new_we))
         }
@@ -5518,10 +5519,12 @@ fn modify_entity(
 }
 
 /// A parent edit that changes the parent: the old and the new parent's
-/// global transforms (identity for none), read before the edit applies.
+/// global transforms (identity for none), read before the edit applies,
+/// and the new parent's id.
 struct ParentChange {
     old: GlobalTransform,
     new: GlobalTransform,
+    parent: Option<wt::EntityId>,
 }
 
 impl ParentChange {
@@ -5529,6 +5532,20 @@ impl ParentChange {
     /// local to the new one.
     fn carry(&self, local: Transform) -> Transform {
         self.old.mul_transform(local).reparented_to(&self.new)
+    }
+
+    /// The same for a record's transform.
+    fn carry_record(&self, t: &mut wt::WorldTransform) {
+        let [x, y, z] = t.rotation_degrees.map(f32::to_radians);
+        let moved = self.carry(Transform {
+            translation: Vec3::from_array(t.position),
+            rotation: Quat::from_euler(EulerRot::XYZ, x, y, z),
+            scale: Vec3::from_array(t.scale),
+        });
+        let (x, y, z) = moved.rotation.to_euler(EulerRot::XYZ);
+        t.position = moved.translation.to_array();
+        t.rotation_degrees = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
+        t.scale = moved.scale.to_array();
     }
 }
 
@@ -5662,7 +5679,7 @@ fn handle_modify_entity(
     // Keep the record in step: saving and undo read it.
     if let Ok(record) = authored.get(entity) {
         let mut record = record.clone();
-        apply_modify_to_snapshot(&mut record.entity, &cmd);
+        apply_modify_to_snapshot(&mut record.entity, &cmd, change);
         commands.entity(entity).insert(record);
     }
 
@@ -6830,8 +6847,18 @@ fn part_link_in_scene(we: &wt::WorldEntity, registry: &NameRegistry) -> Option<w
 }
 
 /// Construct the expected post-modify state by applying a `ModifyEntityCmd`
-/// to a pre-modify snapshot.  Used for undo/redo of modify operations.
-fn apply_modify_to_snapshot(we: &mut wt::WorldEntity, cmd: &ModifyEntityCmd) {
+/// to a pre-modify snapshot.  Used for undo/redo of modify operations and
+/// for the entity's record. A parent change moves the transform into the
+/// new parent's frame first, where the edit's own values then apply.
+fn apply_modify_to_snapshot(
+    we: &mut wt::WorldEntity,
+    cmd: &ModifyEntityCmd,
+    change: Option<&ParentChange>,
+) {
+    if let Some(change) = change {
+        change.carry_record(&mut we.transform);
+        we.parent = change.parent;
+    }
     if let Some(pos) = cmd.position {
         we.transform.position = pos;
     }
@@ -9305,6 +9332,78 @@ mod tests {
             assert!(local.translation.abs_diff_eq(before, 1e-4), "{local:?}");
             assert!(local.scale.abs_diff_eq(Vec3::ONE, 1e-5), "{local:?}");
         }
+    }
+
+    /// A reparent is in the record: a save holds the new parent and the
+    /// transform in its frame, and undo and redo move the entity between
+    /// the two parents with the transform each frame gives it.
+    #[test]
+    fn save_undo_and_redo_keep_a_reparent() {
+        let (mut app, mut link) = dock_and_bobbing_boat("reparent-record", [1.0, 1.0, 1.0]);
+        std::fs::create_dir_all(app.world().resource::<GenWorkspace>().path.join("skills"))
+            .unwrap();
+        let ids = |app: &App| {
+            let registry = app.world().resource::<NameRegistry>();
+            let id = |name| registry.get_id(registry.get_entity(name).unwrap()).unwrap();
+            (id("dock"), id("boat"))
+        };
+        let (dock_id, _) = ids(&app);
+        let resp = link.send(&mut app, reparent_cmd("boat", Some("dock")));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+
+        let saved_boat = |app: &mut App, link: &mut CommandLink, name: &str| {
+            let resp = link.send(
+                app,
+                GenCommand::SaveWorld(SaveWorldCmd {
+                    name: name.into(),
+                    description: None,
+                    path: None,
+                }),
+            );
+            let GenResponse::WorldSaved { path, .. } = resp else {
+                panic!("{resp:?}");
+            };
+            let text = std::fs::read_to_string(Path::new(&path).join("world.ron")).unwrap();
+            let manifest: wt::WorldManifest = ron::from_str(&text).unwrap();
+            manifest
+                .entities
+                .into_iter()
+                .find(|e| e.name.as_str() == "boat")
+                .unwrap()
+        };
+        let boat = saved_boat(&mut app, &mut link, "reparented");
+        assert_eq!(boat.parent, Some(dock_id));
+        assert!(
+            Vec3::from_array(boat.transform.position).abs_diff_eq(Vec3::new(-8.0, 0.0, 0.0), 1e-4),
+            "saved in the dock's frame: {:?}",
+            boat.transform.position
+        );
+
+        let placed = |app: &App| {
+            let boat = entity_named(app, "boat");
+            (
+                app.world().get::<ChildOf>(boat).map(|c| c.parent()),
+                app.world().get::<Transform>(boat).unwrap().translation,
+            )
+        };
+        let resp = link.send(&mut app, GenCommand::Undo);
+        assert!(matches!(resp, GenResponse::Undone { .. }), "{resp:?}");
+        app.update();
+        let (parent, at) = placed(&app);
+        assert_eq!(parent, None);
+        assert!(at.abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-4), "{at}");
+
+        let resp = link.send(&mut app, GenCommand::Redo);
+        assert!(matches!(resp, GenResponse::Redone { .. }), "{resp:?}");
+        app.update();
+        let (parent, at) = placed(&app);
+        assert_eq!(
+            parent,
+            Some(entity_named(&app, "dock")),
+            "redone under the dock"
+        );
+        assert!(at.abs_diff_eq(Vec3::new(-8.0, 0.0, 0.0), 1e-4), "{at}");
     }
 
     /// Committed ops into a [`command_app`], applied by the live canvas's
