@@ -173,7 +173,9 @@ impl NameRegistry {
 
     pub fn remove_by_name(&mut self, name: &str) -> Option<Entity> {
         if let Some(entity) = self.name_to_entity.remove(name) {
-            self.entity_to_name.remove(&entity);
+            if self.entity_to_name.get(&entity).map(String::as_str) == Some(name) {
+                self.entity_to_name.remove(&entity);
+            }
             self.forget_id(entity);
             Some(entity)
         } else {
@@ -181,9 +183,13 @@ impl NameRegistry {
         }
     }
 
+    /// Drop `entity`, and its name's way back to it unless the name has
+    /// since been given to another entity, which keeps it.
     pub fn remove_by_entity(&mut self, entity: Entity) -> Option<String> {
         if let Some(name) = self.entity_to_name.remove(&entity) {
-            self.name_to_entity.remove(&name);
+            if self.name_to_entity.get(&name) == Some(&entity) {
+                self.name_to_entity.remove(&name);
+            }
             self.forget_id(entity);
             Some(name)
         } else {
@@ -328,6 +334,35 @@ mod tests {
             // And removing the live holder still removes it.
             reg.remove_by_name("beacon");
             assert!(reg.get_entity_by_id(&wid).is_none());
+        }
+    }
+
+    /// A name given to a second entity belongs to it: removing the entity
+    /// that held the name before, by entity, leaves it in place, with or
+    /// without an id.
+    #[test]
+    fn removing_a_names_earlier_holder_keeps_it_for_the_live_entity() {
+        for with_id in [true, false] {
+            let mut reg = NameRegistry::default();
+            let (old, new) = (dummy_entity(1), dummy_entity(2));
+            if with_id {
+                reg.insert_with_id("lamp".to_string(), old, wt::EntityId(1));
+                reg.insert_with_id("lamp".to_string(), new, wt::EntityId(2));
+            } else {
+                reg.insert("lamp".to_string(), old);
+                reg.insert("lamp".to_string(), new);
+            }
+            assert_eq!(reg.get_entity("lamp"), Some(new));
+
+            reg.remove_by_entity(old);
+            assert_eq!(reg.get_entity("lamp"), Some(new), "with id: {with_id}");
+            assert_eq!(reg.get_name(new), Some("lamp"));
+            assert!(reg.get_name(old).is_none());
+
+            // And removing the live holder still removes it.
+            assert_eq!(reg.remove_by_entity(new), Some("lamp".into()));
+            assert!(reg.get_entity("lamp").is_none());
+            assert!(reg.is_empty());
         }
     }
 
