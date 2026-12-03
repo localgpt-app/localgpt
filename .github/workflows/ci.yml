@@ -165,20 +165,29 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $BEVY_APT_DEPS
       # Verse's `ml` tier pins ort =2.0.0-rc.11, which targets ONNX Runtime
       # 1.23; nothing else in the workspace links ONNX Runtime any more, so
-      # this job fetches that version for it.
+      # this job fetches that version for it. It comes from Microsoft's NuGet
+      # package (Microsoft.ML.OnnxRuntime), since the GitHub release download
+      # answered 404 from 2026-12-02; the SHA-256 is of that .nupkg, whose
+      # SHA-512 matches NuGet's catalog. lib/ gets the linux-x64 libraries and
+      # include/ the C headers, with the libonnxruntime.so.1 link their SONAME
+      # names. The release tarball's cmake/ and pkgconfig/ are not in it, so
+      # the cache key says which source filled the folder.
       - name: Cache ONNX Runtime 1.23.2
         id: cache-ort
         uses: actions/cache@v4
         with:
           path: /opt/onnxruntime-1.23
-          key: onnxruntime-1.23.2-linux-x64
+          key: onnxruntime-1.23.2-linux-x64-nuget
       - name: Download ONNX Runtime 1.23.2
         if: steps.cache-ort.outputs.cache-hit != 'true'
         run: |
-          curl -fL "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz" \
-            -o /tmp/onnxruntime.tgz
+          curl -fL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg" \
+            -o /tmp/onnxruntime.nupkg
+          echo "25fe172f7fcdf34f2b5b02c8b997f6b88abc282956849d4af4335af23d0c4e4a  /tmp/onnxruntime.nupkg" | sha256sum -c -
           mkdir -p /opt/onnxruntime-1.23
-          tar -xzf /tmp/onnxruntime.tgz --strip-components=1 -C /opt/onnxruntime-1.23
+          unzip -q -j /tmp/onnxruntime.nupkg 'runtimes/linux-x64/native/*' -d /opt/onnxruntime-1.23/lib
+          unzip -q -j /tmp/onnxruntime.nupkg 'build/native/include/*' -d /opt/onnxruntime-1.23/include
+          ln -s libonnxruntime.so /opt/onnxruntime-1.23/lib/libonnxruntime.so.1
       - run: cargo check -p localgpt-verse --features ml
         env:
           ORT_LIB_LOCATION: /opt/onnxruntime-1.23/lib
