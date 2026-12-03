@@ -41,7 +41,7 @@ localgpt world log [<dir>] [--last <n>]       # every committed batch with ids, 
 localgpt world tips [<dir>]                   # every branch end, the head marked
 localgpt world show [<dir>] [--at <entry>]    # the world in a line per entity; --at current, <id> or base
 localgpt world get [<dir>] <entity>…          # entities by name or id, as JSON: what a patch changes
-localgpt world verify [<dir>]                 # the fold of the log still equals the head; assets match their hashes
+localgpt world verify [<dir>]                 # the fold of the log still equals the head; placed entities' meshes and textures match their hashes
 localgpt world lint [<dir>] [--at <entry>] [--strict]   # what each camera sees, in numbers, and what is probably a mistake
 localgpt world find [<dir>] <phrase…> [--camera <entity>]   # which entities "the red chair on the left" means
 localgpt world link [<dir>] [--at <entry>]    # the world as a link that opens in a browser, nothing uploaded

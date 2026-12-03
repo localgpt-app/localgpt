@@ -11,10 +11,12 @@
 //!   then commits — the whole batch, or nothing and the reason.
 //! - **Assets are files, and content-addressed.** Agents write meshes,
 //!   textures and sounds into `assets/` under any name they like; an op
-//!   that references one stores an immutable copy at
-//!   `assets/<sha256>.<ext>` and points the world there. Changing an asset
-//!   is writing new bytes and referencing them again — a new version, while
-//!   the old one stays for the history that used it.
+//!   that references an entity's mesh or texture, or the world's
+//!   soundtrack, stores an immutable copy at `assets/<sha256>.<ext>` and
+//!   points the world there. Changing an asset is writing new bytes and
+//!   referencing them again — a new version, while the old one stays for
+//!   the history that used it. An entity's own sound file is used by the
+//!   path the op gives, neither copied nor renamed.
 //! - **The package is head-first.** `manifest.json` is the world now,
 //!   written only by the committer; the log is how it got here, and
 //!   `fold(base, log) == manifest.json` is checkable at any time.
@@ -944,7 +946,9 @@ impl LiveWorld {
     }
 
     /// Where the package disagrees with itself: the fold against
-    /// `manifest.json`, and every asset the world uses against its hash.
+    /// `manifest.json`, and the meshes and material textures of its placed
+    /// entities against their hashes (not a creation's parts, the
+    /// soundtrack, nor an entity's sound).
     /// Empty when the history tells the whole story.
     pub fn verify(&self) -> Vec<String> {
         let mut problems = Vec::new();
@@ -1329,8 +1333,9 @@ impl Ingest {
         Ok(())
     }
 
-    /// Every asset an op references gets stored by its hash; the op then
-    /// points at the copy.
+    /// Every mesh, material texture and soundtrack an op references gets
+    /// stored by its hash; the op then points at the copy. An entity's own
+    /// sound file keeps the path the op gives.
     fn store_assets(&mut self, op: &mut EditOp) -> Result<(), String> {
         match op {
             EditOp::SpawnEntity { entity } => self.store_entity_assets(entity),
@@ -1457,7 +1462,9 @@ fn content_address(path: &str) -> Option<String> {
         .then(|| stem.to_ascii_lowercase())
 }
 
-/// Every asset a manifest's entities reference, relative to `assets/`.
+/// Every mesh and material texture a manifest's placed entities reference,
+/// relative to `assets/`: what `verify` checks. A creation's parts, the
+/// soundtrack and an entity's own sound are not among them.
 fn referenced_assets(manifest: &WorldManifest) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     for entity in &manifest.entities {
@@ -2498,16 +2505,19 @@ EOF
 
 Write meshes (.glb), textures (.png) and sounds into `assets/` under any name,
 then reference the file by its path inside `assets/` in an op:
-`"material": {"base_color_texture": "brick.png"}`. The app stores a copy named
-by its SHA-256 and points the world at that. Stored copies never change: to
+`"material": {"base_color_texture": "brick.png"}`. For an entity's mesh, its
+material's textures and the world's soundtrack, the app stores a copy named by
+its SHA-256 and points the world at that. Stored copies never change: to
 change a texture, write new bytes (to the same working name is fine) and send
 the op again — that makes a new version, and the old one stays for history.
+An entity's own sound file (`audio.source`'s `File` `path`) is not copied or
+renamed: the world uses it by the path you wrote, so leave that file in place.
 
 ## A song
 
 A world can perform a song. Write the audio file into `assets/`, then set the
-world's `soundtrack` with ModifyWorld: `path` (inside `assets/`, stored like
-any asset), `title`, `artist`, `license`, `duration` in seconds, `bpm` and
+world's `soundtrack` with ModifyWorld: `path` (inside `assets/`; the song is
+stored by its SHA-256 like a mesh or texture), `title`, `artist`, `license`, `duration` in seconds, `bpm` and
 `beat_offset` (the first beat, in seconds) for the beat grid, `sections` (where
 each section starts, as fractions of the duration, from 0) and `energy` (the
 loudness, one value a second, 0–1). The open app plays the file and draws its

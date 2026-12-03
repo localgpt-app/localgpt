@@ -137,7 +137,7 @@ pub enum WorldCommands {
         #[arg(long, value_name = "ENTRY")]
         at: Option<String>,
     },
-    /// Check that the fold still equals the head, and the assets their hashes
+    /// Check that the fold still equals the head, and the placed entities' meshes and textures their hashes
     Verify {
         /// The world folder; else $LOCALGPT_WORLD_DIR, else the one you're in
         dir: Option<PathBuf>,
@@ -446,7 +446,7 @@ async fn say(command: WorldCommands) -> Result<Said> {
                         Said::json(&answer.body, !ok)
                     } else if ok {
                         Said::out(vec![
-                            "ok: the open app's fold equals manifest.json, and every asset matches its hash"
+                            "ok: the open app's fold equals manifest.json, and every placed entity's mesh and texture matches its hash"
                                 .into(),
                         ])
                     } else {

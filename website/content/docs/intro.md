@@ -35,7 +35,7 @@ The desktop app is native Rust: eframe and egui draw the panels, and Bevy render
 scene.world/
 ├── manifest.json       # the world at its current head
 ├── ops.jsonl           # every committed change
-├── assets/             # meshes, textures and sounds by content hash
+├── assets/             # meshes, textures and the soundtrack by content hash; an entity's own sound by its name
 └── AGENTS.md           # how an external agent can edit this world
 ```
 

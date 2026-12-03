@@ -23,9 +23,11 @@ Rotate around a center point or entity.
   "speed": 30.0,             // Degrees per second
   "axis": [0, 1, 0],         // Rotation axis (default: Y)
   "phase": 0.0,              // Starting angle in degrees
-  "tilt": 0.0                // Tilt the orbit plane in degrees
+  "tilt": 0.0                // Degrees; 0 keeps the circle (see below)
 }
 ```
+
+The orbit runs in the plane at right angles to `axis`. `tilt` does not incline that plane: it turns one of the circle's two in-plane directions about `axis`, so the circle becomes an ellipse in the same plane (a line at 90°), and the path never leaves it. To incline an orbit, set `axis`.
 
 ### `spin`
 
@@ -62,9 +64,11 @@ Continuously face toward a target entity.
 ```json
 {
   "type": "look_at",
-  "target": "camera"         // Entity name to track
+  "target": "sun"            // Entity name to track
 }
 ```
+
+To face the viewer while Gen runs, target `main_camera`, the name Gen gives its camera. That name resolves only in Gen's running scene: a saved world does not contain the camera, and a live `.world` package refuses it, as it refuses any name nothing in the world has.
 
 ### `pulse`
 

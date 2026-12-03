@@ -789,7 +789,8 @@ pub enum BehaviorDef {
         /// Initial phase angle in degrees.
         #[serde(default)]
         phase: f32,
-        /// Orbit tilt in degrees (inclination from the axis plane).
+        /// Degrees that turn one of the circle's two in-plane directions
+        /// about `axis`: an ellipse in the same plane, not an inclined orbit.
         #[serde(default)]
         tilt: f32,
     },

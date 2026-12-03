@@ -1715,7 +1715,7 @@ const ENDPOINTS: &[(&str, &str)] = &[
     ),
     (
         "GET /verify",
-        "check that the head's fold equals manifest.json and every asset its hash",
+        "check that the head's fold equals manifest.json and every placed entity's mesh and texture its hash",
     ),
     (
         "GET /screenshot",
