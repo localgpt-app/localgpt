@@ -174,10 +174,7 @@ impl NameRegistry {
     pub fn remove_by_name(&mut self, name: &str) -> Option<Entity> {
         if let Some(entity) = self.name_to_entity.remove(name) {
             self.entity_to_name.remove(&entity);
-            // Also clean up ID mappings
-            if let Some(id) = self.entity_to_id.remove(&entity) {
-                self.id_to_entity.remove(&id);
-            }
+            self.forget_id(entity);
             Some(entity)
         } else {
             None
@@ -187,12 +184,20 @@ impl NameRegistry {
     pub fn remove_by_entity(&mut self, entity: Entity) -> Option<String> {
         if let Some(name) = self.entity_to_name.remove(&entity) {
             self.name_to_entity.remove(&name);
-            if let Some(id) = self.entity_to_id.remove(&entity) {
-                self.id_to_entity.remove(&id);
-            }
+            self.forget_id(entity);
             Some(name)
         } else {
             None
+        }
+    }
+
+    /// Drop `entity`'s world ID, and the ID's way back to it unless the ID
+    /// has since been given to another entity, which keeps it.
+    fn forget_id(&mut self, entity: Entity) {
+        if let Some(id) = self.entity_to_id.remove(&entity)
+            && self.id_to_entity.get(&id) == Some(&entity)
+        {
+            self.id_to_entity.remove(&id);
         }
     }
 
@@ -293,6 +298,37 @@ mod tests {
         assert_eq!(removed_name, Some("cone".to_string()));
         assert!(reg.get_entity("cone").is_none());
         assert!(reg.get_entity_by_id(&wid).is_none());
+    }
+
+    /// An id given to a second entity belongs to it: removing the entity
+    /// that held the id before, by name or by entity, leaves it in place.
+    #[test]
+    fn removing_an_ids_earlier_holder_keeps_it_for_the_live_entity() {
+        let wid = wt::EntityId(3);
+        for by_name in [true, false] {
+            let mut reg = NameRegistry::default();
+            let (light, beacon) = (dummy_entity(1), dummy_entity(2));
+            reg.insert_with_id("main_light".to_string(), light, wid);
+            reg.insert_with_id("beacon".to_string(), beacon, wid);
+            assert_eq!(reg.get_entity_by_id(&wid), Some(beacon));
+
+            if by_name {
+                assert_eq!(reg.remove_by_name("main_light"), Some(light));
+            } else {
+                assert_eq!(reg.remove_by_entity(light), Some("main_light".into()));
+            }
+            assert_eq!(
+                reg.get_entity_by_id(&wid),
+                Some(beacon),
+                "by name: {by_name}"
+            );
+            assert_eq!(reg.get_id(beacon), Some(wid));
+            assert_eq!(reg.get_entity("beacon"), Some(beacon));
+
+            // And removing the live holder still removes it.
+            reg.remove_by_name("beacon");
+            assert!(reg.get_entity_by_id(&wid).is_none());
+        }
     }
 
     #[test]

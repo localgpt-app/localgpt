@@ -9246,8 +9246,8 @@ mod tests {
     }
 
     /// The default light, kept through a load, shares id 3 with the
-    /// document's beacon; replacing the light by name takes the id out of
-    /// the registry, and a reference to 3 still means the beacon.
+    /// document's beacon; replacing the light by name leaves the id with the
+    /// beacon, and a reference to 3 still means the beacon.
     #[test]
     fn an_id_reference_survives_replacing_the_kept_light() {
         let workspace = std::env::temp_dir().join(format!("gen-idlight-{}", std::process::id()));
