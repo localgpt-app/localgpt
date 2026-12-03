@@ -555,6 +555,7 @@ struct GenCommandParams<'w, 's> {
     asset_server: Res<'w, AssetServer>,
     workspace: Res<'w, GenWorkspace>,
     transforms: Query<'w, 's, &'static Transform>,
+    globals: Query<'w, 's, &'static GlobalTransform>,
     gen_entities: Query<'w, 's, &'static GenEntity>,
     names_query: Query<'w, 's, &'static Name>,
     children_query: Query<'w, 's, &'static Children>,
@@ -647,6 +648,9 @@ fn process_gen_commands(
         })
         .collect::<Vec<_>>()
         .into_iter();
+    // Parents set by edits this frame, whose `ChildOf` is still a deferred
+    // command: what a second edit of the same entity reframes from.
+    let mut pending_parents: std::collections::HashMap<Entity, Option<Entity>> = Default::default();
 
     loop {
         let (cmd, reply) = if let Some(cmd) = internal.next() {
@@ -731,6 +735,21 @@ fn process_gen_commands(
                         .get_id(e)
                         .map(|id| snapshot_entity(&cmd.name, e, id, &snap_queries!(params)))
                 });
+                // A new parent: the frames the behaviors' authored transform
+                // moves between, read before the reparent is applied. The
+                // old parent is one an earlier edit this frame set, if any.
+                let reframe = cmd.parent.as_ref().and_then(|parent| {
+                    let entity = params.registry.get_entity(&cmd.name)?;
+                    let old = match pending_parents.get(&entity) {
+                        Some(&pending) => pending,
+                        None => params.parent_query.get(entity).ok().map(|c| c.parent()),
+                    };
+                    let new = match parent {
+                        Some(name) => Some(params.registry.get_entity(name)?),
+                        None => None,
+                    };
+                    Some((entity, old, new))
+                });
                 let resp = handle_modify_entity(
                     cmd.clone(),
                     &mut commands,
@@ -740,6 +759,39 @@ fn process_gen_commands(
                     &params.transforms,
                     &params.authored,
                 );
+                // Reparented in place: keep where the behaviors' authored
+                // pose is in the world, as the reparent keeps the entity's,
+                // so they animate about it in the new parent's frame.
+                if let GenResponse::Modified { .. } = &resp
+                    && let Some((entity, _, new)) = reframe
+                {
+                    pending_parents.insert(entity, new);
+                }
+                // The same parent, or none before and after, is no change of
+                // frame: a round trip through it could only blur the base.
+                if let GenResponse::Modified { .. } = &resp
+                    && let Some((entity, old, new)) = reframe
+                    && old != new
+                    && let Ok(mut behaviors) = params.behaviors_query.get_mut(entity)
+                {
+                    let frame = |parent: Option<Entity>| {
+                        parent
+                            .and_then(|e| params.globals.get(e).ok().copied())
+                            .unwrap_or(GlobalTransform::IDENTITY)
+                    };
+                    let (old, new) = (frame(old), frame(new));
+                    for bi in &mut behaviors.behaviors {
+                        let base = Transform {
+                            translation: bi.base_position,
+                            rotation: bi.base_rotation,
+                            scale: bi.base_scale,
+                        };
+                        let moved = old.mul_transform(base).reparented_to(&new);
+                        bi.base_position = moved.translation;
+                        bi.base_rotation = moved.rotation;
+                        bi.base_scale = moved.scale;
+                    }
+                }
                 // GAP-P0-02/04: Update behavior anchors + NPC wander center
                 // when entity position/scale changes
                 if let GenResponse::Modified { .. } = &resp
@@ -5473,6 +5525,11 @@ fn handle_modify_entity(
             message: format!("Entity '{}' not found", cmd.name),
         };
     };
+    if cmd.parent.as_ref().and_then(|p| p.as_deref()) == Some(cmd.name.as_str()) {
+        return GenResponse::Error {
+            message: format!("'{}': cannot be its own parent", cmd.name),
+        };
+    }
 
     let mut entity_commands = commands.entity(entity);
 
@@ -8836,6 +8893,216 @@ mod tests {
         assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
         app.update();
         assert_eq!(wander_centre(&app), Vec3::new(10.0, 0.0, -4.0));
+    }
+
+    /// Moving an animated entity under another parent, and changing nothing
+    /// else, moves what its behaviors start from into the new parent's frame,
+    /// keeping where that authored pose is in the world, as the reparent
+    /// keeps where the entity is; taking it out again brings them back.
+    #[test]
+    fn reparenting_an_animated_entity_moves_its_behaviors_base_into_the_new_frame() {
+        let workspace = std::env::temp_dir().join(format!("gen-reparent-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        app.add_plugins(bevy::transform::TransformPlugin);
+        for spawn in [
+            serde_json::json!({
+                "name": "dock", "shape": "Cuboid", "position": [10.0, 0.0, 0.0],
+                "rotation_degrees": [0.0, 90.0, 0.0], "scale": [2.0, 2.0, 2.0],
+            }),
+            serde_json::json!({"name": "boat", "shape": "Cuboid", "position": [2.0, 0.0, 0.0]}),
+        ] {
+            let resp = link.send(
+                &mut app,
+                GenCommand::SpawnPrimitive(serde_json::from_value(spawn).unwrap()),
+            );
+            assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        }
+        let resp = link.send(
+            &mut app,
+            GenCommand::AddBehavior(AddBehaviorCmd {
+                entity: "boat".into(),
+                behavior_id: None,
+                behavior: BehaviorDef::Bob {
+                    axis: [0.0, 1.0, 0.0],
+                    amplitude: 0.5,
+                    frequency: 1.0,
+                    phase: 0.0,
+                },
+            }),
+        );
+        assert!(
+            matches!(resp, GenResponse::BehaviorAdded { .. }),
+            "{resp:?}"
+        );
+        let (dock, boat) = (entity_named(&app, "dock"), entity_named(&app, "boat"));
+        // Where a tick left it: up its bob.
+        *app.world_mut().get_mut::<Transform>(boat).unwrap() = Transform::from_xyz(2.0, 0.4, 0.0);
+        app.update();
+        let dock_global = *app.world().get::<GlobalTransform>(dock).unwrap();
+        assert!(
+            dock_global
+                .translation()
+                .abs_diff_eq(Vec3::new(10.0, 0.0, 0.0), 1e-5)
+        );
+
+        let mut cmd = modify_cmd("boat");
+        cmd.parent = Some(Some("dock".into()));
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), dock);
+
+        let authored_world = GlobalTransform::from(Transform::from_xyz(2.0, 0.0, 0.0));
+        let expected = authored_world.reparented_to(&dock_global);
+        let (position, rotation, scale) = behavior_base(&app, boat);
+        assert!(
+            position.abs_diff_eq(expected.translation, 1e-5),
+            "{position} in the dock's frame, want {}",
+            expected.translation
+        );
+        assert!(rotation.abs_diff_eq(expected.rotation, 1e-5), "{rotation}");
+        assert!(scale.abs_diff_eq(expected.scale, 1e-5), "{scale}");
+        // The same change of frame the reparent gave the posed transform:
+        // the two differ by the bob alone, in the dock's frame.
+        let local = *app.world().get::<Transform>(boat).unwrap();
+        let bob_in_dock = dock_global
+            .affine()
+            .inverse()
+            .transform_vector3(Vec3::Y * 0.4);
+        assert!(
+            (local.translation - position).abs_diff_eq(bob_in_dock, 1e-5),
+            "posed {} and base {position}",
+            local.translation
+        );
+
+        // Taken out again: back in the world's frame, where it was authored.
+        let mut cmd = modify_cmd("boat");
+        cmd.parent = Some(None);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        assert!(app.world().get::<ChildOf>(boat).is_none());
+        let (position, rotation, scale) = behavior_base(&app, boat);
+        assert!(
+            position.abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-4),
+            "{position}"
+        );
+        assert!(rotation.abs_diff_eq(Quat::IDENTITY, 1e-5), "{rotation}");
+        assert!(scale.abs_diff_eq(Vec3::ONE, 1e-5), "{scale}");
+    }
+
+    /// A Gen app with a `dock` at x = 10 and a root `boat` at x = 2 (with
+    /// `boat_scale`) that bobs, its globals propagated.
+    fn dock_and_bobbing_boat(name: &str, boat_scale: [f32; 3]) -> (App, CommandLink) {
+        let workspace = std::env::temp_dir().join(format!("gen-{name}-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        app.add_plugins(bevy::transform::TransformPlugin);
+        for spawn in [
+            serde_json::json!({"name": "dock", "shape": "Cuboid", "position": [10.0, 0.0, 0.0]}),
+            serde_json::json!({
+                "name": "boat", "shape": "Cuboid", "position": [2.0, 0.0, 0.0],
+                "scale": boat_scale,
+            }),
+        ] {
+            let resp = link.send(
+                &mut app,
+                GenCommand::SpawnPrimitive(serde_json::from_value(spawn).unwrap()),
+            );
+            assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        }
+        let resp = link.send(
+            &mut app,
+            GenCommand::AddBehavior(AddBehaviorCmd {
+                entity: "boat".into(),
+                behavior_id: None,
+                behavior: BehaviorDef::Bob {
+                    axis: [0.0, 1.0, 0.0],
+                    amplitude: 0.5,
+                    frequency: 1.0,
+                    phase: 0.0,
+                },
+            }),
+        );
+        assert!(
+            matches!(resp, GenResponse::BehaviorAdded { .. }),
+            "{resp:?}"
+        );
+        app.update();
+        (app, link)
+    }
+
+    fn reparent_cmd(name: &str, parent: Option<&str>) -> GenCommand {
+        let mut cmd = modify_cmd(name);
+        cmd.parent = Some(parent.map(str::to_string));
+        GenCommand::ModifyEntity(cmd)
+    }
+
+    /// Two parent edits of one entity in one frame: the second moves the
+    /// base from the parent the first gave it, not the one it had before.
+    #[test]
+    fn two_reparents_in_one_frame_reframe_from_the_first() {
+        let (mut app, mut link) = dock_and_bobbing_boat("reparent-twice", [1.0, 1.0, 1.0]);
+        let boat = entity_named(&app, "boat");
+        link.tx.send(reparent_cmd("boat", Some("dock"))).unwrap();
+        link.tx.send(reparent_cmd("boat", None)).unwrap();
+        app.update();
+        for _ in 0..2 {
+            let resp = link
+                .rx
+                .try_recv()
+                .expect("both edits answered in the frame");
+            assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        }
+        app.update();
+        assert!(app.world().get::<ChildOf>(boat).is_none());
+        let (position, _, _) = behavior_base(&app, boat);
+        assert!(
+            position.abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-5),
+            "back where it was authored: {position}"
+        );
+    }
+
+    /// An entity cannot be its own parent: the edit is refused, as in a
+    /// batch, and its behaviors keep their base.
+    #[test]
+    fn an_entity_made_its_own_parent_is_refused() {
+        let (mut app, mut link) = dock_and_bobbing_boat("self-parent", [1.0, 1.0, 1.0]);
+        let boat = entity_named(&app, "boat");
+        let resp = link.send(&mut app, reparent_cmd("boat", Some("boat")));
+        match resp {
+            GenResponse::Error { message } => {
+                assert!(message.contains("its own parent"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        app.update();
+        assert!(app.world().get::<ChildOf>(boat).is_none());
+        assert_eq!(behavior_base(&app, boat).0, Vec3::new(2.0, 0.0, 0.0));
+    }
+
+    /// A parent edit that keeps the parent it had (none, or the same one)
+    /// leaves the base exactly as it was, a mirrored one included.
+    #[test]
+    fn a_reparent_to_the_same_parent_leaves_the_base_alone() {
+        let mirrored = [1.0, 1.0, -1.0];
+        let (mut app, mut link) = dock_and_bobbing_boat("same-parent", mirrored);
+        let boat = entity_named(&app, "boat");
+        let before = behavior_base(&app, boat);
+        assert_eq!(before.2, Vec3::from_array(mirrored));
+
+        let resp = link.send(&mut app, reparent_cmd("boat", None));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        assert_eq!(behavior_base(&app, boat), before, "a root stays a root");
+
+        let resp = link.send(&mut app, reparent_cmd("boat", Some("dock")));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        let under_dock = behavior_base(&app, boat);
+        let resp = link.send(&mut app, reparent_cmd("boat", Some("dock")));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        assert_eq!(behavior_base(&app, boat), under_dock, "the same dock");
     }
 
     /// Committed ops into a [`command_app`], applied by the live canvas's
