@@ -5407,6 +5407,16 @@ fn modify_entity(
                 parent: new.and_then(|e| params.registry.get_id(e)),
             }
         });
+    // Where the entity was authored, which a patrol's shift is measured
+    // from: the record, not the scene, which holds the pose a walk reached.
+    let authored_position = params
+        .registry
+        .get_entity(&cmd.name)
+        .and_then(|e| params.authored.get(e).ok())
+        .map(|record| record.entity.transform.position)
+        .or(pre_snapshot.as_ref().map(|s| s.transform.position))
+        .map(Vec3::from_array)
+        .unwrap_or(Vec3::ZERO);
     let resp = handle_modify_entity(
         cmd.clone(),
         change.as_ref(),
@@ -5489,18 +5499,13 @@ fn modify_entity(
                     current_index,
                     ..
                 } => {
-                    // Shift all patrol points by the position delta
-                    if let Some(new_pos) = cmd.position {
-                        let delta = Vec3::from_array(new_pos)
-                            - pre_snapshot
-                                .as_ref()
-                                .map(|s| Vec3::from_array(s.transform.position))
-                                .unwrap_or(Vec3::ZERO);
-                        for pt in points.iter_mut() {
-                            *pt += delta;
-                        }
-                        *current_index = 0;
+                    // Shift all patrol points by the move from where it
+                    // was authored.
+                    let delta = Vec3::from_array(new_pos) - authored_position;
+                    for pt in points.iter_mut() {
+                        *pt += delta;
                     }
+                    *current_index = 0;
                 }
                 _ => {}
             }
@@ -8954,6 +8959,56 @@ mod tests {
         assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
         app.update();
         assert_eq!(wander_centre(&app), Vec3::new(10.0, 0.0, -4.0));
+    }
+
+    /// Moving a patrolling NPC shifts its patrol by the move from where it
+    /// was authored, not from wherever its walk had taken it.
+    #[test]
+    fn moving_a_patrolling_npc_shifts_its_patrol_by_the_authored_move() {
+        use crate::character::npc::NpcBehavior;
+        let workspace = std::env::temp_dir().join(format!("gen-patrol-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        link.send(
+            &mut app,
+            GenCommand::SpawnPrimitive(
+                serde_json::from_value(serde_json::json!({
+                    "name": "guard", "shape": "Cuboid", "position": [1.0, 0.0, 0.0],
+                }))
+                .unwrap(),
+            ),
+        );
+        let guard = entity_named(&app, "guard");
+        app.world_mut()
+            .entity_mut(guard)
+            .insert(NpcBehavior::Patrol {
+                points: vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)],
+                speed: 1.0,
+                current_index: 1,
+                wait_timer: 0.0,
+            });
+        // Halfway along its walk.
+        *app.world_mut().get_mut::<Transform>(guard).unwrap() = Transform::from_xyz(3.0, 0.0, 0.0);
+
+        let mut cmd = modify_cmd("guard");
+        cmd.position = Some([11.0, 0.0, 0.0]);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        match app.world().get::<NpcBehavior>(guard).unwrap() {
+            NpcBehavior::Patrol {
+                points,
+                current_index,
+                ..
+            } => {
+                assert_eq!(
+                    points,
+                    &[Vec3::new(11.0, 0.0, 0.0), Vec3::new(15.0, 0.0, 0.0)],
+                    "shifted by the 10 the edit moved it from its authored place"
+                );
+                assert_eq!(*current_index, 0);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Moving an animated entity under another parent, and changing nothing
