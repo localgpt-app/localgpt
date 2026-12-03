@@ -437,8 +437,8 @@ impl Timeline {
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "A soundtrack, a shot list or a tour gives it a clock; its \
-                             behaviors loop without one.",
+                            "A soundtrack, a shot list, a tour or, on a live canvas, keyed \
+                             tracks give it a clock; its behaviors loop without one.",
                         )
                         .color(theme::FAINT),
                     )

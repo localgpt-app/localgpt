@@ -663,7 +663,7 @@ impl Shown<'_> {
     }
 
     /// The local position of the entity a reference names, as shown: what a
-    /// behavior outside the document (a placed copy's part) reads.
+    /// behavior on a scene entity the document does not hold reads.
     pub fn position(&self, reference: &wt::EntityRef) -> Option<[f64; 3]> {
         let place = self.sampler.roll.place(reference)?;
         let transform = match &self.moved {
@@ -1916,6 +1916,88 @@ mod tests {
                     );
                 }
                 assert_eq!(shown.transform(3), None, "the beacon's spin is hidden");
+            }
+        }
+    }
+
+    #[test]
+    fn hiding_a_pivoted_turn_frees_the_look_at_before_it_where_it_is_drawn() {
+        // In the document the guard's look-at is bound: a spin about a pivot
+        // follows it, so the guard and the drone that circles the guard are a
+        // ring, and the drone circles the guard's track stage. With the spin
+        // hidden the list drawn is [Bob, LookAt]: the look-at only turns the
+        // guard, nothing is a ring, the drone circles the guard where the bob
+        // has lifted it, and the guard faces the drone where it is drawn. A
+        // look-at is bound or free by the list that is drawn.
+        let guard = json!({"id": 1, "name": "guard", "behaviors": [
+            {"Bob": {"amplitude": 1, "frequency": 0.125}},
+            {"LookAt": {"target": "drone"}},
+            {"Spin": {"axis": [0, 1, 0], "speed": 90, "pivot": [0, 0, -1]}}]});
+        let drone = json!({"id": 2, "name": "drone", "transform": {"position": [3, 0, 0]},
+            "behaviors": [{"Orbit": {"center": "guard", "radius": 3, "speed": 90}}]});
+        for world in in_three_orders(&[guard, drone]) {
+            let mut sampler = Sampler::new(world.clone());
+            // Two seconds: the bob's crest, and half a turn of the drone.
+            sampler.at(2.0).unwrap();
+            // As sampled, the ring: the drone circles the guard's track stage.
+            near(local(sampler.sampled(), "drone")[0], [-3.0, 0.0, 0.0]);
+            let mut drawn = entity(&world, "guard").behaviors.clone();
+            drawn.truncate(2);
+            let shown = sampler.shown(&HashMap::from([(1, drawn)]));
+            let guard = shown.transform(1).unwrap();
+            near(guard.position.map(f64::from), [0.0, 1.0, 0.0]);
+            near(
+                shown.transform(2).unwrap().position.map(f64::from),
+                [-3.0, 1.0, 0.0],
+            );
+            near(frame(guard).0, [-1.0, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn only_a_later_turn_about_a_pivot_binds_a_look_at() {
+        // The guard bobs, then looks at the drone; the drone circles the guard,
+        // half a turn at two seconds, when the bob is at its crest. A look-at
+        // that only turns the guard closes no ring: the drone circles the guard
+        // where the bob has lifted it. A spin, a swing or a pulse about a pivot,
+        // later in the list, binds the look-at: the two are a ring, and the
+        // drone circles the guard's track stage.
+        let bob = json!({"Bob": {"amplitude": 1, "frequency": 0.125}});
+        let look = json!({"LookAt": {"target": "drone"}});
+        let pivot = json!([0, 0, -1]);
+        let free = [
+            json!([bob, look]),
+            json!([bob, look, {"Spin": {"speed": 90}}]),
+            json!([bob, look, {"Swing": {"amplitude": 30, "frequency": 1}}]),
+            json!([bob, look, {"Pulse": {"min_scale": 1, "max_scale": 2, "frequency": 1}}]),
+            // A turn about a pivot before the look-at is not moved by it.
+            json!([bob, {"Spin": {"speed": 0, "pivot": pivot}}, look]),
+        ];
+        let bound = [
+            json!([bob, look, {"Spin": {"speed": 90, "pivot": pivot}}]),
+            json!([bob, look, {"Swing": {"amplitude": 30, "frequency": 1, "pivot": pivot}}]),
+            json!([bob, look,
+                   {"Pulse": {"min_scale": 1, "max_scale": 2, "frequency": 1, "pivot": pivot}}]),
+            // The last such turn decides, not the first.
+            json!([bob, {"Spin": {"speed": 0, "pivot": pivot}}, look,
+                   {"Swing": {"amplitude": 30, "frequency": 1, "pivot": pivot}}]),
+        ];
+        let [_, drone] = guard_and_drone();
+        let drone_at = |behaviors: &serde_json::Value| -> Vec<[f64; 3]> {
+            let guard = json!({"id": 1, "name": "guard", "behaviors": behaviors});
+            in_three_orders(&[guard, drone.clone()])
+                .iter()
+                .map(|world| local(&sample_at(world, 2.0).unwrap(), "drone")[0])
+                .collect()
+        };
+        for behaviors in &free {
+            for at in drone_at(behaviors) {
+                near(at, [-3.0, 1.0, 0.0]);
+            }
+        }
+        for behaviors in &bound {
+            for at in drone_at(behaviors) {
+                near(at, [-3.0, 0.0, 0.0]);
             }
         }
     }

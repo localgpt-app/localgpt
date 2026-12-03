@@ -1149,8 +1149,9 @@ impl Ingest {
     fn op(&mut self, mut raw: Value) -> Result<EditOp, String> {
         self.bind(&mut raw)?;
         // A track that does not read is refused here, with the format's own
-        // pointer to the key: committed, it would fail every sample of the
-        // world after it.
+        // pointer to the key: committed, a timed lint or a timed screenshot
+        // that reads its entity would refuse the whole world, and the canvas
+        // would draw that entity with no track.
         unreadable_track(&raw)?;
         // A value of the wrong type is refused with the pointer to it, as a
         // field the format lacks is below: "invalid type: string, expected
@@ -2696,7 +2697,14 @@ it stands at the same second, its own track and behaviors run. That place is
 in the target's own parent's frame, and the behavior writes in its own
 entity's parent's frame, so the two meet only under one parent: a look-at at
 `MAYA.head` from outside MAYA reads the head's offset from MAYA. A camera
-follows across parents with `aim_entity`. A track is set
+follows across parents with `aim_entity`. Entities whose places depend on
+one another (two that orbit each other, one that orbits itself) read one
+another where their tracks put them (the authored transform, with no
+track), before any behavior. A look-at only turns its entity, so it makes
+no such ring and always faces where its target ends up, unless a `Spin`,
+`Swing` or `Pulse` with a nonzero `pivot` comes after it in the same list
+and so moves the entity by that turn: its `target` then counts as an
+orbit's `center` does. A track is set
 with the entity's ordinary `ModifyEntity` patch (no op is its own), and a
 keyed path is a track, not a `PathFollow`. When a camera already has `camera`
 or `shot`, send those blocks back too: the extension patch replaces the whole

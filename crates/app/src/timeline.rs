@@ -100,7 +100,8 @@ pub struct WorldRead;
 /// `ui/src/timeline/model.ts` names.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TimelineView {
-    /// `None`: the world keeps no time — no soundtrack, no shots, no tour.
+    /// `None`: the world keeps no time — no soundtrack, no shots, no tour,
+    /// no keyed track (on a live canvas).
     pub clock: Option<ClockView>,
     pub tracks: Vec<TrackView>,
     /// The signals the modulations read, sampled on the clock, by name.
@@ -113,8 +114,8 @@ pub struct TimelineView {
     pub proposal: Option<ProposalView>,
 }
 
-/// The soundtrack's length and beat grid, or a shot list's or a tour's
-/// running time when there is no song.
+/// The soundtrack's length and beat grid, or a shot list's, a tour's or, on
+/// a live canvas, the keyed tracks' running time when there is no song.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClockView {
@@ -235,7 +236,7 @@ pub fn view_of(
     review: Option<&PendingReview>,
 ) -> TimelineView {
     let rows = localgpt_previs::shots::shot_list(world);
-    let Some(clock) = clock_of(world, &rows) else {
+    let Some(clock) = clock_of(world, &rows, editable) else {
         return TimelineView {
             editable,
             ..TimelineView::default()
@@ -433,7 +434,8 @@ fn song_of(world: &wt::WorldManifest) -> Option<&wt::SoundtrackDef> {
         .filter(|song| song.duration.is_finite() && song.duration > 0.0)
 }
 
-fn clock_of(world: &wt::WorldManifest, rows: &[ShotRow]) -> Option<ClockView> {
+/// `canvas`: the world is a live canvas's, where tracks play.
+fn clock_of(world: &wt::WorldManifest, rows: &[ShotRow], canvas: bool) -> Option<ClockView> {
     if let Some(song) = song_of(world) {
         return Some(ClockView {
             duration: song.duration,
@@ -450,12 +452,14 @@ fn clock_of(world: &wt::WorldManifest, rows: &[ShotRow]) -> Option<ClockView> {
             },
         });
     }
-    // No song: the shot list, the longest tour, or the latest end of the
-    // entities' track clips (a track with no clip ends at its last key).
+    // No song: the shot list, the longest tour, or, on a live canvas (where
+    // tracks play), the latest end of the entities' track clips (a track
+    // with no clip ends at its last key).
     let shots = rows.iter().map(|row| row.out_s as f32).fold(0.0, f32::max);
     let tracks = world
         .entities
         .iter()
+        .filter(|_| canvas)
         .filter_map(|entity| wt::cinematography::track_of(entity).ok().flatten())
         .map(|track| {
             track.clip.map_or_else(
@@ -1867,6 +1871,25 @@ mod tests {
 
         let still = world(Vec::new(), None);
         assert_eq!(view_of(&still, None, false, None).clock, None);
+
+        // Keys keep time where they play, on a live canvas; a world loaded
+        // from a folder does not play them, and they give it no clock.
+        let keyed: wt::WorldManifest = serde_json::from_value(json!({
+            "version": 3,
+            "meta": {"name": "keyed"},
+            "entities": [{"id": 1, "name": "actor", "ext-cinematography": {"track": {
+                "channels": {"translation": [
+                    {"time_s": 0, "value": [0, 0, 0]}, {"time_s": 4, "value": [4, 0, 0]}]}
+            }}}]
+        }))
+        .unwrap();
+        assert_eq!(view_of(&keyed, None, false, None).clock, None);
+        assert_eq!(
+            view_of(&keyed, None, true, None)
+                .clock
+                .map(|clock| clock.duration),
+            Some(4.0)
+        );
     }
 
     #[test]

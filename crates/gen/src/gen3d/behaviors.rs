@@ -36,6 +36,8 @@ use super::registry::{GenEntity, NameRegistry};
 /// The systems that pose the scene for the frame: [`behavior_tick`], and on a
 /// live package [`present_tick`]. What reads a pose (a shot's look-through,
 /// its thumbnail, a screenshot) runs after them; what sets the clock, before.
+/// A live canvas poses once more in a frame in which it applied something
+/// after them (`LivePresentation::pose`).
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Present;
 
@@ -77,8 +79,8 @@ pub struct LivePresentation {
     generation: u64,
     /// The last sampling failure, said once rather than every frame.
     failed: Option<String>,
-    /// The entities [`present_tick`] posed this frame: the ones the time
-    /// moves now.
+    /// The entities the last pose put ([`LivePresentation::pose`], by the
+    /// tick or by the canvas again): the ones the time moves now.
     drawn: HashSet<Entity>,
 }
 
@@ -126,8 +128,7 @@ impl LivePresentation {
         self.generation
     }
 
-    /// Whether the time moves this entity now: [`present_tick`] posed it
-    /// this frame.
+    /// Whether the time moves this entity now: the last pose put it.
     pub(crate) fn draws(&self, entity: Entity) -> bool {
         self.drawn.contains(&entity)
     }
@@ -153,6 +154,31 @@ impl LivePresentation {
             );
             self.failed = Some(why);
         }
+    }
+
+    /// Put the scene where the sample has it: every entity the time moves
+    /// ([`pose_scene`]), and one that stopped depending on the time (an edit
+    /// took its track or its last behavior away, or a person hid them) back
+    /// where the document stands it, once. Nothing else is written: an
+    /// entity that stands still is left to the person's hand mid-drag.
+    /// [`present_tick`] does this every frame; a live canvas does it once
+    /// more in a frame in which it wrote the scene after the tick. Nothing
+    /// is sampled here.
+    pub(crate) fn pose(&mut self, scene: &mut Query<Presented, Staged>) {
+        // The time the sample holds: a time that is not one keeps the last.
+        let t = self.sampler.time().unwrap_or(self.clock.at);
+        let mut now = HashSet::with_capacity(self.drawn.len());
+        pose_scene(&self.sampler, t, scene, |entity| {
+            now.insert(entity);
+        });
+        for &entity in self.drawn.difference(&now) {
+            if let Ok((_, mut transform, Some(tag), _)) = scene.get_mut(entity)
+                && let Some(authored) = self.sampler.entity(tag.world_id.0)
+            {
+                transform.set_if_neq(localgpt_world_bevy::transform(&authored.transform));
+            }
+        }
+        self.drawn = now;
     }
 }
 
@@ -300,10 +326,11 @@ pub(crate) type Presented = (
     Option<&'static EntityBehaviors>,
 );
 
-/// The entities time may move: a world entity, or anything with behaviors
-/// (a placed copy's part has no place in the document, and moves on the same
-/// clock) — never the person's camera, whose `GenEntity` id is Gen's own
-/// and may be a document entity's too.
+/// The entities time may move: a world entity, or anything else with
+/// behaviors, which would move on the same clock (a live canvas spawns
+/// nothing of the kind today: it draws no placed copy's parts) — never the
+/// person's camera, whose `GenEntity` id is Gen's own and may be a document
+/// entity's too.
 pub(crate) type Staged = (
     Or<(With<GenEntity>, With<EntityBehaviors>)>,
     Without<super::plugin::FlyCam>,
@@ -311,12 +338,8 @@ pub(crate) type Staged = (
 
 /// A live package's pose for the frame. The clock moves, when nothing keeps
 /// it; the document is sampled at its time; and every entity whose pose
-/// depends on the time is put where the sample says ([`pose_scene`]).
-///
-/// Nothing else is written: an entity that stands still is left to the
-/// person's hand mid-drag. One that stopped depending on the time (an edit
-/// took its track or its last behavior away, or a person hid them) is put
-/// back where the document stands it, once.
+/// depends on the time is put where the sample says
+/// (`LivePresentation::pose`).
 pub fn present_tick(
     time: Res<Time>,
     state: Res<BehaviorState>,
@@ -328,20 +351,7 @@ pub fn present_tick(
         live.clock.at += time.delta_secs_f64();
     }
     live.sample();
-    // The time the sample holds: a track that does not read keeps the last.
-    let t = live.sampler.time().unwrap_or(live.clock.at);
-    let mut now = HashSet::with_capacity(live.drawn.len());
-    pose_scene(&live.sampler, t, &mut scene, |entity| {
-        now.insert(entity);
-    });
-    for &entity in live.drawn.difference(&now) {
-        if let Ok((_, mut transform, Some(tag), _)) = scene.get_mut(entity)
-            && let Some(authored) = live.sampler.entity(tag.world_id.0)
-        {
-            transform.set_if_neq(localgpt_world_bevy::transform(&authored.transform));
-        }
-    }
-    live.drawn = now;
+    live.pose(&mut scene);
 }
 
 /// Put every entity of `scene` the time moves where `sampler`'s sample has
@@ -349,7 +359,9 @@ pub fn present_tick(
 /// person has hidden on the timeline. A document entity is drawn where
 /// [`Sampler::shown`] puts it — with nothing hidden, the sample's own pose,
 /// and what reads it follows it where it is drawn. Anything else with
-/// behaviors (a placed copy's part, which the document does not hold) runs
+/// behaviors (an entity `sampler`'s document does not hold: on a live
+/// canvas, for one, an entity spawned after a timed screenshot took its
+/// document; never a placed copy's part, which a canvas does not draw) runs
 /// them at `t` from its own base, reading the document's entities where they
 /// are shown. `posed` hears of every entity put.
 pub(crate) fn pose_scene(

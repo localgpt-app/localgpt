@@ -152,6 +152,10 @@ pub(crate) struct Live {
     /// even when the shot list itself is unchanged (a prop moved inside a
     /// frame). Flushed to [`super::shots::ThumbsDirty`] each frame.
     thumbs_dirty: bool,
+    /// Set whenever the canvas wrote the scene, or showed the presentation
+    /// another document, after the clock posed the frame: [`pose_again`]
+    /// poses it once more before it is drawn.
+    pose_dirty: bool,
     /// The newest thing that happened, for the history: a commit, or a refusal.
     status: Option<String>,
     /// Agents' batches show on the canvas before they commit, and the
@@ -652,7 +656,10 @@ pub fn setup_live(app: &mut App, dir: &Path, review: bool) -> anyhow::Result<()>
     app.add_systems(Update, review_keys.before(live_world))
         // One clock poses the frame, before the canvas applies what came in
         // (`live_world`). The person's own edits are not ordered against
-        // it: a drag of an entity the time moves may show a frame late.
+        // it: a drag of an entity the time moves may show a frame late. In a
+        // frame in which the canvas applied something, `pose_again` poses it
+        // once more, before a picture or a selection reads it and before a
+        // screenshot of a moment poses its own.
         .add_systems(
             Update,
             super::behaviors::present_tick
@@ -670,7 +677,13 @@ pub fn setup_live(app: &mut App, dir: &Path, review: bool) -> anyhow::Result<()>
         )
         .add_systems(
             Update,
-            (live_world, live_view, capture_sampled_shots, perform_song)
+            (
+                live_world,
+                pose_again,
+                live_view,
+                capture_sampled_shots,
+                perform_song,
+            )
                 .chain()
                 .after(super::canvas_edit::PersonEdits),
         );
@@ -711,6 +724,7 @@ fn canvas(
         replay: None,
         history_dirty: true,
         thumbs_dirty: true,
+        pose_dirty: true,
         status: None,
         review: review || std::env::var("LOCALGPT_REVIEW").is_ok_and(|v| v == "1"),
         proposal: None,
@@ -1192,7 +1206,8 @@ fn status_line(done: &live::Committed, what: &str) -> String {
 
 /// Commit a person's intent at the entry on screen — so an edit while the
 /// canvas shows an earlier point starts a branch there — and follow it.
-/// A refused gesture is put back from the document.
+/// A refused gesture is put back from the document on screen: a replayed
+/// frame or a proposal while one holds the canvas.
 fn person_edit(
     live: &mut Live,
     applier: &mut OpsApplier<'_, '_>,
@@ -1202,7 +1217,7 @@ fn person_edit(
     live.history_dirty = true;
     live.thumbs_dirty = true;
     // What the gesture or the panel moved ahead of the document, to put
-    // back from it on a refusal.
+    // back where the document on screen stands it on a refusal.
     let restore: Vec<u64> = match &intent {
         PersonIntent::Transform(moves) => moves.iter().map(|m| m.id).collect(),
         PersonIntent::Patch { edits, .. } => edits.iter().map(|e| e.id).collect(),
@@ -1482,9 +1497,12 @@ fn person_preview(live: &mut Live, applier: &mut OpsApplier<'_, '_>, edits: &[Pa
     changed
 }
 
-/// End a held preview: what it moved goes back where the view's document
-/// stands it. A commit, a seek, a proposal or a replay does this.
+/// End a held preview: what it moved goes back where the document on
+/// screen stands it. A commit, a seek, a proposal or a replay does this.
 fn let_go(live: &mut Live, applier: &mut OpsApplier<'_, '_>) {
+    // The hold is taken before anything is put back: the document on
+    // screen folds a held preview in, and would put the previewed values
+    // back in place.
     let held: Vec<u64> = std::mem::take(&mut live.held)
         .iter()
         .map(|edit| edit.id)
@@ -1492,12 +1510,18 @@ fn let_go(live: &mut Live, applier: &mut OpsApplier<'_, '_>) {
     put_back(live, applier, &held);
 }
 
-/// Put these entities of the scene back where the view's document stands
-/// them: what a gesture, a panel or a preview moved ahead of it.
+/// Put these entities of the scene back where the document on screen
+/// stands them ([`on_screen`]): what a gesture, a panel or a preview moved
+/// ahead of it. During a replay that is the replayed frame, and during a
+/// proposal the proposal, with what it spawns.
 fn put_back(live: &Live, applier: &mut OpsApplier<'_, '_>, ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let shown = on_screen(live);
     let ops: Vec<wt::EditOp> = ids
         .iter()
-        .filter_map(|id| live.view.doc().get(*id))
+        .filter_map(|id| shown.entities.iter().find(|entity| entity.id.0 == *id))
         .map(|entity| wt::EditOp::ModifyEntity {
             id: entity.id,
             patch: wt::EntityPatch {
@@ -1546,7 +1570,8 @@ fn previewed(entity: &wt::WorldEntity, patch: &Value) -> Option<wt::WorldEntity>
 /// The document the scene shows: the replayed frame during a replay, else
 /// the pending proposal, else the entry on screen with a held preview
 /// folded in. What the presentation samples, so what the clock draws and
-/// what a timed screenshot pictures; never what a commit or the lint reads.
+/// what a timed screenshot pictures, and where [`put_back`] stands an
+/// entity again; never what a commit or the lint reads.
 fn on_screen(live: &Live) -> wt::WorldManifest {
     if let Some(replay) = &live.replay {
         return replay.shown.clone();
@@ -2222,6 +2247,8 @@ pub(super) fn live_world(
     let mut reshow = false;
     for preview in previews.read() {
         reshow |= person_preview(live, &mut applier, &preview.0);
+        // Applied to the scene whether or not the held list changed.
+        live.pose_dirty = true;
     }
 
     // A person's edits, committed at the entry on screen.
@@ -2377,15 +2404,23 @@ pub(super) fn live_world(
     }
     if reshow {
         presentation.show(on_screen(live));
+        // Whatever changed the document wrote the scene after the clock
+        // posed it, or the document moves other entities now.
+        live.pose_dirty = true;
     }
 
     if live.guard.tick(time.delta()).just_finished() {
         // A checkout under the window first: the guard would put the old
-        // head back over it. Then a direct write, put back and said so.
+        // head back over it. The presentation is shown its document in
+        // this frame, not the next; while a drag, a proposal or a replay
+        // makes the checkout wait, `follow_git` is true as well, and the
+        // document shown is the one the presentation already has. Then a
+        // direct write, put back and said so.
         let busy = gesture.as_ref().is_some_and(|g| g.dragging());
-        if !follow_git(live, &mut applier, busy)
-            && let Some(said) = live.world.guard()
-        {
+        if follow_git(live, &mut applier, busy) {
+            presentation.show(on_screen(live));
+            live.pose_dirty = true;
+        } else if let Some(said) = live.world.guard() {
             eprintln!("[live] {said}");
             live.status = Some(format!("refused: {said}"));
             live.history_dirty = true;
@@ -2398,6 +2433,23 @@ pub(super) fn live_world(
         live.preview = None;
         let path = live.world.dir().join(live::LIVE).join("preview.png");
         live.shots.push(path);
+    }
+}
+
+/// The frame's pose once more, in a frame in which the canvas wrote the
+/// scene after the clock posed it: an op stands an entity where it was
+/// authored, and another document moves what the old one did not. After
+/// `live_world`'s commands are applied, so what it spawned is posed too;
+/// before `live_view`, so a picture or a selection read in this frame sees
+/// the pose; and before `capture_sampled_shots`, which poses a screenshot's
+/// own moment over it. Nothing is sampled again.
+fn pose_again(
+    mut live: ResMut<Live>,
+    mut presentation: ResMut<super::behaviors::LivePresentation>,
+    mut scene: Query<super::behaviors::Presented, super::behaviors::Staged>,
+) {
+    if std::mem::take(&mut live.pose_dirty) {
+        presentation.pose(&mut scene);
     }
 }
 
@@ -3400,7 +3452,7 @@ mod tests {
             )
             .add_systems(
                 Update,
-                (live_world, live_view, capture_sampled_shots).chain(),
+                (live_world, pose_again, live_view, capture_sampled_shots).chain(),
             );
             // The scene is built from the head on the first frame.
             app.update();
@@ -3570,10 +3622,9 @@ mod tests {
             .app
             .world_mut()
             .write_message(PersonPreview(held.clone()));
-        // The frame the message lands on draws it as applied; every frame
-        // after, the clock draws it, bob and all, with no message more.
-        canvas.frame();
-        for _ in 0..4 {
+        // From the frame the message lands on, the clock draws it, bob and
+        // all, with no message more.
+        for _ in 0..5 {
             canvas.frame();
             near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
         }
@@ -3602,16 +3653,278 @@ mod tests {
         assert_eq!(committed, [5.0, 0.0, 0.0]);
     }
 
+    /// A preview message for one entity: its position where the hand has it.
+    fn held_at(id: u64, name: &str, at: [f32; 3]) -> PersonPreview {
+        PersonPreview(vec![patched(
+            id,
+            name,
+            json!({"transform": {"position": at}}),
+        )])
+    }
+
+    #[test]
+    fn a_seek_ends_a_held_preview() {
+        let mut canvas = Canvas::open(json!([{"id": 1, "name": "crate"}]), false, 0.0);
+        canvas.frame();
+        canvas
+            .app
+            .world_mut()
+            .write_message(held_at(1, "crate", [5.0, 0.0, 0.0]));
+        canvas.frame();
+        near_v(canvas.drawn(1), [5.0, 0.0, 0.0]);
+        // A seek to where the canvas already is moves nothing but the hold.
+        canvas.app.world_mut().write_message(SeekTo(None));
+        canvas.frame();
+        assert!(canvas.live().held.is_empty());
+        near_v(canvas.drawn(1), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_proposal_ends_a_held_preview_and_its_decision_does_not_bring_it_back() {
+        let mut canvas = Canvas::open(
+            json!([{"id": 1, "name": "crate"}, {"id": 2, "name": "lamp"}]),
+            true,
+            0.0,
+        );
+        canvas.frame();
+        canvas
+            .app
+            .world_mut()
+            .write_message(held_at(1, "crate", [5.0, 0.0, 0.0]));
+        canvas.frame();
+        near_v(canvas.drawn(1), [5.0, 0.0, 0.0]);
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "",
+            json!([{"ModifyEntity": {"id": 2, "patch": {"transform": {"position": [0, 0, 7]}}}}]),
+        );
+        assert_eq!(status, 202, "{body}");
+        assert!(canvas.live().held.is_empty());
+        near_v(canvas.drawn(1), [0.0, 0.0, 0.0]);
+        canvas.app.world_mut().write_message(ReviewDecision(false));
+        canvas.frame();
+        assert!(canvas.live().held.is_empty());
+        near_v(canvas.drawn(1), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_preview_of_the_documents_own_values_ends_a_held_preview() {
+        let mut canvas = Canvas::open(json!([bobbing(1, "prop", [0.0; 3])]), false, 2.0);
+        canvas.frame();
+        canvas
+            .app
+            .world_mut()
+            .write_message(held_at(1, "prop", [5.0, 0.0, 0.0]));
+        canvas.frame();
+        assert!(!canvas.live().held.is_empty());
+        // The hand comes back to where the document stands it.
+        canvas
+            .app
+            .world_mut()
+            .write_message(held_at(1, "prop", [0.0, 0.0, 0.0]));
+        canvas.frame();
+        assert!(canvas.live().held.is_empty());
+        // So another author's move of it shows: nothing holds it back.
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "author=agent",
+            json!([{"ModifyEntity": {"id": 1, "patch": {"transform": {"position": [2, 0, 0]}}}}]),
+        );
+        assert_eq!(status, 200, "{body}");
+        canvas.frame();
+        near_v(canvas.drawn(1), [2.0, 1.0, 0.0]);
+    }
+
+    /// An actor keyed from the origin to [4, 0, 0] over four seconds.
+    fn keyed_actor(id: u64) -> Value {
+        json!({"id": id, "name": "actor",
+               "ext-cinematography": {"track": {"channels": {"translation": [
+                   {"time_s": 0, "value": [0, 0, 0]}, {"time_s": 4, "value": [4, 0, 0]}]}}}})
+    }
+
+    #[test]
+    fn a_drag_in_motion_draws_a_prop_on_its_bob_and_an_actor_on_its_keys() {
+        // The bobbing prop, the clock at its crest: dragged along x, one
+        // message a frame, then the same message again, then none.
+        let mut canvas = Canvas::open(json!([bobbing(1, "prop", [0.0; 3])]), false, 2.0);
+        canvas.frame();
+        for x in [5.0, 6.0, 7.0, 7.0] {
+            canvas
+                .app
+                .world_mut()
+                .write_message(held_at(1, "prop", [x, 0.0, 0.0]));
+            canvas.frame();
+            near_v(canvas.drawn(1), [x, 1.0, 0.0]);
+        }
+        canvas.frame();
+        near_v(canvas.drawn(1), [7.0, 1.0, 0.0]);
+
+        // A keyed actor, two seconds in: a drag of its turn leaves it on
+        // its keys, not where it was authored.
+        let mut canvas = Canvas::open(json!([keyed_actor(1)]), false, 2.0);
+        canvas.frame();
+        near_v(canvas.drawn(1), [2.0, 0.0, 0.0]);
+        canvas
+            .app
+            .world_mut()
+            .write_message(PersonPreview(vec![patched(
+                1,
+                "actor",
+                json!({"transform": {"rotation_degrees": [0, 45, 0]}}),
+            )]));
+        canvas.frame();
+        near_v(canvas.drawn(1), [2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn an_edit_to_a_bobbing_prop_is_drawn_on_its_bob_in_the_frame_it_lands() {
+        let moved = || json!([{"ModifyEntity": {"id": 1, "patch": {"transform": {"position": [5, 0, 0]}}}}]);
+        // An agent's commit.
+        let mut canvas = Canvas::open(json!([bobbing(1, "prop", [0.0; 3])]), false, 2.0);
+        canvas.frame();
+        let (status, body) = canvas.call("POST", "/ops", "", moved());
+        assert_eq!(status, 200, "{body}");
+        near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
+
+        // A proposal, its rejection, and a proposal accepted.
+        let mut canvas = Canvas::open(json!([bobbing(1, "prop", [0.0; 3])]), true, 2.0);
+        canvas.frame();
+        let (status, body) = canvas.call("POST", "/ops", "", moved());
+        assert_eq!(status, 202, "{body}");
+        near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
+        canvas.app.world_mut().write_message(ReviewDecision(false));
+        canvas.frame();
+        near_v(canvas.drawn(1), [0.0, 1.0, 0.0]);
+        let (status, body) = canvas.call("POST", "/ops", "", moved());
+        assert_eq!(status, 202, "{body}");
+        near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
+        canvas.app.world_mut().write_message(ReviewDecision(true));
+        canvas.frame();
+        near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_spawned_entity_that_time_moves_is_posed_in_the_frame_it_lands() {
+        let mut canvas = Canvas::open(json!([{"id": 1, "name": "crate"}]), false, 2.0);
+        canvas.frame();
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "",
+            json!([{"SpawnEntity": {"entity": {"name": "lamp",
+                    "transform": {"position": [0, 0, 3]},
+                    "behaviors": [{"Bob": {"amplitude": 1, "frequency": 0.125}}]}}}]),
+        );
+        assert_eq!(status, 200, "{body}");
+        near_v(canvas.named("lamp"), [0.0, 1.0, 3.0]);
+    }
+
+    #[test]
+    fn a_checkout_under_the_window_is_drawn_from_its_own_document_in_the_frame_it_is_followed() {
+        let mut canvas = Canvas::open(json!([bobbing(1, "prop", [0.0; 3])]), false, 2.0);
+        let dir = canvas.live().world.dir().to_path_buf();
+        live::init_git(&dir).unwrap();
+        // The handle learns git's head, as one opened on a repository does.
+        canvas.live().world.reopen().unwrap();
+        canvas.frame();
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "",
+            json!([{"ModifyEntity": {"id": 1, "patch": {"transform": {"position": [5, 0, 0]}}}}]),
+        );
+        assert_eq!(status, 200, "{body}");
+        canvas.frame();
+        near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
+        let checkout = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["checkout", "--quiet", "HEAD~1"])
+            .status()
+            .unwrap();
+        assert!(checkout.success());
+        // The guard looks every half second: ten frames.
+        let mut followed = false;
+        for frame in 0..14 {
+            canvas.frame();
+            followed |= canvas.live().view.revision() == 0;
+            if followed {
+                near_v(canvas.drawn(1), [0.0, 1.0, 0.0]);
+                let source = canvas
+                    .app
+                    .world()
+                    .resource::<super::super::behaviors::LivePresentation>()
+                    .source()
+                    .clone();
+                assert_eq!(
+                    source.entities[0].transform.position,
+                    [0.0, 0.0, 0.0],
+                    "frame {frame}"
+                );
+            } else {
+                near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
+            }
+        }
+        assert!(followed, "the canvas followed the checkout");
+    }
+
+    #[test]
+    fn a_commit_while_a_timed_picture_is_in_flight_leaves_the_picture_its_moment() {
+        let mut canvas = Canvas::open(
+            json!([keyed_actor(1), bobbing(2, "lamp", [0.0, 0.0, 3.0])]),
+            false,
+            1.0,
+        );
+        canvas.app.world_mut().spawn((
+            Transform::from_xyz(0.0, 2.0, 8.0),
+            Projection::default(),
+            FlyCam,
+        ));
+        canvas.frame();
+        let (status, body) = canvas.call("GET", "/screenshot", "time_s=3", Value::Null);
+        assert_eq!(status, 200, "{body}");
+        near_v(canvas.drawn(1), [3.0, 0.0, 0.0]);
+        // Another author's commit lands while the picture is taken.
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "",
+            json!([{"ModifyEntity": {"id": 2, "patch": {"transform": {"position": [0, 0, 7]}}}}]),
+        );
+        assert_eq!(status, 200, "{body}");
+        near_v(canvas.drawn(1), [3.0, 0.0, 0.0]);
+        for _ in 0..10 {
+            if canvas.live().sampled_shots.is_empty() {
+                break;
+            }
+            canvas.frame();
+        }
+        assert!(canvas.live().sampled_shots.is_empty());
+        canvas.frame();
+        near_v(canvas.drawn(1), [1.0, 0.0, 0.0]);
+        near_v(canvas.drawn(2), [0.0, std::f32::consts::FRAC_1_SQRT_2, 7.0]);
+    }
+
     #[test]
     fn a_replayed_frame_is_drawn_from_its_own_document_and_a_refusal_meanwhile_keeps_it() {
-        let mut canvas = Canvas::open(json!([bobbing(1, "prop", [0.0; 3])]), false, 2.0);
+        let mut canvas = Canvas::open(
+            json!([
+                bobbing(1, "prop", [0.0; 3]),
+                {"id": 2, "name": "crate", "transform": {"position": [0, 0, 5]}}
+            ]),
+            false,
+            2.0,
+        );
         canvas.frame();
         near_v(canvas.drawn(1), [0.0, 1.0, 0.0]);
         // From a view at the head, one frame back: the prop stood at
-        // [3, 0, 0] then.
+        // [3, 0, 0] then, and the crate, which nothing moves, at [3, 0, 5].
         let head = canvas.live().world.head_manifest().clone();
         let mut then = head.clone();
         then.entities[0].transform.position = [3.0, 0.0, 0.0];
+        then.entities[1].transform.position = [3.0, 0.0, 5.0];
         let dir = canvas.live().world.dir().to_path_buf();
         let (_, assets) = channel();
         canvas.live().replay = Some(Replay {
@@ -3636,16 +3949,23 @@ mod tests {
         canvas.live().replay.as_mut().unwrap().timer.pause();
         canvas.frame();
         near_v(canvas.drawn(1), [3.0, 1.0, 0.0]);
-        // A person's edit meanwhile is refused; the frame stays on screen.
+        near_v(canvas.drawn(2), [3.0, 0.0, 5.0]);
+        // A person's edit meanwhile is refused; the frame stays on screen,
+        // the crate too, which no clock would put back.
         canvas.app.world_mut().write_message(PersonIntent::Patch {
-            edits: vec![patched(1, "prop", json!({"name": "crate"}))],
+            edits: vec![
+                patched(1, "prop", json!({"name": "post"})),
+                patched(2, "crate", json!({"name": "box"})),
+            ],
             what: "rename".into(),
         });
         canvas.frame();
-        canvas.frame();
         let status = canvas.live().status.clone().unwrap_or_default();
         assert!(status.starts_with("refused"), "{status}");
+        near_v(canvas.drawn(2), [3.0, 0.0, 5.0]);
+        canvas.frame();
         near_v(canvas.drawn(1), [3.0, 1.0, 0.0]);
+        near_v(canvas.drawn(2), [3.0, 0.0, 5.0]);
         // Over: the document's prop again.
         canvas.live().replay.as_mut().unwrap().timer.unpause();
         for _ in 0..10 {
@@ -3656,6 +3976,91 @@ mod tests {
         }
         canvas.frame();
         near_v(canvas.drawn(1), [0.0, 1.0, 0.0]);
+        near_v(canvas.drawn(2), [0.0, 0.0, 5.0]);
+    }
+
+    /// What a person's gesture leaves in the scene before the canvas reads
+    /// it: the entity where the hand dropped it.
+    fn dropped(canvas: &mut Canvas, name: &str, at: [f32; 3]) -> PersonIntent {
+        let registry = canvas
+            .app
+            .world()
+            .resource::<super::super::registry::NameRegistry>();
+        let entity = registry.get_entity(name).unwrap();
+        let id = canvas
+            .app
+            .world()
+            .get::<GenEntity>(entity)
+            .unwrap()
+            .world_id
+            .0;
+        canvas
+            .app
+            .world_mut()
+            .get_mut::<Transform>(entity)
+            .unwrap()
+            .translation = Vec3::from_array(at);
+        PersonIntent::Transform(vec![super::super::canvas_edit::Moved {
+            id,
+            name: name.into(),
+            position: Some(at),
+            turn: Quat::IDENTITY,
+            scale_by: [1.0; 3],
+        }])
+    }
+
+    #[test]
+    fn a_refused_edit_during_a_proposal_leaves_the_proposal_drawn() {
+        let mut canvas = Canvas::open(json!([{"id": 1, "name": "crate"}]), true, 0.0);
+        canvas.frame();
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "",
+            json!([{"ModifyEntity": {"id": 1, "patch": {"transform": {"position": [5, 0, 0]}}}}]),
+        );
+        assert_eq!(status, 202, "{body}");
+        near_v(canvas.drawn(1), [5.0, 0.0, 0.0]);
+        // The person drags the proposed crate meanwhile: refused, and it is
+        // put back where the proposal stands it, not where the document does.
+        let intent = dropped(&mut canvas, "crate", [7.0, 0.0, 0.0]);
+        canvas.app.world_mut().write_message(intent);
+        canvas.frame();
+        let status = canvas.live().status.clone().unwrap_or_default();
+        assert!(status.starts_with("refused"), "{status}");
+        near_v(canvas.drawn(1), [5.0, 0.0, 0.0]);
+        canvas.frame();
+        near_v(canvas.drawn(1), [5.0, 0.0, 0.0]);
+        // Accepted: committed where it was proposed, and drawn there.
+        canvas.app.world_mut().write_message(ReviewDecision(true));
+        canvas.frame();
+        near_v(canvas.drawn(1), [5.0, 0.0, 0.0]);
+        let committed = canvas.live().view.doc().get(1).unwrap().transform.position;
+        assert_eq!(committed, [5.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_refused_drag_of_what_a_proposal_spawns_puts_it_back_where_proposed() {
+        let mut canvas = Canvas::open(json!([{"id": 1, "name": "crate"}]), true, 0.0);
+        canvas.frame();
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            "",
+            json!([{"SpawnEntity": {"entity": {"name": "lamp",
+                    "transform": {"position": [4, 0, 0]}}}}]),
+        );
+        assert_eq!(status, 202, "{body}");
+        canvas.frame();
+        near_v(canvas.named("lamp"), [4.0, 0.0, 0.0]);
+        // The document has no lamp yet: the proposal does, and the refusal
+        // puts it back from there.
+        let intent = dropped(&mut canvas, "lamp", [9.0, 0.0, 0.0]);
+        canvas.app.world_mut().write_message(intent);
+        canvas.frame();
+        let status = canvas.live().status.clone().unwrap_or_default();
+        assert!(status.starts_with("refused"), "{status}");
+        near_v(canvas.named("lamp"), [4.0, 0.0, 0.0]);
     }
 
     #[test]

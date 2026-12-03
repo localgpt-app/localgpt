@@ -2404,6 +2404,47 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_with_no_level_right_frames_what_is_beside_its_aim_as_the_app_does() {
+        // The picture's frame for these looks (crates/world-bevy/src/camera.rs):
+        // looking down, −Z is to the right and −X is up; looking up, −Z is to
+        // the right and +X is up; on its aim, +X is to the right and +Y is up.
+        // A peg on the ground toward −X and −Z, and a moth by the lamp toward
+        // +X and −Z, say which side of each frame is which.
+        let mut world = overhead();
+        for marker in [
+            json!({"id": 6, "name": "peg", "transform": {"position": [-0.5, 0, -1]},
+                   "shape": {"Cuboid": {"x": 0.2, "y": 0.2, "z": 0.2}}}),
+            json!({"id": 7, "name": "moth", "transform": {"position": [0.5, 8, -1]},
+                   "shape": {"Cuboid": {"x": 0.2, "y": 0.2, "z": 0.2}}}),
+        ] {
+            world.entities.push(serde_json::from_value(marker).unwrap());
+        }
+        for time in [None, Some(1.0)] {
+            let report = lint_at(&world, time).unwrap();
+            let centre = |shot: &str, name: &str| {
+                report
+                    .shots
+                    .iter()
+                    .find(|s| s.name == shot)
+                    .and_then(|s| s.sees.iter().find(|framed| framed.name == name))
+                    .unwrap_or_else(|| panic!("{time:?}: {shot} does not see {name}"))
+                    .centre
+            };
+            let near2 = |got: [f64; 2], expected: [f64; 2]| {
+                assert!(
+                    (got[0] - expected[0]).abs() < 1e-5 && (got[1] - expected[1]).abs() < 1e-5,
+                    "{time:?}: {got:?} is not {expected:?}"
+                );
+            };
+            // From above and from below: right of centre, and above it.
+            near2(centre("top", "peg"), [0.469641, 0.313741]);
+            near2(centre("worm", "moth"), [0.705292, 0.471557]);
+            // From the camera on its aim: left of centre, level with it.
+            near2(centre("on", "peg"), [-0.235211, 0.0]);
+        }
+    }
+
+    #[test]
     fn a_timed_report_says_the_time_the_poses_and_each_view_unrounded() {
         let world = tracked();
         // In lines, the second comes first; without one, nothing says one.
