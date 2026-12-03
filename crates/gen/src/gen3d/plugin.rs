@@ -5408,7 +5408,8 @@ fn modify_entity(
             }
         });
     // Where the entity was authored, which a patrol's shift is measured
-    // from: the record, not the scene, which holds the pose a walk reached.
+    // from: the record, not the scene, which holds the pose a walk reached;
+    // in the new parent's frame on a parent change, as the edit is.
     let authored_position = params
         .registry
         .get_entity(&cmd.name)
@@ -5417,6 +5418,9 @@ fn modify_entity(
         .or(pre_snapshot.as_ref().map(|s| s.transform.position))
         .map(Vec3::from_array)
         .unwrap_or(Vec3::ZERO);
+    let authored_position = change.as_ref().map_or(authored_position, |change| {
+        change.carry_point(authored_position)
+    });
     let resp = handle_modify_entity(
         cmd.clone(),
         change.as_ref(),
@@ -5451,6 +5455,32 @@ fn modify_entity(
             bi.base_position = moved.translation;
             bi.base_rotation = moved.rotation;
             bi.base_scale = moved.scale;
+        }
+    }
+    // And an NPC's wander centre and patrol points, which its walk reads in
+    // its parent's frame as it reads its own transform.
+    if let GenResponse::Modified { .. } = &resp
+        && let Some((entity, _, _)) = reframe
+        && let Some(change) = &change
+        && let Ok(mut npc_beh) = params.npc_behaviors.get_mut(entity)
+    {
+        match npc_beh.as_mut() {
+            crate::character::npc::NpcBehavior::Wander {
+                spawn_position,
+                target_position,
+                ..
+            } => {
+                *spawn_position = change.carry_point(*spawn_position);
+                if let Some(target) = target_position {
+                    *target = change.carry_point(*target);
+                }
+            }
+            crate::character::npc::NpcBehavior::Patrol { points, .. } => {
+                for pt in points.iter_mut() {
+                    *pt = change.carry_point(*pt);
+                }
+            }
+            _ => {}
         }
     }
     // GAP-P0-02/04: Update behavior anchors + NPC wander center
@@ -5537,6 +5567,14 @@ impl ParentChange {
     /// local to the new one.
     fn carry(&self, local: Transform) -> Transform {
         self.old.mul_transform(local).reparented_to(&self.new)
+    }
+
+    /// A point in the old parent's frame, in the new one's.
+    fn carry_point(&self, point: Vec3) -> Vec3 {
+        self.new
+            .affine()
+            .inverse()
+            .transform_point3(self.old.transform_point(point))
     }
 
     /// The same for a record's transform.
@@ -9386,6 +9424,95 @@ mod tests {
             );
             assert!(local.translation.abs_diff_eq(before, 1e-4), "{local:?}");
             assert!(local.scale.abs_diff_eq(Vec3::ONE, 1e-5), "{local:?}");
+        }
+    }
+
+    /// A reparent moves a wandering NPC's centre and a patrolling NPC's
+    /// points into the new parent's frame, keeping their place in the
+    /// world; with a position too, the patrol then shifts by the move from
+    /// where the NPC was authored, measured in the new frame.
+    #[test]
+    fn reparenting_an_npc_moves_its_wander_centre_and_patrol_into_the_new_frame() {
+        use crate::character::npc::NpcBehavior;
+        let (mut app, mut link) = turned_dock_and_boat("reparent-npc");
+        for (name, at) in [("wanderer", [1.0, 0.0, 5.0]), ("guard", [1.0, 0.0, 0.0])] {
+            let resp = link.send(
+                &mut app,
+                GenCommand::SpawnPrimitive(
+                    serde_json::from_value(
+                        serde_json::json!({"name": name, "shape": "Cuboid", "position": at}),
+                    )
+                    .unwrap(),
+                ),
+            );
+            assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        }
+        let (dock, wanderer, guard) = (
+            entity_named(&app, "dock"),
+            entity_named(&app, "wanderer"),
+            entity_named(&app, "guard"),
+        );
+        app.world_mut()
+            .entity_mut(wanderer)
+            .insert(NpcBehavior::Wander {
+                spawn_position: Vec3::new(1.0, 0.0, 5.0),
+                radius: 5.0,
+                target_position: None,
+                speed: 1.0,
+                wait_timer: 0.0,
+            });
+        let points = vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)];
+        app.world_mut()
+            .entity_mut(guard)
+            .insert(NpcBehavior::Patrol {
+                points: points.clone(),
+                speed: 1.0,
+                current_index: 0,
+                wait_timer: 0.0,
+            });
+        app.update();
+        let to_dock = app
+            .world()
+            .get::<GlobalTransform>(dock)
+            .unwrap()
+            .affine()
+            .inverse();
+
+        let resp = link.send(&mut app, reparent_cmd("wanderer", Some("dock")));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        let resp = link.send(&mut app, reparent_cmd("guard", Some("dock")));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        match app.world().get::<NpcBehavior>(wanderer).unwrap() {
+            NpcBehavior::Wander { spawn_position, .. } => {
+                let want = to_dock.transform_point3(Vec3::new(1.0, 0.0, 5.0));
+                assert!(
+                    spawn_position.abs_diff_eq(want, 1e-5),
+                    "centre {spawn_position}, want {want}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let patrol = |app: &App| match app.world().get::<NpcBehavior>(guard).unwrap() {
+            NpcBehavior::Patrol { points, .. } => points.clone(),
+            other => panic!("{other:?}"),
+        };
+        for (got, world) in patrol(&app).iter().zip(&points) {
+            let want = to_dock.transform_point3(*world);
+            assert!(got.abs_diff_eq(want, 1e-5), "point {got}, want {want}");
+        }
+
+        // Out again, to a position: back in the world's frame, shifted by
+        // the move from where it was authored, at x = 1.
+        let mut cmd = modify_cmd("guard");
+        cmd.parent = Some(None);
+        cmd.position = Some([3.0, 0.0, 0.0]);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        for (got, world) in patrol(&app).iter().zip(&points) {
+            let want = *world + Vec3::new(2.0, 0.0, 0.0);
+            assert!(got.abs_diff_eq(want, 1e-4), "point {got}, want {want}");
         }
     }
 
