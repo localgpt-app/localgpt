@@ -28,7 +28,8 @@ pub struct View {
     pub position: V3,
     pub forward: V3,
     pub right: V3,
-    /// What the view is, for the answer to say: "the app's view", "shot 1A".
+    /// What the view is, for the answer to say: "the app's view", "shot 1A
+    /// (#9)".
     pub label: String,
 }
 
@@ -56,14 +57,15 @@ impl View {
     }
 
     /// The view through a camera entity: a shot, or any entity carrying
-    /// `ext-cinematography.camera`.
+    /// `ext-cinematography.camera`. Its label names the entity and its id,
+    /// so an answer shows which one a camera's name or number reached.
     pub fn through(entity: &wt::WorldEntity, manifest: &wt::WorldManifest) -> Option<Self> {
         let camera = cinema::CameraComponent::of(entity)?;
         let view = cinema::view_in(entity, &camera, manifest);
         Self::looking(
             view.position,
             view.forward,
-            format!("shot {}", entity.name.as_str()),
+            format!("shot {} (#{})", entity.name.as_str(), entity.id.0),
         )
     }
 
@@ -930,6 +932,39 @@ pub enum Viewpoint<'a> {
     App(Option<&'a Value>),
 }
 
+/// The entity a person or an agent means by `reference` on a command line
+/// or in a tool's argument (a camera to look through, say). `#12` is the
+/// entity with id 12, always (or none, when the world has no 12). Anything
+/// else is a name first: the entity with exactly that name, then, when it
+/// is a number, the entity with that id, then the first whose name differs
+/// from it only in case. So a shot named `2` is `2` and the entity with id 2
+/// is `#2`, and a bare number that is no entity's name still reaches an id.
+pub fn referenced<'a>(
+    manifest: &'a wt::WorldManifest,
+    reference: &str,
+) -> Option<&'a wt::WorldEntity> {
+    let entities = &manifest.entities;
+    let by_id = |id: &str| {
+        let id = id.parse::<u64>().ok()?;
+        entities.iter().find(|e| e.id.0 == id)
+    };
+    if reference
+        .strip_prefix('#')
+        .is_some_and(|id| id.parse::<u64>().is_ok())
+    {
+        return by_id(&reference[1..]);
+    }
+    entities
+        .iter()
+        .find(|e| e.name.as_str() == reference)
+        .or_else(|| by_id(reference))
+        .or_else(|| {
+            entities
+                .iter()
+                .find(|e| e.name.as_str().eq_ignore_ascii_case(reference))
+        })
+}
+
 /// [`find`] for a world held as JSON — a manifest as `manifest.json` and
 /// the open app's API give it — with the view chosen by `viewpoint`.
 pub fn find_json(world: &Value, phrase: &str, viewpoint: Viewpoint<'_>) -> Result<Found, String> {
@@ -937,11 +972,7 @@ pub fn find_json(world: &Value, phrase: &str, viewpoint: Viewpoint<'_>) -> Resul
         .map_err(|e| format!("that is not a world manifest: {e}"))?;
     let view = match viewpoint {
         Viewpoint::Camera(name) => {
-            let id = name.strip_prefix('#').and_then(|id| id.parse::<u64>().ok());
-            let entity = manifest
-                .entities
-                .iter()
-                .find(|e| Some(e.id.0) == id || e.name.as_str().eq_ignore_ascii_case(name))
+            let entity = referenced(&manifest, name)
                 .ok_or_else(|| format!("no entity is named \"{name}\""))?;
             Some(View::through(entity, &manifest).ok_or_else(|| {
                 format!(
@@ -1320,7 +1351,7 @@ mod tests {
         );
         manifest.entities.push(shot);
         let view = View::through(manifest.entities.last().unwrap(), &manifest).unwrap();
-        assert_eq!(view.label, "shot 1A");
+        assert_eq!(view.label, "shot 1A (#9)");
         // From the left wall looking +X: −Z is on the left.
         assert_eq!(
             names(&find(&manifest, "the leftmost chair", Some(&view))),
@@ -1341,6 +1372,40 @@ mod tests {
     }
 
     #[test]
+    fn a_camera_is_named_by_its_name_or_by_its_id_and_the_answer_says_which() {
+        let mut manifest = room();
+        let camera = |id, name: &str, x: f32| {
+            let mut shot = wt::WorldEntity::new(id, name);
+            shot.transform.position = [x, 1.6, 0.0];
+            shot.extra.insert(
+                cinema::EXTENSION_NAME.into(),
+                json!({"camera": {"aim": [0, 1, 0]}}),
+            );
+            shot
+        };
+        // Shot 1A in from −X; a second camera, named "9", in from +X.
+        manifest.entities.push(camera(9, "1A", -6.0));
+        manifest.entities.push(camera(10, "9", 6.0));
+        let world = serde_json::to_value(&manifest).unwrap();
+        let through = |reference: &str| {
+            let found =
+                find_json(&world, "the nearest chair", Viewpoint::Camera(reference)).unwrap();
+            let named: Vec<String> = names(&found).into_iter().map(str::to_string).collect();
+            (named, found.view.unwrap())
+        };
+        let from_1a = (vec!["chair-a".to_string()], "shot 1A (#9)".to_string());
+        let from_9 = (vec!["chair-c".to_string()], "shot 9 (#10)".to_string());
+        assert_eq!(through("1A"), from_1a);
+        assert_eq!(through("#9"), from_1a);
+        // A bare number is a name first; one that is no name is an id.
+        assert_eq!(through("9"), from_9);
+        assert_eq!(through("10"), from_9);
+        assert_eq!(through("#10"), from_9);
+        let missing = find_json(&world, "the nearest chair", Viewpoint::Camera("#99"));
+        assert!(missing.is_err(), "{missing:?}");
+    }
+
+    #[test]
     fn colours_are_named_as_a_person_would() {
         let named = |r, g, b| colour_name([r, g, b, 1.0]);
         assert_eq!(named(0.8, 0.1, 0.1), "red");
@@ -1355,6 +1420,39 @@ mod tests {
         assert_eq!(named(0.95, 0.95, 0.95), "white");
         assert_eq!(named(0.5, 0.5, 0.5), "grey");
         assert_eq!(named(0.02, 0.02, 0.02), "black");
+    }
+
+    #[test]
+    fn a_reference_is_an_id_after_a_hash_else_a_name_then_a_bare_id_then_any_case() {
+        let manifest: wt::WorldManifest = serde_json::from_value(serde_json::json!({
+            "version": 3, "meta": {"name": "refs"},
+            "entities": [
+                {"id": 2, "name": "KAI"},
+                {"id": 5, "name": "dolly"},
+                {"id": 6, "name": "2"},
+                {"id": 7, "name": "2024"},
+                {"id": 8, "name": "Dolly"},
+                {"id": 9, "name": "#hash"}
+            ]
+        }))
+        .unwrap();
+        let id = |reference: &str| referenced(&manifest, reference).map(|e| e.id.0);
+        assert_eq!(id("#5"), Some(5));
+        // A bare number that is no entity's name is an id.
+        assert_eq!(id("5"), Some(5));
+        // One that is both a name and an id is the name; `#` takes the id.
+        assert_eq!(id("2"), Some(6));
+        assert_eq!(id("#2"), Some(2));
+        // The exact name first, then one in another case.
+        assert_eq!(id("dolly"), Some(5));
+        assert_eq!(id("Dolly"), Some(8));
+        assert_eq!(id("DOLLY"), Some(5));
+        // A number the world has no id for is still a name; so is a `#` word.
+        assert_eq!(id("2024"), Some(7));
+        assert_eq!(id("#hash"), Some(9));
+        assert_eq!(id("#99"), None);
+        assert_eq!(id("#6"), Some(6));
+        assert_eq!(id("ghost"), None);
     }
 
     #[test]

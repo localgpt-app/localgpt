@@ -43,10 +43,10 @@ An open `.world` package's tools over stdio, forwarded to the app that has the w
 | `world_log`, `world_tips` | The history, and where it ends: every branch tip, the head, the entry on screen |
 | `world_goto` | Show an entry in the app's window; nothing is written (`tip`) |
 | `world_verify` | Whether the fold of the log still equals the head, and the placed entities' meshes and textures their hashes |
-| `world_lint` | What each camera sees, in numbers, and what is probably a mistake, each finding with a stable `code` and a hint; nothing is rendered (`at`) |
-| `world_find` | Which entities a phrase means, as the person looking at the world means it — or the question to ask them (`phrase`; `camera`, `at`) |
+| `world_lint` | What each camera sees, in numbers, and what is probably a mistake, each finding with a stable `code` and a hint; nothing is rendered (`at`; `time_s` lints the world at that second and adds every entity's pose and each camera's position, direction and focus distance) |
+| `world_find` | Which entities a phrase means, as the person looking at the world means it — or the question to ask them (`phrase`; `camera`, named as for `world_screenshot`; `at`) |
 | `world_link` | The world as a link that opens in a browser with nothing uploaded (`at`) |
-| `world_screenshot` | The person's view now, as a PNG's path; with `inline`, the picture itself as image content |
+| `world_screenshot` | The person's view now, as a PNG's path; with `inline`, the picture itself as image content. `time_s` alone draws that second from the person's view, `camera` alone (its name, or its id as `#5`; a bare number that is no entity's name is read as an id) looks through that camera at the playhead's second, and the reply then says `time_s` and `camera`; the picture is the canvas as drawn, a proposal or a replay included; the playhead, the shot on screen and the person's camera are left where they were |
 | `world_selection` | What the person has selected, and where they are looking from |
 
 ```bash
@@ -54,6 +54,8 @@ localgpt world mcp [DIR]
 ```
 
 It also serves the tools of the [audio models](#audio-models-installed-only) installed on this machine, writing what they make into the world's `assets/`.
+
+An actor or a camera moves on keys: an entity's `ext-cinematography.track`, set with the ordinary `SpawnEntity` and `ModifyEntity` ops (there is no op kind of its own, and `PathFollow` is no stand-in for keys). A track keys the entity's local translation, rotation (XYZ Euler degrees) and scale in seconds; its behaviors then run from where the keys put it, at the same second. A patch of `ext-cinematography` replaces the whole block, so send its `camera` and `shot` again beside a new `track`. The package's generated `AGENTS.md` has the shapes of keys, clips and what happens before and after them.
 
 ### localgpt audio mcp (the audio models)
 

@@ -587,6 +587,176 @@ mod tests {
         }
     }
 
+    /// One of the tracked-dolly scene's batches (`tests/tracked-dolly.json`).
+    fn tracked(batch: &str) -> Value {
+        let scene: Value =
+            serde_json::from_str(include_str!("../tests/tracked-dolly.json")).unwrap();
+        scene[batch].clone()
+    }
+
+    fn submit(dir: &Path, batch: Value) -> Result<Report, HeadlessError> {
+        run(
+            dir,
+            Command::Submit {
+                batch,
+                author: "test".into(),
+                message: None,
+                at: None,
+            },
+        )
+    }
+
+    /// The lint of the package nothing holds, at 0, 2 and 4 seconds: from
+    /// `manifest.json` as a file, which is what `localgpt world lint` reads.
+    fn closed_lint(dir: &Path) -> [Value; 3] {
+        let text = std::fs::read_to_string(dir.join(live::MANIFEST)).unwrap();
+        let world: Value = serde_json::from_str(&text).unwrap();
+        [0.0, 2.0, 4.0].map(|time| {
+            crate::lint::lint_json_at(&world, Some(time))
+                .unwrap()
+                .to_json()
+        })
+    }
+
+    fn package_bytes(dir: &Path) -> [Vec<u8>; 3] {
+        [live::MANIFEST, live::LOG, live::PACKAGE]
+            .map(|file| std::fs::read(dir.join(file)).unwrap())
+    }
+
+    #[test]
+    fn a_keyed_world_is_the_same_numbers_closed_and_a_bad_key_refuses_its_batch_whole() {
+        let dir = temp("tracks");
+        run(&dir, Command::Init { git: false }).unwrap();
+
+        // Staged by spawns alone: five names, and every reference an id.
+        let staged = submit(&dir, tracked("stage")).unwrap().receipt.unwrap();
+        assert_eq!(staged["revision"], 1, "{staged}");
+        let spawned = staged["spawned"].as_object().unwrap().clone();
+        assert_eq!(spawned.len(), 5, "{staged}");
+        let (actor, head) = (&spawned["actor"], &spawned["actor.head"]);
+        let world = LiveWorld::open(&dir).unwrap();
+        let entity = |name: &str| {
+            let entity = world.head().get_by_name(name);
+            serde_json::to_value(entity.unwrap_or_else(|| panic!("no {name}"))).unwrap()
+        };
+        assert_eq!(&entity("actor.head")["parent"], actor);
+        assert_eq!(&entity("actor.body")["parent"], actor);
+        let camera = &entity("dolly")["ext-cinematography"]["camera"];
+        assert_eq!(&camera["aim_entity"], head, "{camera}");
+        assert_eq!(&camera["focus_entity"], head, "{camera}");
+        // In the log too: a committed op carries ids, never names.
+        let logged = serde_json::to_value(world.entries()).unwrap().to_string();
+        for field in ["aim_entity", "focus_entity"] {
+            assert!(logged.contains(&format!("\"{field}\":{head}")), "{logged}");
+        }
+        assert!(logged.contains(&format!("\"parent\":{actor}")), "{logged}");
+        drop(world);
+
+        // Keyed by patches alone: the tracks are in the world, as written,
+        // and the dolly's camera and shot came through the patch that
+        // replaced its block.
+        let keyed = submit(&dir, tracked("keys")).unwrap().receipt.unwrap();
+        assert_eq!(keyed["revision"], 2, "{keyed}");
+        let world = LiveWorld::open(&dir).unwrap();
+        let entity = |name: &str| serde_json::to_value(world.head().get_by_name(name)).unwrap();
+        let track = &entity("actor")["ext-cinematography"]["track"];
+        assert_eq!(
+            track,
+            &tracked("keys")["ops"][0]["ModifyEntity"]["patch"]["ext-cinematography"]["track"]
+        );
+        let dolly = &entity("dolly")["ext-cinematography"];
+        assert_eq!(dolly["camera"]["focal_length_mm"], 35, "{dolly}");
+        assert_eq!(dolly["shot"]["description"], "Tracked dolly", "{dolly}");
+        assert_eq!(
+            dolly["track"]["channels"]["translation"][1]["value"],
+            json!([2, 2, 6])
+        );
+        // Nothing was baked into behaviors to make it move.
+        assert!(
+            world
+                .head_manifest()
+                .entities
+                .iter()
+                .all(|e| e.behaviors.is_empty())
+        );
+        drop(world);
+
+        // No app holds the folder, and the numbers are the scene's own
+        // (its `what` works them out).
+        let before = closed_lint(&dir);
+        let focus = 40.16_f64.sqrt();
+        for (report, x) in before.iter().zip([0.0, 2.0, 4.0]) {
+            let pose = |name: &str| {
+                let poses = report["poses"].as_array().unwrap();
+                poses.iter().find(|pose| pose["name"] == name).unwrap()
+            };
+            let near = |value: &Value, expected: [f64; 3]| {
+                for axis in 0..3 {
+                    let got = value[axis].as_f64().unwrap();
+                    assert!(
+                        (got - expected[axis]).abs() <= 1e-6,
+                        "{value} is not {expected:?}"
+                    );
+                }
+            };
+            assert_eq!(report["time_s"], x);
+            near(&pose("actor")["local"]["position"], [x, 0.0, 0.0]);
+            near(
+                &pose("actor")["local"]["rotation_degrees"],
+                [0.0, x * 45.0, 0.0],
+            );
+            near(&pose("actor")["local"]["scale"], [1.0; 3]);
+            near(&pose("actor.head")["origin"], [x, 1.6, 0.0]);
+            near(&pose("dolly")["origin"], [x - 2.0, 2.0, 6.0]);
+            let shot = &report["shots"][0];
+            assert_eq!(shot["aims_at"], "actor.head");
+            near(&shot["position"], [x - 2.0, 2.0, 6.0]);
+            let distance = shot["focus_distance_m"].as_f64().unwrap();
+            assert!((distance - focus).abs() <= 1e-6, "{distance}");
+        }
+        // The authority's own fold says the same, to the last digit.
+        let world = LiveWorld::open(&dir).unwrap();
+        for (report, time) in before.iter().zip([0.0, 2.0, 4.0]) {
+            let folded = crate::lint::lint_at(world.head_manifest(), Some(time)).unwrap();
+            assert_eq!(&folded.to_json(), report);
+        }
+        drop(world);
+        let verified = run(&dir, Command::Verify).expect("the keyed package verifies");
+        assert!(
+            verified.lines[0].starts_with("ok: fold(base, 2 entries)"),
+            "{:?}",
+            verified.lines
+        );
+
+        // A right op beside a track with two keys at one time: refused
+        // whole, naming the op and the key, and the folder is as it was.
+        let files = package_bytes(&dir);
+        let refused = match submit(&dir, tracked("refused")) {
+            Err(HeadlessError::Refused(errors)) => errors,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].starts_with("op 1: "), "{refused:?}");
+        assert!(
+            refused[0].contains("/ext-cinematography/track/channels/translation/1/time_s"),
+            "{refused:?}"
+        );
+        assert_eq!(package_bytes(&dir), files, "a refused batch writes nothing");
+        let world = LiveWorld::open(&dir).unwrap();
+        assert_eq!(world.revision(), 2);
+        let ground = world.head().get_by_name("ground").unwrap();
+        assert_eq!(
+            ground.material.as_ref().unwrap().color,
+            [0.25, 0.28, 0.32, 1.0]
+        );
+        drop(world);
+        run(&dir, Command::Verify).expect("and it still verifies");
+
+        // Asked again, after all of that: the same numbers, exactly.
+        assert_eq!(closed_lint(&dir), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_stale_endpoint_does_not_lock_the_world() {
         // An app that was killed leaves endpoint.json behind. If the file

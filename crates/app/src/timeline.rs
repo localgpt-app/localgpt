@@ -28,7 +28,9 @@ use bevy::prelude::*;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 use bevy::render::renderer::RenderDevice;
 use localgpt_gen::gen3d::audio::{AudioEngine, sync_soundtrack_clock};
-use localgpt_gen::gen3d::behaviors::{BehaviorInstance, EntityBehaviors};
+use localgpt_gen::gen3d::behaviors::{
+    BehaviorInstance, EntityBehaviors, LivePresentation, Present,
+};
 use localgpt_gen::gen3d::canvas_edit::PersonIntent;
 use localgpt_gen::gen3d::live::{LiveReview, PendingReview, ReviewDecision};
 use localgpt_gen::gen3d::plugin::CurrentWorld;
@@ -76,6 +78,11 @@ impl Plugin for TimelinePlugin {
             )
                 .chain()
                 .after(sync_soundtrack_clock),
+        )
+        // The clock as it stands this frame, before the scene is posed at it.
+        .add_systems(
+            Update,
+            sync_presentation_clock.after(drive_clock).before(Present),
         );
     }
 }
@@ -443,14 +450,37 @@ fn clock_of(world: &wt::WorldManifest, rows: &[ShotRow]) -> Option<ClockView> {
             },
         });
     }
-    // No song: the shot list's running time, or the longest tour's.
+    // No song: the shot list, the longest tour, or the latest end of the
+    // entities' track clips (a track with no clip ends at its last key).
     let shots = rows.iter().map(|row| row.out_s as f32).fold(0.0, f32::max);
+    let tracks = world
+        .entities
+        .iter()
+        .filter_map(|entity| wt::cinematography::track_of(entity).ok().flatten())
+        .map(|track| {
+            track.clip.map_or_else(
+                || {
+                    [
+                        track.channels.translation.as_deref(),
+                        track.channels.rotation.as_deref(),
+                        track.channels.scale.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|key| key.time_s)
+                    .fold(0.0, f64::max)
+                },
+                |clip| clip.end_s,
+            ) as f32
+        })
+        .fold(0.0, f32::max);
     let tours = world
         .tours
         .iter()
         .filter_map(|tour| tour_keys(tour).last().map(|k| k.t + k.hold.unwrap_or(0.0)))
         .fold(0.0, f32::max);
-    let end = shots.max(tours);
+    let end = shots.max(tours).max(tracks);
     (end > 0.0).then(|| ClockView {
         duration: end,
         bpm: 0.0,
@@ -1338,6 +1368,92 @@ fn advance(at: f32, dt: f32, duration: f32, looping: Option<[f32; 2]>) -> f32 {
     }
 }
 
+/// While the world has a running time, the canvas shows it at this clock:
+/// its tracks and behaviors, the shot looked through and the thumbnails move
+/// with the playhead, as the song and the modulations do, and play, pause
+/// and a seek are theirs too. A world with none (behaviors alone) has no
+/// playhead to follow, and Gen's clock runs by itself — also one the
+/// timeline held paused until the world lost its running time.
+///
+/// A song keeps the playhead in steps, as the audio thread reports where it
+/// is; the picture runs on by frame time between them ([`on_song`]), so what
+/// time moves moves every frame. A song the engine gives no position for (it
+/// has not started, or there is no device to play it) keeps no time: the
+/// picture stands at the playhead.
+fn sync_presentation_clock(
+    time: Res<Time>,
+    timeline: Res<Timeline>,
+    clock: Res<WorldClock>,
+    soundtrack: Res<Soundtrack>,
+    audio: Option<Res<AudioEngine>>,
+    presentation: Option<ResMut<LivePresentation>>,
+    mut heard_before: Local<Option<f32>>,
+) {
+    let Some(mut presentation) = presentation else {
+        return;
+    };
+    let mut kept = presentation.clock;
+    match timeline.duration() {
+        None => {
+            kept.kept = false;
+            kept.playing = true;
+            *heard_before = None;
+        }
+        Some(duration) => {
+            let playhead = f64::from(clock.at);
+            let song = clock.playing
+                && clock.seeking.is_none()
+                && song_keeps_time(&soundtrack, audio.as_deref())
+                && audio
+                    .as_deref()
+                    .is_some_and(|audio| audio.soundtrack_position().is_some());
+            kept.at = if song && kept.kept {
+                let new = *heard_before != Some(clock.at);
+                on_song(kept.at, time.delta_secs_f64(), playhead, new)
+                    .clamp(0.0, f64::from(duration))
+            } else {
+                playhead
+            };
+            kept.kept = true;
+            kept.playing = clock.playing;
+            *heard_before = Some(clock.at);
+        }
+    }
+    if presentation.clock != kept {
+        presentation.clock = kept;
+    }
+}
+
+/// How far the picture may stray from the song before it is put back on it
+/// at once: a seek, a loop's turn, a song that stalled.
+const SONG_SLACK: f64 = 0.1;
+
+/// How much of the way to the song's newest position the picture closes
+/// each time the song reports one.
+const SONG_PULL: f64 = 0.25;
+
+/// How far past the song's last report the picture runs before it waits for
+/// the next: two of the audio thread's polls.
+const SONG_HOLD: f64 = 0.06;
+
+/// The second the world is shown at this frame while a song keeps time:
+/// `shown` was the last frame's, `dt` the frame's length, `heard` where the
+/// song last said it was, `new` whether it said so since the last frame. The
+/// picture runs on by frame time, and each new position pulls it back onto
+/// the song; a new one further than the slack away (a seek, a loop's turn)
+/// is followed at once. Between reports it runs no further than the hold
+/// past the last one, and never back: a song that goes quiet is waited for.
+fn on_song(shown: f64, dt: f64, heard: f64, new: bool) -> f64 {
+    let next = shown + dt;
+    if !new {
+        shown.max(next.min(heard + SONG_HOLD))
+    } else if (next - heard).abs() > SONG_SLACK {
+        heard
+    } else {
+        next + (heard - next) * SONG_PULL
+    }
+}
+
 /// Keep the clock, and show the world at it: the song's position while it
 /// plays and is heard, the app's own otherwise. Runs after Gen's
 /// [`sync_soundtrack_clock`], whose `position` (the song's, or none while
@@ -2046,6 +2162,249 @@ mod tests {
         assert!(
             entity.get::<HeldBehaviors>().is_none() && entity.get::<HeldModulations>().is_none()
         );
+    }
+
+    #[test]
+    fn a_track_only_world_seeks_its_actor_without_playback_frames() {
+        let manifest: wt::WorldManifest = serde_json::from_value(json!({
+            "version": 3,
+            "meta": {"name": "tracked"},
+            "entities": [{"id": 1, "name": "actor", "ext-cinematography": {"track": {
+                "clip": {"start_s": 0, "end_s": 4}, "channels": {
+                    "translation": [{"time_s": 0, "value": [0, 0, 0]}, {"time_s": 4, "value": [4, 0, 0]}],
+                    "rotation": [{"time_s": 0, "value": [0, 0, 0]}, {"time_s": 4, "value": [0, 180, 0]}]
+                }
+            }}}]
+        }))
+        .unwrap();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Soundtrack>()
+            .add_message::<ShotOps>()
+            .add_message::<LookThrough>()
+            .add_message::<ReviewDecision>()
+            .add_message::<PersonIntent>()
+            .insert_resource(LiveShots {
+                shots: Vec::new(),
+                manifest: manifest.clone(),
+            })
+            .insert_resource(LivePresentation::new(manifest.clone()))
+            .init_resource::<localgpt_gen::gen3d::behaviors::BehaviorState>()
+            .add_plugins(TimelinePlugin {
+                canvas: Some(PathBuf::from("tracked.world")),
+            })
+            .add_systems(
+                Update,
+                localgpt_gen::gen3d::behaviors::present_tick.in_set(Present),
+            );
+        let actor = app
+            .world_mut()
+            .spawn((
+                GenEntity {
+                    entity_type: localgpt_gen::gen3d::registry::GenEntityType::Primitive,
+                    world_id: wt::EntityId(1),
+                },
+                Transform::default(),
+            ))
+            .id();
+        app.update();
+        // A world of tracks alone has a running time: the latest end of
+        // their clips, or last key.
+        assert_eq!(app.world().resource::<Timeline>().duration(), Some(4.0));
+        let drawn = |app: &App| *app.world().get::<Transform>(actor).unwrap();
+        let presented = |app: &App| app.world().resource::<LivePresentation>().clock;
+
+        // A seek lands in the frame it is asked in: no playback between.
+        for (at, x, turn) in [(2.0, 2.0, 90.0_f32), (4.0, 4.0, 180.0), (0.0, 0.0, 0.0)] {
+            app.world_mut().write_message(TimelineAsk::Seek(at));
+            app.update();
+            let clock = presented(&app);
+            assert!(clock.kept, "the timeline keeps the clock");
+            assert_eq!(clock.at, f64::from(at));
+            let pose = drawn(&app);
+            assert!(
+                (pose.translation - Vec3::new(x, 0.0, 0.0)).length() < 1e-6,
+                "{pose:?}"
+            );
+            let keyed = Quat::from_rotation_y(turn.to_radians());
+            assert!(
+                pose.rotation.dot(keyed).abs() > 1.0 - 1e-6,
+                "at {at}: {pose:?}"
+            );
+        }
+        // A world with no song opens paused, and a paused clock holds.
+        assert!(!presented(&app).playing);
+        app.update();
+        assert_eq!(drawn(&app).translation.x, 0.0);
+
+        // Played, the actor moves with the clock; paused, it holds there.
+        app.world_mut().write_message(TimelineAsk::Seek(1.0));
+        app.world_mut().write_message(TimelineAsk::Play(true));
+        app.update();
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.update();
+        }
+        let clock = presented(&app);
+        assert!(clock.playing && clock.at > 1.0, "{clock:?}");
+        assert!((f64::from(drawn(&app).translation.x) - clock.at).abs() < 1e-5);
+        app.world_mut().write_message(TimelineAsk::Play(false));
+        app.update();
+        let held = presented(&app).at;
+        app.update();
+        assert_eq!(presented(&app).at, held);
+
+        // Another document at the held playhead is shown at once.
+        let generation = app.world().resource::<LivePresentation>().generation();
+        let mut edited = manifest;
+        edited.meta.description = Some("a new document at a held playhead".into());
+        app.world_mut()
+            .resource_mut::<LivePresentation>()
+            .show(edited);
+        assert!(app.world().resource::<LivePresentation>().generation() > generation);
+    }
+
+    /// The timeline on a live canvas showing `manifest`, with Gen's tick
+    /// posing it, and no window and no audio.
+    fn presenting(manifest: &wt::WorldManifest) -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Soundtrack>()
+            .add_message::<ShotOps>()
+            .add_message::<LookThrough>()
+            .add_message::<ReviewDecision>()
+            .add_message::<PersonIntent>()
+            .insert_resource(LiveShots {
+                shots: Vec::new(),
+                manifest: manifest.clone(),
+            })
+            .insert_resource(LivePresentation::new(manifest.clone()))
+            .init_resource::<localgpt_gen::gen3d::behaviors::BehaviorState>()
+            .add_plugins(TimelinePlugin {
+                canvas: Some(PathBuf::from("presented.world")),
+            })
+            .add_systems(
+                Update,
+                localgpt_gen::gen3d::behaviors::present_tick.in_set(Present),
+            );
+        app
+    }
+
+    /// A few frames with real time between them: a clock that runs, runs.
+    fn frames(app: &mut App) {
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.update();
+        }
+    }
+
+    #[test]
+    fn a_world_of_behaviors_alone_runs_by_itself_and_so_does_one_that_loses_its_running_time() {
+        let spinning: wt::WorldManifest = serde_json::from_value(json!({
+            "version": 3,
+            "meta": {"name": "spinning"},
+            "entities": [{"id": 1, "name": "prop", "behaviors": [{"Spin": {"speed": 90}}]}]
+        }))
+        .unwrap();
+        let presented = |app: &App| app.world().resource::<LivePresentation>().clock;
+
+        // No running time: nothing keeps the clock, and it runs.
+        let mut app = presenting(&spinning);
+        app.update();
+        assert_eq!(app.world().resource::<Timeline>().duration(), None);
+        let started = presented(&app);
+        assert!(!started.kept && started.playing, "{started:?}");
+        frames(&mut app);
+        assert!(presented(&app).at > started.at, "{:?}", presented(&app));
+
+        // The same prop beside a keyed actor: the timeline keeps the clock,
+        // and with no song it opens paused.
+        let mut tracked = spinning.clone();
+        tracked.entities.push(
+            serde_json::from_value(json!({"id": 2, "name": "actor",
+                "ext-cinematography": {"track": {"channels": {"translation": [
+                    {"time_s": 0, "value": [0, 0, 0]}, {"time_s": 4, "value": [4, 0, 0]}]}}}}))
+            .unwrap(),
+        );
+        let mut app = presenting(&tracked);
+        app.update();
+        app.world_mut().write_message(TimelineAsk::Seek(1.5));
+        app.update();
+        let held = presented(&app);
+        assert!(held.kept && !held.playing && held.at == 1.5, "{held:?}");
+        frames(&mut app);
+        assert_eq!(presented(&app).at, 1.5, "paused, it holds");
+
+        // An undo takes the track away while the playhead is paused: the
+        // world has no running time again, and its behaviors run on from
+        // where they were held.
+        app.world_mut().resource_mut::<LiveShots>().manifest = spinning.clone();
+        app.world_mut()
+            .resource_mut::<LivePresentation>()
+            .show(spinning);
+        app.update();
+        assert_eq!(app.world().resource::<Timeline>().duration(), None);
+        let freed = presented(&app);
+        assert!(!freed.kept && freed.playing, "{freed:?}");
+        frames(&mut app);
+        assert!(presented(&app).at > 1.5, "{:?}", presented(&app));
+    }
+
+    #[test]
+    fn a_song_keeping_time_moves_the_picture_every_frame_and_keeps_it_on_the_song() {
+        // Sixty frames a second, and the song saying where it is every
+        // 30 ms — where it was at that moment, so up to a poll behind.
+        let (frame, poll) = (1.0 / 60.0, 0.03);
+        let (mut shown, mut said) = (0.0_f64, None);
+        for n in 1..=1200 {
+            let now = f64::from(n) * frame;
+            let heard = (now / poll).floor() * poll;
+            let next = on_song(shown, frame, heard, said != Some(heard));
+            assert!(next > shown, "frame {n}: {next} after {shown}");
+            assert!(
+                (next - heard).abs() < SONG_SLACK,
+                "frame {n}: {next} for {heard}"
+            );
+            assert!(
+                (next - now).abs() < 2.0 * poll,
+                "frame {n}: {next} at {now}"
+            );
+            (shown, said) = (next, Some(heard));
+        }
+        // A seek, or a loop's turn back: the picture is where the song is.
+        assert_eq!(on_song(shown, frame, 3.0, true), 3.0);
+        assert_eq!(on_song(shown, frame, 0.5, true), 0.5);
+    }
+
+    #[test]
+    fn a_song_that_goes_quiet_is_waited_for_and_never_run_back_from() {
+        let frame = 1.0 / 60.0;
+        // On the song when it stops saying where it is: the picture runs on
+        // a little, then waits, and never steps back.
+        let heard = 5.0;
+        let mut shown = heard;
+        for n in 0..60 {
+            let next = on_song(shown, frame, heard, false);
+            assert!(next >= shown, "frame {n}: {next} after {shown}");
+            shown = next;
+        }
+        assert!(shown <= heard + SONG_HOLD + 1e-12, "{shown}");
+        assert!(shown > heard, "it ran on a little first");
+        // Ahead of the song when it goes quiet (a pull not yet closed):
+        // it waits where it is.
+        let ahead = heard + 0.09;
+        let mut shown = ahead;
+        for n in 0..60 {
+            let next = on_song(shown, frame, heard, false);
+            assert!(next >= shown, "frame {n}: {next} after {shown}");
+            shown = next;
+        }
+        assert_eq!(shown, ahead);
+        // When it speaks again far from there, the picture goes to it once,
+        // and runs on from it.
+        let back = on_song(shown, frame, 2.0, true);
+        assert_eq!(back, 2.0);
+        assert!(on_song(back, frame, 2.0, false) > back);
     }
 
     /// The plugin on a canvas, with no window and no audio: the page's asks

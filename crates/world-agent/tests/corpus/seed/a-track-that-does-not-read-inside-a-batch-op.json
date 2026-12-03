@@ -1,0 +1,80 @@
+{
+  "what": "Two patches grouped in a Batch op, the first keyed right and the second not: the refusal says which of the inner ops, and neither lands.",
+  "source": "seed",
+  "world": "yard",
+  "batch": [
+    {
+      "Batch": {
+        "ops": [
+          {
+            "ModifyEntity": {
+              "id": "crate",
+              "patch": {
+                "ext-cinematography": {
+                  "track": {
+                    "channels": {
+                      "translation": [
+                        {
+                          "time_s": 0,
+                          "value": [
+                            0.0,
+                            0.5,
+                            0.0
+                          ]
+                        },
+                        {
+                          "time_s": 4,
+                          "value": [
+                            4.0,
+                            0.5,
+                            0.0
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "ModifyEntity": {
+              "id": "lamp",
+              "patch": {
+                "ext-cinematography": {
+                  "track": {
+                    "channels": {
+                      "translation": [
+                        {
+                          "time_s": 0,
+                          "value": [
+                            0.0,
+                            0.0,
+                            0.0
+                          ]
+                        },
+                        {
+                          "time_s": 0,
+                          "value": [
+                            1.0,
+                            0.0,
+                            0.0
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "rejected": [
+      "op 0: /Batch/ops/1/ModifyEntity/patch/ext-cinematography/track/channels/translation/1/time_s"
+    ]
+  }
+}

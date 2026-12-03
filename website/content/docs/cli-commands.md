@@ -42,10 +42,10 @@ localgpt world tips [<dir>]                   # every branch end, the head marke
 localgpt world show [<dir>] [--at <entry>]    # the world in a line per entity; --at current, <id> or base
 localgpt world get [<dir>] <entity>…          # entities by name or id, as JSON: what a patch changes
 localgpt world verify [<dir>]                 # the fold of the log still equals the head; placed entities' meshes and textures match their hashes
-localgpt world lint [<dir>] [--at <entry>] [--strict]   # what each camera sees, in numbers, and what is probably a mistake
+localgpt world lint [<dir>] [--at <entry>] [--time-s <seconds>] [--strict]   # what each camera sees, in numbers, and what is probably a mistake
 localgpt world find [<dir>] <phrase…> [--camera <entity>]   # which entities "the red chair on the left" means
 localgpt world link [<dir>] [--at <entry>]    # the world as a link that opens in a browser, nothing uploaded
-localgpt world screenshot [<dir>]             # the open app's view now, as a PNG path
+localgpt world screenshot [<dir>] [--time-s <seconds>] [--camera <entity>]   # a PNG of the open app's view, or of a moment through a camera
 localgpt world selection [<dir>]              # what the person has selected in the open app
 localgpt world goto [<dir>] <entry>           # show an entry in the open app's window; nothing is written
 localgpt world proposals [<dir>]              # with review on, the batches waiting for the person
@@ -106,6 +106,8 @@ A line per camera says what the camera is on, when it aims at an entity, then wh
 
 A code is never renamed. The cinematography rules read the same fields the [previs](/docs/gen/previs/) draft writes, and a draft passes them.
 
+With `--time-s 2`, lint reads the world as it stands two seconds in: each entity's track, then its behaviors in array order, on that one clock. An orbit's `center` or a look-at's `target` is that entity where it stands at the same second, its own track and behaviors run first, so a moon follows a planet that orbits, by the rule the [live canvas](/docs/gen/live-canvas/#tracks) draws with. The text opens with the second (`at 2 s`); JSON adds `time_s`; `poses`, sorted by numeric entity id, with each entity's unrounded local position, rotation and scale plus its origin through its parents; and every shot's resolved `position`, `forward`, `up` and nullable `focus_distance_m`. This works on a closed package too: it is still arithmetic, with no app or renderer. The time must be finite and nonnegative, and a track that does not read is an error naming the entity and the field, never a quiet base pose. Over MCP, `world_lint` takes the same optional `time_s` beside `at`.
+
 ### `world find`: which one {#find}
 
 A person looking at a world says "the actor on the left"; `find` resolves the phrase to entities by rule: a whole name or a word of one (singular or plural), shape and colour words (a stand-in capsule is an actor), left, right, front and back as a view has them, height and size, a count, an ordinal, lists and "except".
@@ -113,14 +115,14 @@ A person looking at a world says "the actor on the left"; `find` resolves the ph
 ```bash
 $ localgpt world find the actor on the left --camera 1A
 #6 MAYA
-sides and distance as seen from shot 1A
+sides and distance as seen from shot 1A (#9)
 $ localgpt world find the wall
 Which one: wall-back, wall-left or wall-right?
 $ localgpt world find the thing behind KAI
 not understood: behind — settle it yourself (`localgpt world show` has every entity's place)
 ```
 
-Left and right are the person's while the app has the world open; with it closed, the world's opening view; `--camera 1A` reads them through a shot instead. When a phrase could mean several it asks which, and a phrase it only half understands — a relation like "behind", a pointer like "this", a word it has no rule for where the noun should be — picks nothing and says which word. Both exit 1: a guess would be an edit to the wrong thing. `selection` is what the person clicked; this is what they said.
+Left and right are the person's while the app has the world open; with it closed, the world's opening view; `--camera 1A` reads them through a shot instead, named as for [`screenshot`](#screenshot), and the last line says which shot it was and its id. When a phrase could mean several it asks which, and a phrase it only half understands — a relation like "behind", a pointer like "this", a word it has no rule for where the noun should be — picks nothing and says which word. Both exit 1: a guess would be an edit to the wrong thing. `selection` is what the person clicked; this is what they said.
 
 ### `world link`: a world in a link {#link}
 
@@ -130,6 +132,12 @@ https://localgpt.world/world.html#world=z:1ZjvbuI4EMBfBfkziUggIfCt1zvtVXtdndSeTq
 ```
 
 The whole manifest rides in the link's fragment — compact JSON, raw DEFLATE, base64url — and a browser never sends a fragment to a server, so opening the link uploads nothing and stores nothing: the page reads the world out of its own address. A previs scene is about 1,600 characters. A world that needs files (meshes, textures, a recording) is refused, naming them: publish its package instead. `--viewer <url>` writes the link for another copy of the viewer page.
+
+### `world screenshot`: a view without a view change {#screenshot}
+
+With no arguments, `world screenshot` captures what the open app's window shows. `--time-s 2` takes the world as it stands two seconds in, from where the person stands; `--camera dolly` looks through a camera entity at the playhead's time; the two together take one moment through one camera, the same picture every time. A camera is named as `find --camera` names one: its name, or its id as `#5` (quote it in a shell: `'#5'`, since a shell reads a bare `#` as the start of a comment); a bare number that is no entity's name is read as an id. A name is matched exactly first, then in any case. The camera's parents, aim entity and focus entity are sampled at the same moment, so a dolly that follows an actor frames the actor where both are. The reply's JSON adds `time_s` and the camera's `{id, name}` (null from the person's view) beside the PNG's path and revision, and `--json` prints it as the app wrote it; MCP's `world_screenshot` takes the same `time_s` and `camera` and still supports `inline`.
+
+The picture is drawn by an offscreen camera removed afterwards: nothing is committed, the history is not moved, and neither the playhead, the selected shot nor the person's camera changes, though for the few frames the picture takes the window shows the scene at the moment asked for; what a song's modulations drive stays at the playhead. A picture, plain or timed, shows the canvas as it is drawn, a proposal waiting for the person or a replay included, while `revision` and `tip` name the committed entry. An actor's behavior hidden on the timeline stays hidden in the picture, as on the canvas; the camera's own view, like the shot a person looks through, reads the document, and so does lint. A time that is not finite and nonnegative, or a blank camera, is refused (HTTP 400); an entity the world lacks or one with no camera (404); a track that does not read, naming the entity and the field (422) — each before anything is drawn. An app that does not take a time or a camera answers with the person's view now: the command then exits 1 and says the app took its own view (under `--json`, as `{"error": …}` on stdout). A screenshot needs the app open; lint at a time does not.
 
 ## `localgpt previs` {#previs}
 

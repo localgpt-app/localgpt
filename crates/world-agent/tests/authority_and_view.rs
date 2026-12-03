@@ -158,6 +158,109 @@ fn a_view_reopened_from_the_package_sees_what_the_authority_wrote() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// One of the tracked-dolly scene's batches (`tests/tracked-dolly.json`).
+fn tracked(batch: &str) -> serde_json::Value {
+    let scene: serde_json::Value =
+        serde_json::from_str(include_str!("tracked-dolly.json")).unwrap();
+    scene[batch].clone()
+}
+
+/// A world at 0, 2 and 4 seconds, as the lint reports it: every pose, and
+/// every camera's view and focus.
+fn sampled(manifest: &openworldformat::WorldManifest) -> [serde_json::Value; 3] {
+    [0.0, 2.0, 4.0].map(|time| {
+        localgpt_world_agent::lint::lint_at(manifest, Some(time))
+            .unwrap()
+            .to_json()
+    })
+}
+
+/// Tracks ride the entity's extension data through ordinary ops, so the
+/// view folds them like anything else, and a time gives the view, the
+/// authority and a reopened package the same world to the last digit.
+#[test]
+fn a_keyed_world_samples_the_same_for_the_view_the_authority_and_a_reopened_package() {
+    let dir = temp("tracks");
+    let (before, staged) = {
+        let mut live = LiveWorld::open(&dir).expect("open");
+        let mut view = view_of(&live);
+        let staged = live.submit(&tracked("stage"), "test", None).expect("stage");
+        let staged_id = staged.entry.id.clone().expect("an id");
+        view.committed(staged.entry).expect("the view follows");
+        let keyed = live.submit(&tracked("keys"), "test", None).expect("keys");
+        view.committed(keyed.entry).expect("the view follows");
+        let before = sampled(live.head_manifest());
+        assert_eq!(sampled(&view.doc().to_manifest()), before);
+        (before, staged_id)
+    };
+    // The middle of the move, by the scene's keys: the actor 2 m along and a
+    // quarter turned, its head carried with it, the dolly level with it,
+    // √(4 + 0.16 + 36) m from the head.
+    let middle = &before[1];
+    let pose = |name: &str| {
+        let poses = middle["poses"].as_array().unwrap();
+        poses.iter().find(|pose| pose["name"] == name).unwrap()
+    };
+    let near = |value: &serde_json::Value, expected: [f64; 3]| {
+        for axis in 0..3 {
+            let got = value[axis].as_f64().unwrap();
+            assert!(
+                (got - expected[axis]).abs() <= 1e-6,
+                "{value} is not {expected:?}"
+            );
+        }
+    };
+    near(&pose("actor")["local"]["position"], [2.0, 0.0, 0.0]);
+    near(
+        &pose("actor")["local"]["rotation_degrees"],
+        [0.0, 90.0, 0.0],
+    );
+    near(&pose("actor.head")["origin"], [2.0, 1.6, 0.0]);
+    near(&middle["shots"][0]["position"], [0.0, 2.0, 6.0]);
+    let focus = middle["shots"][0]["focus_distance_m"].as_f64().unwrap();
+    assert!((focus - 40.16_f64.sqrt()).abs() <= 1e-6, "{focus}");
+
+    // Closed and opened again: the fold is the head, and the numbers are
+    // the ones from before, exactly.
+    let mut live = LiveWorld::open(&dir).expect("reopen");
+    assert!(live.verify().is_empty(), "{:?}", live.verify());
+    headless::run(&dir, Command::Verify).expect("the closed package verifies");
+    assert_eq!(sampled(live.head_manifest()), before);
+
+    // A view over the reopened log, sought back to the staging: nothing is
+    // keyed there, so at any second everything stands where it was staged.
+    let mut view = view_of(&live);
+    view.goto(Some(&staged)).expect("seek back");
+    let unkeyed = sampled(&view.doc().to_manifest());
+    for report in &unkeyed {
+        let poses = report["poses"].as_array().unwrap();
+        let actor = poses.iter().find(|pose| pose["name"] == "actor").unwrap();
+        near(&actor["origin"], [0.0, 0.0, 0.0]);
+        near(&report["shots"][0]["position"], [-2.0, 2.0, 6.0]);
+    }
+    // And forward again, the keys are back.
+    view.goto(live.main_tip().as_deref())
+        .expect("seek to the head");
+    assert_eq!(sampled(&view.doc().to_manifest()), before);
+
+    // A batch the authority refuses leaves all of it where it was.
+    let refused = live
+        .submit(&tracked("refused"), "test", None)
+        .expect_err("two keys at one time");
+    assert_eq!(refused.errors.len(), 1, "{:?}", refused.errors);
+    assert!(
+        refused.errors[0].starts_with("op 1: ")
+            && refused.errors[0]
+                .contains("/ext-cinematography/track/channels/translation/1/time_s"),
+        "{:?}",
+        refused.errors
+    );
+    assert_eq!(live.revision(), 2);
+    assert_eq!(sampled(live.head_manifest()), before);
+    assert!(live.verify().is_empty(), "{:?}", live.verify());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn every_new_entry_carries_its_content_hash_parent_and_message() {
     let dir = temp("identity");

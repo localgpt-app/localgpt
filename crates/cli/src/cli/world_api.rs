@@ -28,16 +28,44 @@ pub struct Api {
 }
 
 /// What the app answered: its status, and its reply as JSON (a reply that
-/// isn't JSON arrives as a string).
+/// isn't JSON arrives as a string), with the text it came as.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
     pub status: u16,
     pub body: Value,
+    pub text: String,
 }
 
 impl Answer {
     pub fn ok(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// The reply on one line, every key and number as the app wrote it: a
+    /// number read into a float and printed again may not be the one sent.
+    /// `None` when the reply is not JSON.
+    pub fn json_line(&self) -> Option<String> {
+        // A reply that is not JSON is its own text as a string; a JSON
+        // string never equals its own quoted text.
+        if self.body.as_str() == Some(self.text.as_str()) {
+            return None;
+        }
+        let (mut line, mut quoted, mut escaped) = (String::new(), false, false);
+        for c in self.text.chars() {
+            if quoted {
+                line.push(c);
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => quoted = false,
+                    _ => {}
+                }
+            } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+                quoted = c == '"';
+                line.push(c);
+            }
+        }
+        Some(line)
     }
 }
 
@@ -101,7 +129,18 @@ impl Api {
         path: &str,
         body: Option<Value>,
     ) -> Result<String> {
-        let (status, text) = self.send(method, path, &[], body).await?;
+        self.call_with(method, path, &[], body).await
+    }
+
+    /// [`Api::call`] with a query string.
+    pub async fn call_with(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<String> {
+        let (status, text) = self.send(method, path, query, body).await?;
         if (200..300).contains(&status) {
             Ok(text)
         } else {
@@ -120,8 +159,8 @@ impl Api {
         body: Option<Value>,
     ) -> Result<Answer> {
         let (status, text) = self.send(method, path, query, body).await?;
-        let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
-        Ok(Answer { status, body })
+        let body = serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.clone()));
+        Ok(Answer { status, body, text })
     }
 
     pub async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Answer> {
@@ -168,6 +207,25 @@ mod tests {
             PathBuf::from("/worlds/harbour.world"),
         );
         assert_eq!(api.url, "http://127.0.0.1:51734");
+    }
+
+    #[test]
+    fn a_reply_on_one_line_keeps_the_apps_spelling() {
+        let answer = |text: &str| Answer {
+            status: 200,
+            body: serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.into())),
+            text: text.into(),
+        };
+        let pretty = "{\n  \"camera\": null,\n  \"path\": \"/w/a b/\\\"q\\\\\\\" \\t.png\",\n  \"time_s\": 2.50\n}\n";
+        assert_eq!(
+            answer(pretty).json_line().unwrap(),
+            "{\"camera\":null,\"path\":\"/w/a b/\\\"q\\\\\\\" \\t.png\",\"time_s\":2.50}"
+        );
+        assert_eq!(
+            answer("\"a string\"").json_line().as_deref(),
+            Some("\"a string\"")
+        );
+        assert_eq!(answer("not json").json_line(), None);
     }
 
     #[test]

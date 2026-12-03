@@ -248,6 +248,99 @@ mod tests {
     }
 
     #[test]
+    fn a_keyed_camera_follows_a_keyed_target_at_the_moment_sampled() {
+        // An actor walks 0 → 4 m along X over four seconds, turning half a
+        // turn about Y; its head sits 1.6 m up and 0.5 m in front, so the
+        // turn moves it. A dolly keyed −2 → 2 m along X aims at the head.
+        let manifest: wt::WorldManifest = serde_json::from_value(json!({
+            "version": 3,
+            "meta": {"name": "keyed"},
+            "entities": [
+                {"id": 2, "name": "actor", "ext-cinematography": {"track": {"channels": {
+                    "translation": [{"time_s": 0, "value": [0, 0, 0]},
+                                    {"time_s": 4, "value": [4, 0, 0]}],
+                    "rotation": [{"time_s": 0, "value": [0, 0, 0]},
+                                 {"time_s": 2, "value": [0, 90, 0]},
+                                 {"time_s": 4, "value": [0, 180, 0]}]
+                }}}},
+                {"id": 4, "name": "actor.head", "parent": 2,
+                 "transform": {"position": [0, 1.6, 0.5]}},
+                {"id": 5, "name": "dolly", "transform": {"position": [-2, 2, 6]},
+                 "ext-cinematography": {
+                    "camera": {"focal_length_mm": 35, "aim_entity": 4},
+                    "track": {"channels": {"translation": [
+                        {"time_s": 0, "value": [-2, 2, 6]},
+                        {"time_s": 4, "value": [2, 2, 6]}]}}
+                 }}
+            ]
+        }))
+        .unwrap();
+        let dolly = |world: &wt::WorldManifest| {
+            let entity = world.entities.iter().find(|e| e.id.0 == 5).unwrap();
+            shot_camera_in(entity, world).unwrap().transform
+        };
+        for t in [0.0_f32, 1.0, 2.0, 3.0, 4.0] {
+            let sampled = cinematography::sample_world_at(&manifest, f64::from(t)).unwrap();
+            let view = dolly(&sampled);
+            // The dolly where its keys put it; the head where the walk and
+            // the turn put it: the actor's place plus the head's offset
+            // turned 45° a second about Y.
+            let at = Vec3::new(-2.0 + t, 2.0, 6.0);
+            let turn = (45.0 * t).to_radians();
+            let head = Vec3::new(t + 0.5 * turn.sin(), 1.6, 0.5 * turn.cos());
+            assert!((view.translation - at).length() < 1e-5, "at {t}: {view:?}");
+            let towards = (head - at).normalize();
+            assert!(
+                (*view.forward() - towards).length() < 1e-5,
+                "at {t}: looks {} not {towards}",
+                view.forward()
+            );
+            // Aimed, never rolled: its right stays level.
+            assert!(view.right().dot(Vec3::Y).abs() < 1e-5, "at {t}");
+            assert!(view.up().dot(Vec3::Y) > 0.0, "at {t}");
+        }
+        // The view is the moment's, not the document's as authored: two
+        // seconds in, the authored world still has the dolly at its start.
+        let two = dolly(&cinematography::sample_world_at(&manifest, 2.0).unwrap());
+        assert!((dolly(&manifest).translation - two.translation).length() > 1.0);
+    }
+
+    #[test]
+    fn a_camera_with_no_level_right_looks_one_way_for_each_such_look() {
+        // The format gives these looks no up; the picture's are pinned here,
+        // and the lint reports the same three.
+        let at = |position: [f32; 3], aim: [f32; 3]| {
+            let cam = entity(
+                "cam",
+                position,
+                [0.0, 30.0, 0.0],
+                json!({"camera": {"aim": aim}}),
+            );
+            let mut manifest = wt::WorldManifest::new("t");
+            manifest.entities = vec![cam.clone()];
+            shot_camera_in(&cam, &manifest).unwrap().transform
+        };
+        let near = |got: Vec3, expected: Vec3| {
+            assert!((got - expected).length() < 1e-6, "{got} is not {expected}");
+        };
+        // Straight above its aim: down, −X up, −Z right.
+        let above = at([0.0, 6.0, 0.0], [0.0, 0.0, 0.0]);
+        near(*above.forward(), Vec3::NEG_Y);
+        near(*above.up(), Vec3::NEG_X);
+        near(*above.right(), Vec3::NEG_Z);
+        // Straight below: up, +X up, −Z right.
+        let below = at([0.0, -6.0, 0.0], [0.0, 0.0, 0.0]);
+        near(*below.forward(), Vec3::Y);
+        near(*below.up(), Vec3::X);
+        near(*below.right(), Vec3::NEG_Z);
+        // On its aim: down −Z with +Y up, whatever its own rotation.
+        let on = at([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]);
+        near(*on.forward(), Vec3::NEG_Z);
+        near(*on.up(), Vec3::Y);
+        near(*on.right(), Vec3::X);
+    }
+
+    #[test]
     fn letterboxing_centers_the_largest_rect_of_the_frame_aspect() {
         // A 2.39 frame in a 16:9 window: bars top and bottom.
         let (pos, size) = letterbox(UVec2::new(1920, 1080), 2.39).unwrap();

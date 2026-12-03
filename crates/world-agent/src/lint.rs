@@ -21,11 +21,14 @@
 //! The codes are listed in [`RULES`]; the package guide and the user
 //! documentation are held to that list by tests.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use localgpt_world_types as wt;
 use serde_json::{Value, json};
 use wt::cinematography as cinema;
+
+use crate::presentation;
 
 /// How much a finding matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +167,10 @@ const ANIMATED: [&str; 4] = ["position", "translation", "rotation", "scale"];
 const EXTENSIONS_RUN: [&str; 1] = [cinema::EXTENSION_NAME];
 const EXTENSIONS_INERT: [&str; 1] = ["ext-provenance"];
 
+/// The keys of an entity's `ext-cinematography` block, as the extension's
+/// schema has them.
+const CINEMATOGRAPHY_KEYS: [&str; 3] = ["camera", "shot", "track"];
+
 /// One finding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Diagnostic {
@@ -261,6 +268,32 @@ impl Framed {
     }
 }
 
+/// Where one entity is at the time a report was sampled at
+/// ([`Report::time_s`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoseReport {
+    pub id: u64,
+    pub name: String,
+    /// Its local transform once its track and then its behaviors have run:
+    /// the format's own numbers, never rounded.
+    pub local: wt::WorldTransform,
+    /// Its origin in the world, through every parent as sampled.
+    pub origin: [f64; 3],
+}
+
+/// Where a camera stands and looks, by the extension's own `view_in` and
+/// `focus_distance_of`: the numbers its frame is measured from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraPose {
+    pub position: [f64; 3],
+    /// Unit vectors: down the lens, and the frame's up.
+    pub forward: [f64; 3],
+    pub up: [f64; 3],
+    /// To the focus entity when it is in the world, else the fixed distance,
+    /// else nothing.
+    pub focus_distance_m: Option<f64>,
+}
+
 /// What one camera sees.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShotReport {
@@ -277,6 +310,9 @@ pub struct ShotReport {
     /// The shapes whose boxes reach into the frame, the nearest first:
     /// foreground, then what is behind it.
     pub sees: Vec<Framed>,
+    /// Where the camera stands and looks. Reported, unrounded, when the
+    /// world was sampled at a time.
+    pub view: CameraPose,
 }
 
 /// The lint's whole answer for one world.
@@ -288,6 +324,11 @@ pub struct Report {
     pub entities: usize,
     /// Entities whose geometry is a mesh file: counted, not measured.
     pub unmeasured: usize,
+    /// The second the world was sampled at ([`lint_at`]). `None` is the
+    /// world as authored: no track and no behavior has run.
+    pub time_s: Option<f64>,
+    /// Every entity at that second, by id. Empty when no time was given.
+    pub poses: Vec<PoseReport>,
 }
 
 impl Report {
@@ -299,20 +340,33 @@ impl Report {
             .count()
     }
 
+    /// The report as JSON. Sampled at a time, it also says the time, where
+    /// every entity is (`poses`) and where each camera stands and looks; with
+    /// no time it is the report it has always been.
     pub fn to_json(&self) -> Value {
-        json!({
+        let timed = self.time_s.is_some();
+        let mut report = json!({
             "ok": self.warnings() == 0,
             "entities": self.entities,
             "unmeasured": self.unmeasured,
             "diagnostics": self.diagnostics.iter().map(Diagnostic::to_json).collect::<Vec<_>>(),
-            "shots": self.shots.iter().map(shot_json).collect::<Vec<_>>(),
-        })
+            "shots": self.shots.iter().map(|shot| shot_json(shot, timed)).collect::<Vec<_>>(),
+        });
+        if let Some(time_s) = self.time_s {
+            report["time_s"] = json!(time_s);
+            report["poses"] = self.poses.iter().map(pose_json).collect();
+        }
+        report
     }
 
-    /// The report as short lines: a line per camera, then a line per finding
-    /// with its hint under it.
+    /// The report as short lines: the second it was sampled at, when it was,
+    /// then a line per camera, then a line per finding with its hint under
+    /// it.
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if let Some(time_s) = self.time_s {
+            lines.push(format!("at {time_s} s"));
+        }
         for shot in &self.shots {
             lines.push(shot_line(shot));
         }
@@ -348,8 +402,8 @@ fn round(v: f64, places: i32) -> f64 {
     (v * k).round() / k
 }
 
-fn shot_json(shot: &ShotReport) -> Value {
-    json!({
+fn shot_json(shot: &ShotReport, timed: bool) -> Value {
+    let mut report = json!({
         "id": shot.id,
         "name": shot.name,
         "shot": shot.shot,
@@ -366,6 +420,30 @@ fn shot_json(shot: &ShotReport) -> Value {
             "rect": f.rect.map(|v| round(v, 2)),
             "distance": round(f.distance, 2),
         })).collect::<Vec<_>>(),
+    });
+    if timed {
+        // Never rounded: these are what a reopened package must give again.
+        report["position"] = json!(shot.view.position);
+        report["forward"] = json!(shot.view.forward);
+        report["up"] = json!(shot.view.up);
+        report["focus_distance_m"] = json!(shot.view.focus_distance_m);
+    }
+    report
+}
+
+/// A pose as the report gives it. The local transform is the format's `f32`s
+/// widened, which is what the origin beside it was composed from: `1.6`
+/// reads `1.600000023841858`, the number stored.
+fn pose_json(pose: &PoseReport) -> Value {
+    json!({
+        "id": pose.id,
+        "name": pose.name,
+        "local": {
+            "position": pose.local.position,
+            "rotation_degrees": pose.local.rotation_degrees,
+            "scale": pose.local.scale,
+        },
+        "origin": pose.origin,
     })
 }
 
@@ -744,13 +822,39 @@ struct Lens {
 /// Nothing nearer the lens than this is in the frame, in metres.
 const NEAR: f64 = 0.05;
 
+/// A camera's view with a level, always. The extension's `view_in` has none
+/// for a camera straight above or below its aim, or standing on it: its
+/// vectors there are not numbers. The app's camera takes those looks one
+/// way (Bevy's `looking_to`, the same as `presentation`'s facing): straight
+/// down with −X up, straight up with +X up, and on its aim down −Z with +Y
+/// up. So does the lint, so that what it reports is the picture.
+fn levelled(view: cinema::CameraView) -> cinema::CameraView {
+    let finite = |v: V3| v.iter().all(|c| c.is_finite());
+    if finite(view.forward) && finite(view.right) && finite(view.up) {
+        return view;
+    }
+    let (forward, right, up) = if !finite(view.forward) {
+        ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    } else if view.forward[1] < 0.0 {
+        (view.forward, [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0])
+    } else {
+        (view.forward, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0])
+    };
+    cinema::CameraView {
+        position: view.position,
+        forward,
+        right,
+        up,
+    }
+}
+
 impl Lens {
     fn of(
         entity: &wt::WorldEntity,
         camera: &cinema::CameraComponent,
         manifest: &wt::WorldManifest,
     ) -> Self {
-        let view = cinema::view_in(entity, camera, manifest);
+        let view = levelled(cinema::view_in(entity, camera, manifest));
         let frame = cinema::frame_of(camera);
         Self {
             position: view.position,
@@ -903,19 +1007,28 @@ fn metres(v: f64) -> String {
 // The lint
 // ---------------------------------------------------------------------------
 
-/// Lint a world: every rule in [`RULES`], and a report per camera.
+/// Lint a world as authored: every rule in [`RULES`], and a report per
+/// camera. No track and no behavior has run; [`lint_at`] is the world at a
+/// second.
 ///
 /// Instances of creations are expanded first, so a placed copy is measured
 /// like anything else; the manifest itself is not changed.
 pub fn lint(manifest: &wt::WorldManifest) -> Report {
-    let mut expanded;
-    let manifest = if manifest.has_instances() {
-        expanded = manifest.clone();
-        expanded.expand_instances();
-        &expanded
-    } else {
-        manifest
-    };
+    measure(&expanded(manifest))
+}
+
+/// The manifest with its creations' instances as the parts they stand for.
+fn expanded(manifest: &wt::WorldManifest) -> Cow<'_, wt::WorldManifest> {
+    if !manifest.has_instances() {
+        return Cow::Borrowed(manifest);
+    }
+    let mut expanded = manifest.clone();
+    expanded.expand_instances();
+    Cow::Owned(expanded)
+}
+
+/// The lint of a manifest whose instances are expanded already.
+fn measure(manifest: &wt::WorldManifest) -> Report {
     let world = place(manifest);
     let mut report = Report {
         entities: world.len(),
@@ -974,6 +1087,16 @@ pub fn lint(manifest: &wt::WorldManifest) -> Report {
                 .and_then(|reference| cinema::entity_of(reference, manifest))
                 .map(|entity| entity.name.as_str().to_string()),
             sees: camera.lens.sees(&world),
+            view: CameraPose {
+                position: camera.lens.position,
+                forward: camera.lens.forward,
+                up: camera.lens.up,
+                focus_distance_m: cinema::focus_distance_of(
+                    camera.placed.entity,
+                    &camera.component,
+                    manifest,
+                ),
+            },
         });
     }
     // The shot list's order, cameras that are not setups after it.
@@ -1004,9 +1127,65 @@ pub fn lint(manifest: &wt::WorldManifest) -> Report {
 /// [`lint`] for a world held as JSON: a manifest as `manifest.json` and the
 /// open app's API give it.
 pub fn lint_json(world: &Value) -> Result<Report, String> {
+    lint_json_at(world, None)
+}
+
+/// [`lint_at`] for a world held as JSON.
+pub fn lint_json_at(world: &Value, time_s: Option<f64>) -> Result<Report, String> {
     let manifest: wt::WorldManifest = serde_json::from_value(world.clone())
         .map_err(|e| format!("that is not a world manifest: {e}"))?;
-    Ok(lint(&manifest))
+    lint_at(&manifest, time_s)
+}
+
+/// What a time has to be, said the same wherever one is asked for.
+pub const TIME_RULE: &str = "time_s is a number of seconds, zero or more";
+
+/// A time an author sent: finite and not negative, or [`TIME_RULE`].
+pub fn checked_time(time_s: f64) -> Result<f64, String> {
+    if time_s.is_finite() && time_s >= 0.0 {
+        // A negative zero is zero.
+        Ok(time_s + 0.0)
+    } else {
+        Err(TIME_RULE.into())
+    }
+}
+
+/// Lint a world at `time_s` seconds: each entity's authored transform, then
+/// its track, then its behaviors ([`presentation::sample_at`]), and every
+/// rule and every frame measured over that. With no time it is [`lint`].
+///
+/// The report says the time, where every entity is ([`Report::poses`]) and
+/// where each camera stands and looks ([`ShotReport::view`]). It is the same
+/// arithmetic whether an app has the package open or nothing does, so a
+/// reopened package gives the same numbers.
+///
+/// An error is a time that is not one, or a track that does not read, with
+/// the entity it is on and the pointer to the field: never a quiet base
+/// pose.
+pub fn lint_at(manifest: &wt::WorldManifest, time_s: Option<f64>) -> Result<Report, String> {
+    let Some(time_s) = time_s else {
+        return Ok(lint(manifest));
+    };
+    let time_s = checked_time(time_s)?;
+    // Expanded first: a placed copy's parts have poses, and their own
+    // behaviors, like anything else.
+    let manifest = expanded(manifest);
+    let sampled = presentation::sample_at(&manifest, time_s)
+        .map_err(|error| presentation::explain(&manifest, &error))?;
+    let mut report = measure(&sampled);
+    report.time_s = Some(time_s);
+    report.poses = sampled
+        .entities
+        .iter()
+        .map(|entity| PoseReport {
+            id: entity.id.0,
+            name: entity.name.as_str().to_string(),
+            local: entity.transform.clone(),
+            origin: cinema::world_origin(entity, &sampled),
+        })
+        .collect();
+    report.poses.sort_by_key(|pose| pose.id);
+    Ok(report)
 }
 
 fn lint_camera(
@@ -1389,6 +1568,32 @@ pub fn carried_not_run(entity: &wt::WorldEntity) -> Vec<Diagnostic> {
                 }
             }
             _ => {}
+        }
+    }
+    // The extension's own schema has no other keys: a misspelt `track`
+    // commits, and the entity stands where it was authored at every second.
+    if let Some(block) = entity
+        .extra
+        .get(cinema::EXTENSION_NAME)
+        .and_then(Value::as_object)
+    {
+        for key in block
+            .keys()
+            .filter(|key| !CINEMATOGRAPHY_KEYS.contains(&key.as_str()))
+        {
+            let what = format!(
+                "{name}'s `{}` has `{key}`, which is not one of its keys",
+                cinema::EXTENSION_NAME
+            );
+            out.push(Diagnostic::new(
+                CARRIED_NOT_RUN,
+                &[name],
+                match nearest(key, &CINEMATOGRAPHY_KEYS) {
+                    Some(meant) => format!("{what} — did you mean `{meant}`? It is kept as written, and nothing reads it"),
+                    None => format!("{what}: it is kept as written, and nothing reads it"),
+                },
+                format!("`{}` holds {}", cinema::EXTENSION_NAME, CINEMATOGRAPHY_KEYS.join(", ")),
+            ));
         }
     }
     for key in entity.extra.keys().filter(|key| key.starts_with("ext-")) {
@@ -1942,6 +2147,501 @@ mod tests {
         let back = placed[1].world.inverse().unwrap();
         let p = back.apply(placed[1].world.apply([0.03, -0.02, 0.07]));
         assert!(length(sub(p, [0.03, -0.02, 0.07])) < 1e-9);
+    }
+
+    /// An actor keyed across a floor and round a half turn, its body and
+    /// head parented to it, and a dolly that tracks beside while it aims and
+    /// focuses on the head: the tracked-dolly scene
+    /// (`tests/tracked-dolly.json`) as one manifest.
+    fn tracked() -> wt::WorldManifest {
+        serde_json::from_value(json!({
+            "version": 3,
+            "meta": {"name": "tracked"},
+            "entities": [
+                {"id": 1, "name": "ground", "shape": {"Plane": {"x": 20.0, "z": 20.0}},
+                 "material": {"color": [0.25, 0.28, 0.32, 1.0]}},
+                {"id": 2, "name": "actor",
+                 "ext-cinematography": {"track": {
+                    "clip": {"start_s": 0, "end_s": 4}, "pre": "hold", "post": "hold",
+                    "channels": {
+                        "translation": [
+                            {"time_s": 0, "value": [0, 0, 0]},
+                            {"time_s": 2, "value": [2, 0, 0]},
+                            {"time_s": 4, "value": [4, 0, 0]}],
+                        "rotation": [
+                            {"time_s": 0, "value": [0, 0, 0]},
+                            {"time_s": 2, "value": [0, 90, 0]},
+                            {"time_s": 4, "value": [0, 180, 0]}]
+                    }}}},
+                {"id": 3, "name": "actor.body", "parent": 2,
+                 "transform": {"position": [0, 0.85, 0]},
+                 "shape": {"Capsule": {"radius": 0.25, "half_length": 0.6}}},
+                {"id": 4, "name": "actor.head", "parent": 2,
+                 "transform": {"position": [0, 1.6, 0]},
+                 "shape": {"Sphere": {"radius": 0.15}}},
+                {"id": 5, "name": "dolly", "transform": {"position": [-2, 2, 6]},
+                 "ext-cinematography": {
+                    "camera": {"focal_length_mm": 35, "aspect_ratio": 2.39, "aim": [0, 1.6, 0],
+                               "aim_entity": 4, "focus_distance_m": 6, "focus_entity": 4,
+                               "f_stop": 2.8},
+                    "shot": {"scene": "1", "order": 1, "in_s": 0, "out_s": 4, "size": "MS",
+                             "description": "Tracked dolly"},
+                    "track": {"clip": {"start_s": 0, "end_s": 4}, "channels": {"translation": [
+                        {"time_s": 0, "value": [-2, 2, 6]},
+                        {"time_s": 4, "value": [2, 2, 6]}]}}
+                 }}
+            ]
+        }))
+        .unwrap()
+    }
+
+    /// The format's conformance tolerance, for metres, degrees, scale and
+    /// unit vectors.
+    const TOLERANCE: f64 = 1e-6;
+
+    fn near(actual: [f64; 3], expected: [f64; 3], what: &str) {
+        for axis in 0..3 {
+            assert!(
+                (actual[axis] - expected[axis]).abs() <= TOLERANCE,
+                "{what}: {actual:?} is not {expected:?}"
+            );
+        }
+    }
+
+    fn pose<'a>(report: &'a Report, name: &str) -> &'a PoseReport {
+        report
+            .poses
+            .iter()
+            .find(|pose| pose.name == name)
+            .unwrap_or_else(|| panic!("no pose for {name}"))
+    }
+
+    #[test]
+    fn a_keyed_actor_and_its_dolly_are_where_their_keys_say_at_the_start_middle_and_end() {
+        let world = tracked();
+        // The head is always 2 m along X from the dolly, 0.4 m below it and
+        // 6 m ahead: √(4 + 0.16 + 36).
+        let focus = 40.16_f64.sqrt();
+        for (time, x, turn) in [(0.0, 0.0, 0.0), (2.0, 2.0, 90.0), (4.0, 4.0, 180.0)] {
+            let report = lint_at(&world, Some(time)).unwrap();
+            assert_eq!(report.time_s, Some(time));
+            assert_eq!(report.entities, 5);
+            assert_eq!(report.warnings(), 0, "at {time}: {:#?}", report.diagnostics);
+            // Every entity, in the order of its id.
+            let ids: Vec<u64> = report.poses.iter().map(|pose| pose.id).collect();
+            assert_eq!(ids, [1, 2, 3, 4, 5]);
+
+            let actor = pose(&report, "actor");
+            near(
+                actor.local.position.map(f64::from),
+                [x, 0.0, 0.0],
+                "actor position",
+            );
+            near(
+                actor.local.rotation_degrees.map(f64::from),
+                [0.0, turn, 0.0],
+                "actor rotation",
+            );
+            near(actor.local.scale.map(f64::from), [1.0; 3], "actor scale");
+            near(actor.origin, [x, 0.0, 0.0], "actor origin");
+            // Children keep their own local transform and ride the parent.
+            let head = pose(&report, "actor.head");
+            near(
+                head.local.position.map(f64::from),
+                [0.0, 1.6, 0.0],
+                "head local",
+            );
+            near(head.origin, [x, 1.6, 0.0], "head origin");
+            near(
+                pose(&report, "actor.body").origin,
+                [x, 0.85, 0.0],
+                "body origin",
+            );
+            near(
+                pose(&report, "dolly").origin,
+                [x - 2.0, 2.0, 6.0],
+                "dolly origin",
+            );
+
+            let [shot] = &report.shots[..] else {
+                panic!("one camera: {:?}", report.shots)
+            };
+            assert_eq!(shot.aims_at.as_deref(), Some("actor.head"));
+            near(shot.view.position, [x - 2.0, 2.0, 6.0], "the lens");
+            near(
+                shot.view.forward,
+                [2.0 / focus, -0.4 / focus, -6.0 / focus],
+                "forward",
+            );
+            // At right angles to the look, leaning with it, and level
+            // across: the frame's up with the world's +Y.
+            let up = shot.view.up;
+            assert!(dot(up, shot.view.forward).abs() <= TOLERANCE, "{up:?}");
+            assert!((length(up) - 1.0).abs() <= TOLERANCE, "{up:?}");
+            assert!(up[1] > 0.99, "{up:?}");
+            let distance = shot
+                .view
+                .focus_distance_m
+                .expect("a focus entity in the world");
+            assert!((distance - focus).abs() <= TOLERANCE, "{distance}");
+            // The head is what the frame is centred on, all the way along:
+            // the look runs through its origin, so its box is round the
+            // frame's centre (a box in perspective is not centred on it).
+            let to_head = sub(head.origin, shot.view.position);
+            near(
+                scaled(to_head, 1.0 / length(to_head)),
+                shot.view.forward,
+                "the look runs through the head",
+            );
+            let framed = shot
+                .sees
+                .iter()
+                .find(|seen| seen.name == "actor.head")
+                .expect("the head is in frame");
+            let [x0, y0, x1, y1] = framed.rect;
+            assert!(x0 < 0.0 && 0.0 < x1 && y0 < 0.0 && 0.0 < y1, "{framed:?}");
+            assert!(
+                framed.centre[0].abs() < 0.01 && framed.centre[1].abs() < 0.01,
+                "at {time}: {:?}",
+                framed.centre
+            );
+        }
+    }
+
+    #[test]
+    fn the_poses_come_in_id_order_whatever_order_the_document_lists_them_in() {
+        // A head writes an entity after its parent, so a re-parented one
+        // comes late: here the dolly first, the ground last.
+        let mut world = tracked();
+        let order = [5, 2, 4, 3, 1];
+        world
+            .entities
+            .sort_by_key(|entity| order.iter().position(|&id| id == entity.id.0));
+        let listed: Vec<u64> = world.entities.iter().map(|entity| entity.id.0).collect();
+        assert_eq!(listed, order);
+        let report = lint_at(&world, Some(2.0)).unwrap();
+        let ids: Vec<u64> = report.poses.iter().map(|pose| pose.id).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5]);
+        // And each pose is its own entity's, not the one at its place.
+        near(pose(&report, "dolly").origin, [0.0, 2.0, 6.0], "dolly");
+        assert_eq!(report.poses[4].name, "dolly");
+    }
+
+    /// A crate on the ground, a camera straight above it, one straight
+    /// below a lamp, and one standing on its own aim.
+    fn overhead() -> wt::WorldManifest {
+        serde_json::from_value(json!({
+            "version": 3,
+            "meta": {"name": "overhead"},
+            "entities": [
+                {"id": 1, "name": "crate", "shape": {"Cuboid": {"x": 1.0, "y": 1.0, "z": 1.0}}},
+                {"id": 2, "name": "lamp", "transform": {"position": [0, 8, 0]},
+                 "shape": {"Sphere": {"radius": 0.3}}},
+                {"id": 3, "name": "top", "transform": {"position": [0, 6, 0]},
+                 "ext-cinematography": {"camera": {"aim_entity": 1, "aim": [0, 0, 0]},
+                                        "shot": {"order": 1}}},
+                {"id": 4, "name": "worm", "transform": {"position": [0, 4, 0]},
+                 "ext-cinematography": {"camera": {"aim_entity": 2}}},
+                {"id": 5, "name": "on", "transform": {"position": [0, 0, 5]},
+                 "ext-cinematography": {"camera": {"aim": [0, 0, 5]}}}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_camera_with_no_level_right_reports_the_look_the_app_draws() {
+        for time in [None, Some(1.0)] {
+            let report = lint_at(&overhead(), time).unwrap();
+            let shot = |name: &str| {
+                report
+                    .shots
+                    .iter()
+                    .find(|shot| shot.name == name)
+                    .unwrap_or_else(|| panic!("no {name}"))
+            };
+            // Straight down at the crate: −X up, and the crate in the frame.
+            let top = shot("top");
+            assert_eq!(top.view.forward, [0.0, -1.0, 0.0], "{time:?}");
+            assert_eq!(top.view.up, [-1.0, 0.0, 0.0], "{time:?}");
+            assert!(
+                top.sees.iter().any(|framed| framed.name == "crate"),
+                "{time:?}: {:?}",
+                top.sees
+            );
+            // Straight up at the lamp: +X up.
+            let worm = shot("worm");
+            assert_eq!(worm.view.forward, [0.0, 1.0, 0.0], "{time:?}");
+            assert_eq!(worm.view.up, [1.0, 0.0, 0.0], "{time:?}");
+            assert!(worm.sees.iter().any(|framed| framed.name == "lamp"));
+            // On its own aim: down −Z, +Y up.
+            let on = shot("on");
+            assert_eq!(on.view.forward, [0.0, 0.0, -1.0], "{time:?}");
+            assert_eq!(on.view.up, [0.0, 1.0, 0.0], "{time:?}");
+            // Numbers, every one, in the report an agent reads (a timed one
+            // gives each view; an untimed one gives none).
+            let json = report.to_json();
+            for shot in json["shots"].as_array().unwrap() {
+                for field in ["position", "forward", "up"] {
+                    match shot[field].as_array() {
+                        Some(numbers) => {
+                            assert!(numbers.iter().all(Value::is_f64), "{field}: {shot}")
+                        }
+                        None => assert!(time.is_none(), "{field}: {shot}"),
+                    }
+                }
+            }
+            // The overhead camera frames what is under it: no false alarm.
+            assert!(
+                !report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == EMPTY_FRAME && d.entities.iter().any(|e| e == "top")),
+                "{time:?}: {:?}",
+                report.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn a_timed_report_says_the_time_the_poses_and_each_view_unrounded() {
+        let world = tracked();
+        // In lines, the second comes first; without one, nothing says one.
+        let timed = lint_at(&world, Some(2.5)).unwrap();
+        let lines = timed.lines();
+        assert_eq!(lines[0], "at 2.5 s");
+        let rest = Report {
+            time_s: None,
+            ..timed.clone()
+        };
+        assert_eq!(lines[1..], rest.lines()[..]);
+        let untimed = lint_at(&world, None).unwrap().lines();
+        assert!(
+            !untimed.iter().any(|line| line.starts_with("at ")),
+            "{untimed:?}"
+        );
+
+        let report = lint_at(&world, Some(2.0)).unwrap().to_json();
+        assert_eq!(report["time_s"], 2.0);
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["entities"], 5);
+        let poses = report["poses"].as_array().unwrap();
+        assert_eq!(poses.len(), 5);
+        assert_eq!(poses[1]["id"], 2);
+        assert_eq!(poses[1]["name"], "actor");
+        assert_eq!(
+            poses[1]["local"],
+            json!({
+                "position": [2.0, 0.0, 0.0],
+                "rotation_degrees": [0.0, 90.0, 0.0],
+                "scale": [1.0, 1.0, 1.0],
+            })
+        );
+        assert_eq!(poses[1]["origin"], json!([2.0, 0.0, 0.0]));
+        // Not rounded to a number of places: 1.6 as the format's f32 holds it.
+        assert_eq!(poses[3]["origin"][1], f64::from(1.6_f32));
+        let shot = &report["shots"][0];
+        assert_eq!(shot["name"], "dolly");
+        assert_eq!(shot["aims_at"], "actor.head");
+        assert_eq!(shot["position"], json!([0.0, 2.0, 6.0]));
+        for field in ["forward", "up"] {
+            assert_eq!(shot[field].as_array().map(Vec::len), Some(3), "{field}");
+        }
+        let focus = shot["focus_distance_m"].as_f64().unwrap();
+        assert!((focus - 40.16_f64.sqrt()).abs() <= TOLERANCE, "{focus}");
+        // What the report has always held is still there.
+        for field in [
+            "focal_length_mm",
+            "hfov_degrees",
+            "vfov_degrees",
+            "aspect",
+            "sees",
+            "shot",
+        ] {
+            assert!(shot.get(field).is_some(), "{field}");
+        }
+
+        // A camera that focuses on nothing has no distance, and says so.
+        let mut unfocused = world.clone();
+        unfocused.entities[4].extra.insert(
+            cinema::EXTENSION_NAME.to_string(),
+            json!({"camera": {"aim": [0, 1.6, 0]}}),
+        );
+        let report = lint_at(&unfocused, Some(0.0)).unwrap().to_json();
+        assert!(report["shots"][0]["focus_distance_m"].is_null());
+    }
+
+    #[test]
+    fn without_a_time_the_report_is_the_one_it_always_was() {
+        let world = tracked();
+        let report = lint_at(&world, None).unwrap();
+        assert_eq!(report, lint(&world));
+        assert_eq!(report.time_s, None);
+        assert!(report.poses.is_empty());
+        let json = report.to_json();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["diagnostics", "entities", "ok", "shots", "unmeasured"]
+        );
+        for field in ["position", "forward", "up", "focus_distance_m"] {
+            assert!(json["shots"][0].get(field).is_none(), "{field}");
+        }
+        // As authored is not "at zero": no track has run, so the dolly is
+        // where its transform puts it even when its first key is elsewhere.
+        let mut elsewhere = world;
+        elsewhere.entities[4].transform.position = [9.0, 2.0, 6.0];
+        assert_eq!(
+            lint(&elsewhere).shots[0].view.position,
+            [9.0, 2.0, 6.0],
+            "authored"
+        );
+        assert_eq!(
+            lint_at(&elsewhere, Some(0.0)).unwrap().shots[0]
+                .view
+                .position,
+            [-2.0, 2.0, 6.0],
+            "keyed"
+        );
+    }
+
+    #[test]
+    fn a_time_that_is_not_one_and_a_track_that_does_not_read_are_refused() {
+        let world = tracked();
+        for time in [-1.0, -0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                lint_at(&world, Some(time)).unwrap_err(),
+                TIME_RULE,
+                "{time}"
+            );
+        }
+        // Zero is a time, and so is a negative zero.
+        assert_eq!(lint_at(&world, Some(-0.0)).unwrap().time_s, Some(0.0));
+
+        // Two keys at one time: the error names the entity and the field,
+        // and there is no report from the base pose instead.
+        let mut broken = world;
+        broken.entities[1].extra.insert(
+            cinema::EXTENSION_NAME.to_string(),
+            json!({"track": {"channels": {"translation": [
+                {"time_s": 0, "value": [99, 0, 0]}, {"time_s": 0, "value": [100, 0, 0]}]}}}),
+        );
+        let error = lint_at(&broken, Some(2.0)).unwrap_err();
+        assert!(error.starts_with("entity \"actor\" (#2): "), "{error}");
+        assert!(
+            error.contains("/ext-cinematography/track/channels/translation/1/time_s"),
+            "{error}"
+        );
+        // The lint of the world as authored does not read tracks, and says
+        // what it always did.
+        assert_eq!(lint(&broken).warnings(), 0);
+    }
+
+    #[test]
+    fn every_rule_is_checked_where_things_are_at_that_second() {
+        // A figure that walks behind a wall: the camera that aims at it sees
+        // it at the start, and at the end the wall is in the way.
+        let mut walker = entity(
+            1,
+            "KAI",
+            wt::Shape::Capsule {
+                radius: 0.2,
+                half_length: 0.65,
+            },
+            [-2.0, 0.85, 0.0],
+        );
+        walker.extra.insert(
+            cinema::EXTENSION_NAME.to_string(),
+            json!({"track": {"channels": {"translation": [
+                {"time_s": 0, "value": [-2, 0.85, 0]}, {"time_s": 4, "value": [2, 0.85, 0]}]}}}),
+        );
+        let world = world(vec![
+            walker,
+            cuboid(2, "floor", [10.0, 0.1, 10.0], [0.0, -0.05, 0.0]),
+            cuboid(3, "wall", [2.0, 3.0, 0.2], [2.0, 1.5, 2.0]),
+            camera(4, "1A", [2.0, 1.2, 6.0], json!({"aim_entity": 1}), None),
+        ]);
+        let start = lint_at(&world, Some(0.0)).unwrap();
+        assert_eq!(
+            codes(&start),
+            Vec::<&str>::new(),
+            "{:#?}",
+            start.diagnostics
+        );
+        let end = lint_at(&world, Some(4.0)).unwrap();
+        assert_eq!(codes(&end), [SUBJECT_HIDDEN], "{:#?}", end.diagnostics);
+        // And a behavior moves what the frame is measured from, as a track
+        // does: a quarter of an orbit about the origin at radius 6 starts on
+        // +X and has come round to −Z.
+        let mut orbiting = world.clone();
+        orbiting.entities[3].behaviors = vec![wt::BehaviorDef::Orbit {
+            center: None,
+            center_point: Some([0.0, 1.2, 0.0]),
+            radius: 6.0,
+            speed: 90.0,
+            axis: [0.0, 1.0, 0.0],
+            phase: 0.0,
+            tilt: 0.0,
+        }];
+        let report = lint_at(&orbiting, Some(1.0)).unwrap();
+        near(report.shots[0].view.position, [0.0, 1.2, -6.0], "the lens");
+        near(pose(&report, "1A").origin, [0.0, 1.2, -6.0], "its pose");
+    }
+
+    #[test]
+    fn a_placed_copys_parts_have_poses_and_ride_their_instance() {
+        // A lamp post defined once, placed once, and the placement keyed
+        // along X: the parts are entities of the sampled world, each where
+        // the instance carries it.
+        let world: wt::WorldManifest = serde_json::from_value(json!({
+            "version": 3,
+            "meta": {"name": "placed"},
+            "next_entity_id": 10,
+            "creations": [{"id": 1, "name": "lamp_post", "bbox_half": [0.2, 1.5, 0.2], "parts": [
+                {"id": 1, "name": "post", "transform": {"position": [0, 1.5, 0]},
+                 "shape": {"Cylinder": {"radius": 0.05, "height": 3.0}}},
+                {"id": 2, "name": "lamp", "parent": 1, "transform": {"position": [0, 1.5, 0]},
+                 "shape": {"Sphere": {"radius": 0.2}},
+                 "behaviors": [{"Bob": {"amplitude": 0.5, "frequency": 0.25}}]}
+            ]}],
+            "entities": [
+                {"id": 3, "name": "street-lamp", "instance_of": {"creation": 1},
+                 "ext-cinematography": {"track": {"channels": {"translation": [
+                    {"time_s": 0, "value": [0, 0, 0]}, {"time_s": 2, "value": [6, 0, 0]}]}}}}
+            ]
+        }))
+        .unwrap();
+        let report = lint_at(&world, Some(1.0)).unwrap();
+        assert_eq!(report.entities, 3, "the placement and its two parts");
+        let names: Vec<&str> = report.poses.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["street-lamp", "street-lamp/post", "street-lamp/lamp"]
+        );
+        near(
+            pose(&report, "street-lamp").origin,
+            [3.0, 0.0, 0.0],
+            "placement",
+        );
+        near(
+            pose(&report, "street-lamp/post").origin,
+            [3.0, 1.5, 0.0],
+            "post",
+        );
+        // The lamp's own bob runs too: a quarter period is its crest.
+        near(
+            pose(&report, "street-lamp/lamp").origin,
+            [3.0, 3.5, 0.0],
+            "lamp",
+        );
+        // The world that was asked about is not the expanded one.
+        assert_eq!(world.entities.len(), 1);
     }
 
     #[test]

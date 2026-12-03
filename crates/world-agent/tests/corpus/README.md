@@ -38,9 +38,9 @@ One JSON file:
 
 ## Where cases come from
 
-- `seed/` — written for the corpus on 2026-11-13, from the mistakes the
-  package guide warns of and the shapes other tools give the same data. They
-  were not taken from a session.
+- `seed/` — written for the corpus on 2026-11-13 and since, from the
+  mistakes the package guide warns of and the shapes other tools give the
+  same data. They were not taken from a session.
 - `captured/` — sent by an agent to a live world. Empty until someone adds
   one: the authority has kept refused batches only since the change that
   added this corpus.

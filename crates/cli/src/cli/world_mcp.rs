@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use async_trait::async_trait;
 use localgpt_world_agent::agent_env::Endpoint;
+use localgpt_world_agent::lint;
 use localgpt_world_agent::mcp::Tool;
 use localgpt_world_agent::mcp::{ToolOutput, ToolSchema, run_mcp_stdio_server};
 use serde_json::{Value, json};
@@ -46,9 +47,17 @@ pub async fn run(dir: Option<PathBuf>) -> Result<()> {
 
     #[cfg(feature = "audio")]
     let audio = audio_tools(&dir);
-    let api = Api::new(endpoint, dir);
     #[allow(unused_mut)] // without `audio`, nothing is added
-    let mut tools: Vec<Box<dyn Tool>> = vec![
+    let mut tools = tools(Api::new(endpoint, dir));
+    #[cfg(feature = "audio")]
+    tools.extend(audio);
+    run_mcp_stdio_server(tools, "localgpt-world").await
+}
+
+/// The world's own tools, each one call to the open app (or, for the
+/// reading ones, to the package): what the shim serves and its tests check.
+fn tools(api: Api) -> Vec<Box<dyn Tool>> {
+    vec![
         Box::new(SubmitTool(api.clone())),
         Box::new(UndoTool(api.clone())),
         Box::new(LogTool(api.clone())),
@@ -60,10 +69,7 @@ pub async fn run(dir: Option<PathBuf>) -> Result<()> {
         Box::new(SelectionTool(api.clone())),
         Box::new(FindTool(api.clone())),
         Box::new(LinkTool(api)),
-    ];
-    #[cfg(feature = "audio")]
-    tools.extend(audio);
-    run_mcp_stdio_server(tools, "localgpt-world").await
+    ]
 }
 
 /// The tools of the audio models installed on this machine (`localgpt audio
@@ -146,6 +152,38 @@ fn arguments(arguments: &str) -> Result<Value> {
     Ok(if args.is_null() { json!({}) } else { args })
 }
 
+/// The optional `time_s`: a number of seconds, zero or more, when sent. A
+/// `null` is not sent, as a client that fills every optional field sends it.
+fn optional_time(args: &Value) -> Result<Option<f64>> {
+    match args.get("time_s") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let time_s = value
+                .as_f64()
+                .ok_or_else(|| anyhow::anyhow!("{}", lint::TIME_RULE))?;
+            super::world::checked_time(Some(time_s))
+        }
+    }
+}
+
+/// The optional `camera`, when sent (`null` is not sent): a string, which
+/// [`find::referenced`](localgpt_world_agent::find::referenced) reads. A
+/// JSON number is refused with both of a string's forms, never dropped.
+fn optional_camera(args: &Value) -> Result<Option<&str>> {
+    match args.get("camera") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(camera)) => Ok(Some(camera)),
+        Some(_) => Err(anyhow::anyhow!(
+            "camera is a string: an entity's name, or its id as \"#5\"; a bare number such as \
+             \"5\" that is no entity's name is read as an id"
+        )),
+    }
+}
+
+/// How the `camera` argument names an entity, in the words of the CLI's
+/// `--camera` and the package guide.
+const CAMERA: &str = "its name, or its id as `#5` (quote it in a shell: `'#5'`); a bare number that is no entity's name is read as an id";
+
 /// The `at` every reading tool takes.
 const AT: &str = "The entry to read: an id (from world_tips or world_log), `current` for what the window shows, or `base`.";
 
@@ -161,10 +199,14 @@ impl Tool for ScreenshotTool {
         ToolSchema {
             name: "world_screenshot".to_string(),
             description:
-                "Take a screenshot of the open world: the person's view, now. Returns the \
-                 PNG's path and which entry it shows; with `inline`, the picture itself as well. \
-                 Use it to see what an edit actually did — after world_lint, which says in numbers \
-                 what a picture leaves you to judge."
+                "Take a screenshot of the open world: the person's view, now. With `time_s`, \
+                 `camera` or both, the world at that second (the playhead's, when only `camera` is \
+                 given) through that camera, or from where the person's camera stands when no \
+                 camera is given; the playhead, the shot on screen and the person's camera are \
+                 left where they were. Returns the PNG's path and which entry it shows, and for a \
+                 sampled view its `time_s` and `camera` (`{id, name}`, or null for the person's \
+                 view); with `inline`, the picture itself as well. Use it after world_lint, which \
+                 says in numbers what a picture leaves you to judge."
                     .to_string(),
             parameters: json!({
                 "type": "object",
@@ -172,14 +214,30 @@ impl Tool for ScreenshotTool {
                     "inline": {
                         "type": "boolean",
                         "description": "Also return the picture itself, as image content. For an agent that cannot read the path, or to save the second call."
-                    }
+                    },
+                    "time_s": {"type": "number", "minimum": 0, "description": "The second to draw, zero or more. Alone, it is drawn from where the person's camera stands."},
+                    "camera": {"type": "string", "description": format!("The camera entity to look through: {CAMERA}. Its parents, aim and focus are taken at the same second. Alone, at the playhead's second.")}
                 }
             }),
         }
     }
 
-    async fn execute(&self, _arguments: &str) -> Result<String> {
-        self.0.call(reqwest::Method::GET, "/screenshot", None).await
+    async fn execute(&self, arguments: &str) -> Result<String> {
+        let args = self::arguments(arguments)?;
+        // Refused here, before the app is asked anything.
+        let query = super::world::screenshot_query(optional_time(&args)?, optional_camera(&args)?)?;
+        let query: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let reply = self
+            .0
+            .call_with(reqwest::Method::GET, "/screenshot", &query, None)
+            .await?;
+        // Before `call` attaches any picture: one of the person's view now
+        // is not the moment asked for.
+        let read = serde_json::from_str::<Value>(&reply).unwrap_or(Value::Null);
+        if super::world::took_its_own_view(&query, &read) {
+            anyhow::bail!("{}", super::world::OWN_VIEW);
+        }
+        Ok(reply)
     }
 
     async fn call(&self, arguments: &str) -> Result<ToolOutput> {
@@ -217,7 +275,8 @@ impl Tool for LintTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "at": {"type": "string", "description": format!("{AT} Leave it out for the head.")}
+                    "at": {"type": "string", "description": format!("{AT} Leave it out for the head.")},
+                    "time_s": {"type": "number", "minimum": 0, "description": "Lint the world at this second, zero or more, once each entity's track and then its behaviors have run. Adds `time_s`, every entity's pose (`poses`: its local transform and its origin in the world) and each camera's `position`, `forward`, `up` and `focus_distance_m`."}
                 }
             }),
         }
@@ -229,7 +288,8 @@ impl Tool for LintTool {
 
     async fn execute(&self, arguments: &str) -> Result<String> {
         let args = self::arguments(arguments)?;
-        let report = super::world::lint_report(self.0.dir(), args["at"].as_str()).await?;
+        let time_s = optional_time(&args)?;
+        let report = super::world::lint_report(self.0.dir(), args["at"].as_str(), time_s).await?;
         Ok(report.to_json().to_string())
     }
 }
@@ -258,7 +318,7 @@ impl Tool for FindTool {
                 "type": "object",
                 "properties": {
                     "phrase": {"type": "string", "description": "The words the person used for the thing."},
-                    "camera": {"type": "string", "description": "Read sides and distance through this camera entity (a shot's name, or `#id`) instead of the person's view."},
+                    "camera": {"type": "string", "description": format!("Read sides and distance through this camera entity instead of the person's view: {CAMERA}. The answer's `view` names the entity and its id.")},
                     "at": {"type": "string", "description": format!("{AT} Leave it out for what the window shows.")}
                 },
                 "required": ["phrase"]
@@ -279,7 +339,7 @@ impl Tool for FindTool {
         let found = super::world::found(
             self.0.dir(),
             phrase,
-            args["camera"].as_str(),
+            optional_camera(&args)?,
             args["at"].as_str(),
         )
         .await?;
@@ -495,19 +555,7 @@ mod tests {
 
     #[test]
     fn every_tool_is_named_and_described_for_an_agent_that_has_not_been_told_about_worlds() {
-        let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(SubmitTool(api())),
-            Box::new(UndoTool(api())),
-            Box::new(LogTool(api())),
-            Box::new(TipsTool(api())),
-            Box::new(GotoTool(api())),
-            Box::new(VerifyTool(api())),
-            Box::new(LintTool(api())),
-            Box::new(ScreenshotTool(api())),
-            Box::new(SelectionTool(api())),
-            Box::new(FindTool(api())),
-            Box::new(LinkTool(api())),
-        ];
+        let tools = tools(api());
         let mut names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         names.sort_unstable();
         assert_eq!(
@@ -554,10 +602,15 @@ mod tests {
     }
 
     /// The app's `/screenshot` answers with the picture's path; asked for
-    /// `inline`, the tool hands back the picture too. Asked the way a
-    /// client asks, against something that answers as the app does.
+    /// `inline`, the tool hands back the picture too. Asked for a moment and
+    /// a camera, it sends the app exactly those and hands back the app's
+    /// reply as it came; arguments that are not a time or a camera are
+    /// refused before the app is asked, and the app's own refusal is an
+    /// error with no picture. Asked the way a client asks, against something
+    /// that answers as the app does.
     #[tokio::test]
-    async fn a_screenshot_asked_for_inline_comes_back_as_a_picture() {
+    async fn a_screenshot_sends_the_moment_and_camera_and_hands_back_the_apps_reply() {
+        use localgpt_world_agent::mcp::tool_result;
         use std::io::{BufRead as _, BufReader, Write as _};
 
         let dir = tempfile::tempdir().unwrap();
@@ -565,22 +618,48 @@ mod tests {
         std::fs::write(&png, b"\x89PNG not really").unwrap();
         let reply =
             json!({"path": png, "revision": 3, "tip": "sha256:aa", "at_head": true}).to_string();
+        let sampled = json!({"path": png, "revision": 2, "tip": "sha256:bb", "at_head": true,
+                             "time_s": 2.0, "camera": {"id": 5, "name": "dolly"}})
+        .to_string();
+        let refusal = json!({"error": "no camera entity 'ghost'"}).to_string();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let said = reply.clone();
+        let (plain_reply, sampled_reply, refused_reply) =
+            (reply.clone(), sampled.clone(), refusal.clone());
+        let (requests, asked) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    continue;
+                }
+                // The rest of the head, to its blank line: a GET has no body.
                 let mut line = String::new();
-                // The request's head, to its blank line: a GET has no body.
                 while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
                     line.clear();
                 }
+                let target = first
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                let (status, said) = if target.contains("camera=ghost") {
+                    ("404 Not Found", &refused_reply)
+                } else if target.contains("camera=older") {
+                    // As an app that takes no moment or camera answers.
+                    ("200 OK", &plain_reply)
+                } else if target.contains('?') {
+                    ("200 OK", &sampled_reply)
+                } else {
+                    ("200 OK", &plain_reply)
+                };
+                let _ = requests.send(target);
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
                     said.len()
                 );
             }
@@ -593,20 +672,190 @@ mod tests {
             },
             dir.path().to_path_buf(),
         ));
-        use localgpt_world_agent::mcp::tool_result;
+
+        // What reached the app, in order: the fake answers only after it
+        // has said what it was asked, so a call that returned has been heard.
+        let next = || {
+            asked
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the app was asked")
+        };
 
         let plain = tool_result(&tool, &json!({})).await;
+        assert_eq!(plain.get("isError"), None, "{plain}");
         let content = plain["content"].as_array().unwrap();
         assert_eq!(content.len(), 1, "unasked, the app's reply alone: {plain}");
         assert_eq!(content[0]["text"], reply);
+        assert_eq!(next(), "/screenshot");
 
         let inline = tool_result(&tool, &json!({"inline": true})).await;
+        assert_eq!(inline.get("isError"), None, "{inline}");
         let content = inline["content"].as_array().unwrap();
         assert_eq!(content.len(), 2, "the reply, then the picture: {inline}");
         assert_eq!(content[0]["text"], reply);
         assert_eq!(content[1]["type"], "image");
         assert_eq!(content[1]["mimeType"], "image/png");
         assert_eq!(content[1]["data"], "iVBORyBub3QgcmVhbGx5");
+        assert_eq!(next(), "/screenshot");
+
+        // A moment through a camera: exactly those are asked for, and the
+        // app's reply (its time and camera with it) comes back whole.
+        let selected = tool_result(
+            &tool,
+            &json!({"camera": "dolly", "time_s": 2.0, "inline": true}),
+        )
+        .await;
+        assert_eq!(selected.get("isError"), None, "{selected}");
+        let content = selected["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "{selected}");
+        assert_eq!(content[0]["text"], sampled);
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(next(), "/screenshot?time_s=2&camera=dolly");
+        for (args, target) in [
+            (json!({"camera": "#5"}), "/screenshot?camera=%235"),
+            (json!({"time_s": 0}), "/screenshot?time_s=0"),
+            // A client that fills every field sends null for one not given.
+            (json!({"time_s": null, "camera": null}), "/screenshot"),
+            (
+                json!({"time_s": 1.5, "camera": null}),
+                "/screenshot?time_s=1.5",
+            ),
+        ] {
+            let said = tool_result(&tool, &args).await;
+            assert_eq!(said.get("isError"), None, "{args}: {said}");
+            assert_eq!(next(), target, "{args}");
+        }
+
+        // Not a time, not a camera: refused here, the app never asked.
+        for bad in [
+            json!({"time_s": -1}),
+            json!({"time_s": "2"}),
+            json!({"camera": 5}),
+            json!({"camera": ""}),
+            json!({"time_s": 2, "at": "head"}),
+        ] {
+            let refused = tool_result(&tool, &bad).await;
+            assert_eq!(refused["isError"], true, "{bad}: {refused}");
+        }
+        let refused = tool_result(&tool, &json!({"time_s": -0.5})).await;
+        assert_eq!(
+            refused["content"][0]["text"],
+            format!("Error: {}", lint::TIME_RULE)
+        );
+        assert_eq!(asked.try_iter().count(), 0, "nothing reached the app");
+
+        // The app's refusal: an error, its reason verbatim, no picture.
+        let refused = tool_result(&tool, &json!({"camera": "ghost", "inline": true})).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        let content = refused["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "{refused}");
+        assert_eq!(content[0]["text"], format!("Error: {refusal}"));
+        assert_eq!(next(), "/screenshot?camera=ghost");
+
+        // An app older than the moment and the camera draws the person's
+        // view now and says nothing of either: an error, and no picture.
+        let older = tool_result(&tool, &json!({"camera": "older", "inline": true})).await;
+        assert_eq!(older["isError"], true, "{older}");
+        let content = older["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "{older}");
+        assert_eq!(
+            content[0]["text"],
+            format!("Error: {}", super::super::world::OWN_VIEW)
+        );
+        assert_eq!(next(), "/screenshot?camera=older");
+    }
+
+    /// `world_find` reads `camera` as `world_screenshot` does: a string
+    /// naming the entity, and a JSON number refused with both forms shown,
+    /// never dropped for the person's view.
+    #[tokio::test]
+    async fn find_takes_a_camera_as_the_screenshot_does() {
+        use localgpt_world_agent::mcp::tool_result;
+
+        let tool = FindTool(api());
+        let refused = tool_result(&tool, &json!({"phrase": "the chair", "camera": 5})).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        let said = refused["content"][0]["text"].as_str().unwrap();
+        assert!(said.contains("\"#5\"") && said.contains("\"5\""), "{said}");
+        let schema = tool.schema().parameters;
+        let screenshot = ScreenshotTool(api()).schema().parameters;
+        for described in [
+            &schema["properties"]["camera"]["description"],
+            &screenshot["properties"]["camera"]["description"],
+        ] {
+            assert!(described.as_str().unwrap().contains(CAMERA), "{described}");
+        }
+    }
+
+    /// `world_lint` with `time_s` is the command's timed report, read from
+    /// the package: no app has to answer for it.
+    #[tokio::test]
+    async fn a_timed_lint_over_mcp_is_the_commands_report() {
+        use localgpt_world_agent::headless::{self, Command};
+        use localgpt_world_agent::mcp::tool_result;
+
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path().join("keyed.world");
+        std::fs::create_dir_all(&world).unwrap();
+        headless::run(&world, Command::Init { git: false }).unwrap();
+        let scene: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../world-agent/tests/tracked-dolly.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for batch in ["stage", "keys"] {
+            headless::run(
+                &world,
+                Command::Submit {
+                    batch: json!({"ops": scene[batch]["ops"]}),
+                    author: "test".into(),
+                    message: None,
+                    at: None,
+                },
+            )
+            .unwrap();
+        }
+        let tool = LintTool(Api::new(
+            Endpoint {
+                url: "http://127.0.0.1:9/".into(),
+                token: "t".into(),
+                pid: None,
+            },
+            world.clone(),
+        ));
+        let said = tool_result(&tool, &json!({"time_s": 2})).await;
+        assert_eq!(said.get("isError"), None, "{said}");
+        let text = said["content"][0]["text"].as_str().unwrap();
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(world.join(localgpt_world_agent::live::MANIFEST)).unwrap(),
+        )
+        .unwrap();
+        // Text against text: read back, a float can land an ulp away.
+        let expected = lint::lint_json_at(&manifest, Some(2.0)).unwrap().to_json();
+        assert_eq!(text, expected.to_string());
+        let report: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(report["time_s"], 2.0);
+        assert_eq!(report["poses"].as_array().map(Vec::len), Some(5));
+
+        for bad in [json!({"time_s": -2}), json!({"time_s": "2"})] {
+            let refused = tool_result(&tool, &bad).await;
+            assert_eq!(refused["isError"], true, "{bad}: {refused}");
+        }
+        // With an entry beside the time: the same world, the same report.
+        let at_head = tool_result(&tool, &json!({"at": "head", "time_s": 2})).await;
+        assert_eq!(at_head.get("isError"), None, "{at_head}");
+        assert_eq!(at_head["content"][0]["text"], text);
+        let unset = tool_result(&tool, &json!({"time_s": null})).await;
+        assert_eq!(unset.get("isError"), None, "{unset}");
+        // Without one, the report as it always was.
+        let said = tool_result(&tool, &json!({})).await;
+        let report: Value =
+            serde_json::from_str(said["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(report.get("time_s"), None);
+        assert_eq!(report.get("poses"), None);
     }
 
     #[tokio::test]

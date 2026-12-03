@@ -1,0 +1,48 @@
+{
+  "what": "`trak` for `track` inside `ext-cinematography`: the format reads no such key, so the batch commits and the crate stands where it was at every second. The receipt names the key that was meant.",
+  "source": "seed",
+  "world": "yard",
+  "batch": [
+    {
+      "ModifyEntity": {
+        "id": "crate",
+        "patch": {
+          "ext-cinematography": {
+            "trak": {
+              "channels": {
+                "translation": [
+                  {
+                    "time_s": 0,
+                    "value": [
+                      0.0,
+                      0.5,
+                      0.0
+                    ]
+                  },
+                  {
+                    "time_s": 4,
+                    "value": [
+                      4.0,
+                      0.5,
+                      0.0
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "committed": {
+      "warnings": [
+        "did you mean `track`?"
+      ],
+      "lint": [
+        "carried-not-run"
+      ]
+    }
+  }
+}

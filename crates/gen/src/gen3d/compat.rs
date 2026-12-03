@@ -898,6 +898,18 @@ pub(crate) fn id_key(id: u64) -> String {
     format!("__id_{id}")
 }
 
+/// A reference as the format means it, from one as Gen spells it: an
+/// `__id_<n>` key is the id it stands for, and anything else a name.
+pub(crate) fn entity_ref(reference: &wt::EntityRef) -> wt::EntityRef {
+    match reference {
+        wt::EntityRef::Name(name) => match name.strip_prefix("__id_").map(str::parse) {
+            Some(Ok(id)) => wt::EntityRef::Id(wt::EntityId(id)),
+            _ => reference.clone(),
+        },
+        wt::EntityRef::Id(_) => reference.clone(),
+    }
+}
+
 fn entity_ref_to_string(r: &wt::EntityRef) -> String {
     match r {
         wt::EntityRef::Id(id) => id_key(id.0),

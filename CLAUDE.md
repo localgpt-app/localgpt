@@ -147,7 +147,7 @@ crates/
 ├── world-export/ # localgpt-world-export — the web viewer (three.js) and HTML export, no Bevy
 ├── world-sync/   # localgpt-world-sync — room authority: shared doc, EditOps, presence
 ├── world-editor/ # localgpt-world-editor — the non-linear editing model: tips, forks, folds, deltas (no engine, no I/O)
-├── world-agent/  # localgpt-world-agent — the live authority, headless commands, packages, `lint` and `find` (what an agent checks a world with), `mcp` (Tool trait + stdio/HTTP servers), `agent_env`, `paths`
+├── world-agent/  # localgpt-world-agent — the live authority, headless commands, packages, `lint` and `find` (what an agent checks a world with), `presentation` (a world at a second: tracks, then behaviors), `mcp` (Tool trait + stdio/HTTP servers), `agent_env`, `paths`
 ├── audio-models/ # localgpt-audio-models — the optional audio models: catalog, installer, stems/notes/tags/match over ONNX Runtime, their MCP tools
 └── relay/        # localgpt-relay — internet reach for collaborative rooms
 
@@ -328,7 +328,33 @@ local saves and travel as ops in a room.
   `spin`, `bob`, `look_at`, `pulse`, `swing`, `path_follow`, `bounce`), and
   they stack: each frame starts from the authored transform and applies them
   in order, as the format says. A kind the build does not know is carried,
-  never run.
+  never run. A behavior's arithmetic is `world-agent::presentation`'s in
+  every mode (`Pose::run`); Gen keeps only the ECS side. That module is a
+  world at a second: the authored transform, then the entity's
+  `ext-cinematography.track` (the format's evaluator), then its behaviors,
+  and an orbit's `center` or a look-at's `target` reads that entity where it
+  is at the same second. Positions come first: an orbit's `center`, and the
+  `target` of a look-at followed in its list by a spin, swing or pulse with
+  a pivot, are read for a position (entities in a ring of those read each
+  other's track stage); every other look-at only turns, afterwards, toward
+  where its target ends up. A `center` or `target` is local to that
+  entity's parent and the reader writes in its own parent's frame, so they
+  meet only under one parent (a camera aims across parents with
+  `aim_entity`). Tracks play on a live canvas, in the timed lint and in the
+  timed screenshot. The lint samples the committed document; a live package
+  is drawn from the document on screen (a replayed entry, else a pending
+  proposal, else the view with a held inspector preview folded in, which a
+  timed screenshot samples too) at the presentation clock's second — the
+  desktop timeline's playhead while the timeline has a length, else a clock
+  that runs by itself — and its shot look-through, aim, focus and
+  thumbnails read the same sample. There, a track that does not read poses
+  its entity from the authored transform and its behaviors, and stops
+  nothing else. A behavior a person hides on the timeline is left out of
+  what is drawn, not out of the document or the lint. A world loaded from a
+  folder, and the exported viewer, show no track: Gen runs it on its own
+  elapsed time and reads a `center` or `target` where that entity was drawn
+  the frame before. A live canvas draws no placed copy's parts, so a track
+  on a part shows in the lint alone.
 - **WorldGen** is blockout-first (`gen_plan_layout` → `gen_apply_blockout` →
   `gen_populate_region`), with a grid navmesh, hero/medium/decorative
   placement and a screenshot-based evaluation loop. The image-input tools

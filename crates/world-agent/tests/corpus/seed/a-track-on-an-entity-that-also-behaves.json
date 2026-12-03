@@ -1,0 +1,49 @@
+{
+  "what": "Keys on an entity that already has a behavior (the lamp looks at the crate): no mistake, so the batch commits and nothing is warned of.",
+  "source": "seed",
+  "world": "yard",
+  "batch": [
+    {
+      "ModifyEntity": {
+        "id": "lamp",
+        "patch": {
+          "ext-cinematography": {
+            "track": {
+              "clip": {
+                "start_s": 0,
+                "end_s": 4
+              },
+              "post": "loop",
+              "channels": {
+                "translation": [
+                  {
+                    "time_s": 0,
+                    "value": [
+                      2.0,
+                      2.0,
+                      0.0
+                    ],
+                    "easing": "ease_in_out"
+                  },
+                  {
+                    "time_s": 4,
+                    "value": [
+                      -2.0,
+                      2.0,
+                      0.0
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "committed": {
+      "warnings": []
+    }
+  }
+}

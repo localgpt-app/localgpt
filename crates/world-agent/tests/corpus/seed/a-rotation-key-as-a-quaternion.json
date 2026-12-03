@@ -1,0 +1,45 @@
+{
+  "what": "A rotation key of four numbers, a quaternion as an engine holds one: a key is three Euler degrees, and the refusal points at the value.",
+  "source": "seed",
+  "world": "yard",
+  "batch": [
+    {
+      "ModifyEntity": {
+        "id": "crate",
+        "patch": {
+          "ext-cinematography": {
+            "track": {
+              "channels": {
+                "rotation": [
+                  {
+                    "time_s": 0,
+                    "value": [
+                      0.0,
+                      0.0,
+                      0.0,
+                      1.0
+                    ]
+                  },
+                  {
+                    "time_s": 4,
+                    "value": [
+                      0.0,
+                      0.7071,
+                      0.0,
+                      0.7071
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "rejected": [
+      "op 0: /ModifyEntity/patch/ext-cinematography/track/channels/rotation/0/value"
+    ]
+  }
+}

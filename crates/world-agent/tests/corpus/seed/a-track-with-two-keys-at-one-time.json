@@ -1,0 +1,58 @@
+{
+  "what": "A track whose second key is at the first key's time, beside an op that is right: the refusal names the op and points at the key's time, and the right op does not land either.",
+  "source": "seed",
+  "world": "yard",
+  "batch": [
+    {
+      "ModifyEntity": {
+        "id": "ground",
+        "patch": {
+          "material": {
+            "color": [
+              1.0,
+              0.0,
+              0.0,
+              1.0
+            ]
+          }
+        }
+      }
+    },
+    {
+      "ModifyEntity": {
+        "id": "crate",
+        "patch": {
+          "ext-cinematography": {
+            "track": {
+              "channels": {
+                "translation": [
+                  {
+                    "time_s": 0,
+                    "value": [
+                      99.0,
+                      0.0,
+                      0.0
+                    ]
+                  },
+                  {
+                    "time_s": 0,
+                    "value": [
+                      100.0,
+                      0.0,
+                      0.0
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "rejected": [
+      "op 1: /ModifyEntity/patch/ext-cinematography/track/channels/translation/1/time_s"
+    ]
+  }
+}
