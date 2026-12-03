@@ -745,12 +745,14 @@ fn gesture_on<'g>(
 
 /// Keep selecting the same world entities when the scene replaces them
 /// under the selection — a seek or an undo can despawn one and spawn it
-/// again.
+/// again. The one followed has the same id and the same name: two entities
+/// can share an id (a light Gen keeps through a load and a document's
+/// entity), and one replacing or deleting the other is not the same entity.
 fn keep_selection(
     mut selection: ResMut<InspectorSelection>,
     gen_entities: Query<&GenEntity>,
     registry: Res<NameRegistry>,
-    mut last: Local<Vec<(Entity, u64)>>,
+    mut last: Local<Vec<(Entity, u64, Option<String>)>>,
 ) {
     let current: Vec<Entity> = selection.all().collect();
     if current.is_empty() {
@@ -760,17 +762,20 @@ fn keep_selection(
     let mut next = Vec::with_capacity(current.len());
     let mut remembered = Vec::with_capacity(current.len());
     for entity in &current {
+        let name_of = |e: Entity| registry.get_name(e).map(str::to_string);
         if let Ok(found) = gen_entities.get(*entity) {
             next.push(*entity);
-            remembered.push((*entity, found.world_id.0));
+            remembered.push((*entity, found.world_id.0, name_of(*entity)));
             continue;
         }
-        // Gone from the scene: the entity that holds its id now, if any.
-        if let Some((_, id)) = last.iter().find(|(e, _)| e == entity)
+        // Gone from the scene: the entity that holds its id now, if it
+        // goes by the same name.
+        if let Some((_, id, name)) = last.iter().find(|(e, _, _)| e == entity)
             && let Some(again) = registry.get_entity_by_id(&wt::EntityId(*id))
+            && registry.get_name(again) == name.as_deref()
         {
             next.push(again);
-            remembered.push((again, *id));
+            remembered.push((again, *id, name.clone()));
         }
     }
     *last = remembered;
@@ -1653,6 +1658,59 @@ fn signed_angle_about(axis: Vec3, from: Vec3, to: Vec3) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A selected entity replaced under the same id and name stays selected
+    /// as its replacement; one whose id another entity also holds, under
+    /// another name, is not followed to that entity when it goes.
+    #[test]
+    fn a_selection_follows_a_replacement_but_not_another_holder_of_its_id() {
+        let mut app = App::new();
+        app.init_resource::<InspectorSelection>()
+            .init_resource::<NameRegistry>()
+            .add_systems(Update, keep_selection);
+        let tag = |id| GenEntity {
+            entity_type: super::super::registry::GenEntityType::Primitive,
+            world_id: wt::EntityId(id),
+        };
+        let world = app.world_mut();
+        let light = world.spawn(tag(3)).id();
+        let beacon = world.spawn(tag(3)).id();
+        let crate_ = world.spawn(tag(5)).id();
+        let mut registry = world.resource_mut::<NameRegistry>();
+        registry.insert_with_id("main_light".into(), light, wt::EntityId(3));
+        registry.insert_with_id("beacon".into(), beacon, wt::EntityId(3));
+        registry.insert_with_id("crate".into(), crate_, wt::EntityId(5));
+
+        // The kept light, selected, then deleted: the beacon holding its id
+        // is not what was selected.
+        app.world_mut()
+            .resource_mut::<InspectorSelection>()
+            .set(Some(light));
+        app.update();
+        app.world_mut()
+            .resource_mut::<NameRegistry>()
+            .remove_by_entity(light);
+        app.world_mut().despawn(light);
+        app.update();
+        assert_eq!(app.world().resource::<InspectorSelection>().entity, None);
+
+        // The crate, selected, then replaced under its id and name: the
+        // selection follows it.
+        app.world_mut()
+            .resource_mut::<InspectorSelection>()
+            .set(Some(crate_));
+        app.update();
+        app.world_mut().despawn(crate_);
+        let again = app.world_mut().spawn(tag(5)).id();
+        app.world_mut()
+            .resource_mut::<NameRegistry>()
+            .insert_with_id("crate".into(), again, wt::EntityId(5));
+        app.update();
+        assert_eq!(
+            app.world().resource::<InspectorSelection>().entity,
+            Some(again)
+        );
+    }
 
     #[test]
     fn a_nudge_follows_the_axis_nearest_the_view() {

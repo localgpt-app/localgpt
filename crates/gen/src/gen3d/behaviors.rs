@@ -104,9 +104,8 @@ pub fn behavior_tick(
     // Gen's camera and default lights, whose ids (2, 3) a loaded document's
     // entities may also have. Of those this frame, the one the registry
     // holds the id for wins (the load registers the document's entity
-    // last); if it holds none of them — it dropped the id when the kept
-    // light was replaced, or the id's new entity is not spawned yet — the
-    // last one seen does, as when ids were keyed by tag alone.
+    // last); if it holds none of them — the id's new entity is not spawned
+    // yet — the last one seen does, as when ids were keyed by tag alone.
     let mut center_positions: HashMap<String, Vec3> = HashMap::new();
     let mut by_id: HashMap<u64, (Entity, Vec3)> = HashMap::new();
     let mut note = |entity: Entity, tag: Option<&GenEntity>, at: Vec3| {
