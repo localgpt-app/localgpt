@@ -307,10 +307,21 @@ fn apply_behavior(
                 PathMode::Once => raw_distance.min(total_length),
             };
 
-            // Find which segment and interpolate
+            // Find which segment and interpolate. A walk that runs out of
+            // segments is at the end of the last one: rounding in the f32 sum
+            // can leave the remainder a hair over the last length. It faces
+            // along the last leg that has a length (a repeated last waypoint
+            // has none).
             let mut remaining = effective_distance;
-            let mut pos = Vec3::from_array(waypoints[0]);
-            let mut direction = Vec3::ZERO;
+            let mut pos = Vec3::from_array(waypoints[waypoints.len() - 1]);
+            let mut direction = waypoints
+                .windows(2)
+                .rev()
+                .map(|leg| {
+                    (Vec3::from_array(leg[1]) - Vec3::from_array(leg[0])).normalize_or(Vec3::ZERO)
+                })
+                .find(|d| *d != Vec3::ZERO)
+                .unwrap_or(Vec3::ZERO);
             for (i, seg_len) in segment_lengths.iter().enumerate() {
                 if remaining <= *seg_len {
                     let frac = if *seg_len > 0.001 {
@@ -966,6 +977,106 @@ mod tests {
         );
         let json = serde_json::to_string(&def).unwrap();
         assert!(!json.contains("phase") && !json.contains("pivot"), "{json}");
+    }
+
+    /// A path's length as the behavior sums it, in single precision.
+    fn path_length(waypoints: &[[f32; 3]]) -> f32 {
+        waypoints
+            .windows(2)
+            .map(|w| Vec3::from_array(w[0]).distance(Vec3::from_array(w[1])))
+            .sum()
+    }
+
+    fn path(waypoints: &[[f32; 3]], mode: PathMode, orient_to_path: bool) -> BehaviorDef {
+        BehaviorDef::PathFollow {
+            waypoints: waypoints.to_vec(),
+            speed: 1.0,
+            mode,
+            orient_to_path,
+        }
+    }
+
+    #[test]
+    fn a_once_path_ends_on_its_last_waypoint_facing_along_the_last_leg() {
+        // The f32 sum of these legs rounds so that the walk's remainder is
+        // a hair over the last leg at the end of the path.
+        let waypoints = [[0.0, 0.0, 0.0], [1.0, 0.0, 2.0], [2.0, 0.0, 5.0]];
+        let centers = HashMap::new();
+        let end = Vec3::new(2.0, 0.0, 5.0);
+        let leg = (end - Vec3::new(1.0, 0.0, 2.0)).normalize();
+        for t in [path_length(&waypoints) as f64, 10.0, 1000.0] {
+            let mut transform = Transform::IDENTITY;
+            apply_behavior(
+                &path(&waypoints, PathMode::Once, false),
+                t,
+                &centers,
+                &mut transform,
+            );
+            near(transform.translation, end);
+
+            let mut transform = Transform::IDENTITY;
+            apply_behavior(
+                &path(&waypoints, PathMode::Once, true),
+                t,
+                &centers,
+                &mut transform,
+            );
+            near(transform.translation, end);
+            near(transform.forward().as_vec3(), leg);
+
+            // A repeated last waypoint adds a leg with no length: it still
+            // faces along the last leg that has one.
+            let repeated = [waypoints[0], waypoints[1], waypoints[2], waypoints[2]];
+            let mut transform = Transform::IDENTITY;
+            apply_behavior(
+                &path(&repeated, PathMode::Once, true),
+                t,
+                &centers,
+                &mut transform,
+            );
+            near(transform.translation, end);
+            near(transform.forward().as_vec3(), leg);
+        }
+        // Ping-pong turns at the same distance.
+        let mut transform = Transform::IDENTITY;
+        apply_behavior(
+            &path(&waypoints, PathMode::PingPong, false),
+            path_length(&waypoints) as f64,
+            &centers,
+            &mut transform,
+        );
+        near(transform.translation, end);
+    }
+
+    #[test]
+    fn a_loop_path_is_at_its_last_waypoint_just_before_it_wraps() {
+        // The last distance below one lap: the walk's remainder rounds a
+        // hair over the last leg.
+        let waypoints = [
+            [3.0, 0.0, 1.0],
+            [1.0, 0.0, 4.0],
+            [9.0, 0.0, 2.0],
+            [7.0, 0.0, 0.0],
+        ];
+        let lap = path_length(&waypoints);
+        let just_before = f32::from_bits(lap.to_bits() - 1);
+        let centers = HashMap::new();
+        let mut transform = Transform::IDENTITY;
+        apply_behavior(
+            &path(&waypoints, PathMode::Loop, false),
+            just_before as f64,
+            &centers,
+            &mut transform,
+        );
+        near(transform.translation, Vec3::new(7.0, 0.0, 0.0));
+        // At the lap itself it is back on the first.
+        apply_behavior(
+            &path(&waypoints, PathMode::Loop, false),
+            lap as f64,
+            &centers,
+            &mut transform,
+        );
+        near(transform.translation, Vec3::new(3.0, 0.0, 1.0));
     }
 
     #[test]

@@ -19,6 +19,7 @@ All notable changes to LocalGPT are documented in this file.
 
 ### Fixed
 
+- **A `once` path ends on its last waypoint.** Rounding in the path's single-precision length could leave the walk a hair past its last leg, and the entity then sat on its first waypoint from the end of the path on (a path of three or more waypoints; two never); a `loop` or `ping_pong` path could show the same for a frame at its wrap or turn. Past its last leg an entity is at the last waypoint, facing along the last leg that has a length.
 - **A bridge whose input ends still hands on the answers.** `mcp-server --connect` stopped the moment its stdin closed, dropping the window's answers to what had just been asked; it now tells the window it is done and passes on what comes back until the window hangs up.
 - **A finished session says how far it got.** Its `session.json` named the head only at a snapshot, every 500 revisions, so a short session read as empty; the room records it when the session ends.
 - **The relay's port file is removed only by the window that wrote it,** so closing one window no longer sends a client away from another's relay.
