@@ -185,6 +185,24 @@ fn transform_now(entity: Entity, params: &GenCommandParams, pending: &PendingEdi
         .unwrap_or_default()
 }
 
+/// Whether `entity` is a light as of this frame: one set earlier in the
+/// frame is a deferred spawn, known by its record; one from before is
+/// known by a light component or by being typed a light.
+fn is_light_now(entity: Entity, params: &GenCommandParams, pending: &PendingEdits) -> bool {
+    match pending.spawns.get(&entity) {
+        Some(record) => record.light.is_some(),
+        None => {
+            params.directional_lights.contains(entity)
+                || params.point_lights.contains(entity)
+                || params.spot_lights.contains(entity)
+                || params
+                    .gen_entities
+                    .get(entity)
+                    .is_ok_and(|g| g.entity_type == GenEntityType::Light)
+        }
+    }
+}
+
 /// What makes `entity` an NPC, for the history to bring back: one helper
 /// for every entry whose undo or redo deletes and respawns an entity.
 fn npc_restore(
@@ -1155,13 +1173,48 @@ fn process_gen_commands(
                 }
                 resp
             }
-            GenCommand::SetLight(cmd) => {
+            GenCommand::SetLight(cmd) => 'light: {
+                let holder = params.registry.get_entity(&cmd.name);
+                // Only a light is replaced under its name: anything else
+                // that holds it (an NPC, a group) would lose what makes it
+                // one, and its subtree, to the despawn.
+                if let Some(holder) = holder
+                    && !is_light_now(holder, &params, &pending)
+                {
+                    break 'light GenResponse::Error {
+                        message: format!(
+                            "'{}' is held by an entity that is not a light; \
+                             choose another name for the light",
+                            cmd.name
+                        ),
+                    };
+                }
+                // The old light's named children, as of this frame: taken off
+                // it so its despawn does not take them, and put under the
+                // new light.
+                let children: Vec<Entity> = holder
+                    .map(|old| {
+                        params
+                            .registry
+                            .all_names()
+                            .map(|(_, child)| child)
+                            .filter(|&child| {
+                                parent_now(child, &pending, &params.parent_query) == Some(old)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for &child in &children {
+                    commands.entity(child).remove::<ChildOf>();
+                }
                 let cmd_for_record = cmd.clone();
-                // Snapshot the old light before it gets despawned (for undo)
+                // Snapshot the old light before it gets despawned (for undo),
+                // as this frame has it: one set earlier in the frame is
+                // still a deferred spawn.
                 let old_light_snapshot =
                     params.registry.get_entity(&cmd.name).and_then(|old_ent| {
                         params.registry.get_id(old_ent).map(|old_id| {
-                            snapshot_entity(&cmd.name, old_ent, old_id, &snap_queries!(params))
+                            snapshot_now(&cmd.name, old_ent, old_id, &params, &pending)
                         })
                     });
                 let resp = handle_set_light(
@@ -1187,17 +1240,28 @@ fn process_gen_commands(
                     commands
                         .entity(new_ent)
                         .insert(super::extras::Authored::new(record));
+                    for child in children {
+                        commands.entity(child).insert(ChildOf(new_ent));
+                        pending.parents.insert(child, Some(new_ent));
+                        // A child spawned this frame is its record from
+                        // here on, which names its parent by id.
+                        if let Some(spawned) = pending.spawns.get_mut(&child) {
+                            spawned.parent = Some(new_id);
+                        }
+                    }
                     let new_we = snapshot_now(name, new_ent, new_id, &params, &pending);
                     params.dirty_tracker.mark_dirty(new_id);
                     if let Some(old_we) = old_light_snapshot {
-                        // Replacing existing light: undo restores old, redo re-applies new
+                        // Replacing existing light, which had its own id: undo
+                        // takes the new one away and restores the old, redo
+                        // the other way round.
                         let old_id = old_we.id;
                         params.undo_stack.record(
                             wt::EditOp::Batch {
-                                ops: vec![wt::EditOp::delete(new_id), wt::EditOp::spawn(new_we)],
+                                ops: vec![wt::EditOp::delete(old_id), wt::EditOp::spawn(new_we)],
                             },
                             wt::EditOp::Batch {
-                                ops: vec![wt::EditOp::delete(old_id), wt::EditOp::spawn(old_we)],
+                                ops: vec![wt::EditOp::delete(new_id), wt::EditOp::spawn(old_we)],
                             },
                             None,
                         );
@@ -8305,11 +8369,29 @@ fn deleted_and_spawned(
     (deleted, spawned)
 }
 
+/// The id each entity the op spawns has, by its name, through its batches.
+fn spawned_names(op: &wt::EditOp) -> std::collections::HashMap<String, wt::EntityId> {
+    let mut names = std::collections::HashMap::new();
+    let mut ops = vec![op];
+    while let Some(op) = ops.pop() {
+        match op {
+            wt::EditOp::Batch { ops: inner } => ops.extend(inner),
+            wt::EditOp::SpawnEntity { entity: we } => {
+                names.insert(we.name.as_str().to_string(), we.id);
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
 /// Before an undo or redo deletes and respawns an entity, take its named
 /// children off it, so the despawn does not take them too: each, with the
 /// id of the parent it goes back under. The children are those under it as
 /// of this frame (an earlier undo, spawn or reparent in the frame counts).
-/// A child the op deletes itself goes.
+/// An entity the op replaces with another of its name under another id (a
+/// replaced light's undo or redo) hands its children to that one. A child
+/// the op deletes itself goes.
 fn keep_children(
     op: &wt::EditOp,
     registry: &NameRegistry,
@@ -8318,10 +8400,19 @@ fn keep_children(
     commands: &mut Commands,
 ) -> Vec<(wt::EntityId, Entity)> {
     let (deleted, spawned) = deleted_and_spawned(op);
-    let respawned: std::collections::HashMap<Entity, wt::EntityId> = deleted
+    let mut respawned: std::collections::HashMap<Entity, wt::EntityId> = deleted
         .intersection(&spawned)
         .filter_map(|id| Some((registry.get_entity_by_id(id)?, *id)))
         .collect();
+    let spawned_names = spawned_names(op);
+    for id in deleted.difference(&spawned) {
+        if let Some(entity) = registry.get_entity_by_id(id)
+            && let Some(name) = registry.get_name(entity)
+            && let Some(heir) = spawned_names.get(name)
+        {
+            respawned.insert(entity, *heir);
+        }
+    }
     let mut kept = Vec::new();
     for (_, child) in registry.all_names() {
         let Some(child_id) = registry.get_id(child) else {
@@ -8352,6 +8443,12 @@ fn reattach_children(
         if let Some(parent) = registry.get_entity_by_id(&parent_id) {
             commands.entity(child).insert(ChildOf(parent));
             pending.parents.insert(child, Some(parent));
+            // A child spawned this frame is its record from here on: it
+            // names the parent it now has (another id when a replaced
+            // light hands it on).
+            if let Some(spawned) = pending.spawns.get_mut(&child) {
+                spawned.parent = Some(parent_id);
+            }
         }
     }
 }
@@ -13136,6 +13233,258 @@ mod tests {
             bases == [7000, 7000],
             "move, collectible: bases {bases:?}"
         );
+        frame_done(v);
+    }
+
+    fn frame_lamp(x: f32) -> GenCommand {
+        GenCommand::SetLight(
+            serde_json::from_value(serde_json::json!({
+                "name": "lamp", "light_type": "point", "position": [x, 0.0, 0.0],
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// Where the one lamp stands (x1000) and how many point lights there are.
+    fn frame_lamps(app: &mut App) -> (Option<i32>, usize, usize) {
+        let s = frame_state(app, "lamp");
+        let lights = frame_count::<PointLight>(app);
+        (s.local.map(|l| l.0[0]), s.named, lights)
+    }
+
+    /// A light set over one of the same name, in a later frame or the same
+    /// one, is undone to the light it replaced and redone to itself: one
+    /// light each time.
+    #[test]
+    fn a_light_replacing_one_of_the_same_name_undoes_and_redoes() {
+        let mut v = Vec::new();
+        for same_frame in [false, true] {
+            let (mut app, mut link) = lone_boat("light-replace");
+            let c0 = frame_undo_count(&app);
+            let out = if same_frame {
+                frame_run(
+                    &mut app,
+                    &mut link,
+                    vec![frame_lamp(10.0), frame_lamp(20.0)],
+                )
+            } else {
+                step(&mut app, &mut link, frame_lamp(10.0));
+                frame_run(&mut app, &mut link, vec![frame_lamp(20.0)])
+            };
+            frame_chk!(v, frame_no_errors(&out), "same_frame={same_frame}: {out:?}");
+            frame_chk!(
+                v,
+                frame_undo_count(&app) == c0 + 2,
+                "same_frame={same_frame}: history {c0} -> {}",
+                frame_undo_count(&app)
+            );
+            let l = frame_lamps(&mut app);
+            frame_chk!(
+                v,
+                l == (Some(20000), 1, 1),
+                "same_frame={same_frame}: after: {l:?}"
+            );
+            for (cmd, want, what) in [
+                (GenCommand::Undo, (Some(10000), 1, 1), "replace undone"),
+                (GenCommand::Undo, (None, 0, 0), "first set undone"),
+                (GenCommand::Redo, (Some(10000), 1, 1), "first set redone"),
+                (GenCommand::Redo, (Some(20000), 1, 1), "replace redone"),
+                (
+                    GenCommand::Undo,
+                    (Some(10000), 1, 1),
+                    "replace undone again",
+                ),
+            ] {
+                step(&mut app, &mut link, cmd);
+                let l = frame_lamps(&mut app);
+                frame_chk!(
+                    v,
+                    l == want,
+                    "same_frame={same_frame}: {what}: {l:?}, want {want:?}"
+                );
+            }
+        }
+        frame_done(v);
+    }
+
+    /// Each registered name whose entity is gone.
+    fn frame_dead_names(app: &App) -> Vec<String> {
+        let world = app.world();
+        world
+            .resource::<NameRegistry>()
+            .all_names()
+            .filter(|(_, e)| world.get_entity(*e).is_err())
+            .map(|(n, _)| n.to_string())
+            .collect()
+    }
+
+    /// A light replaced under its name keeps its named children: they move
+    /// under the new light, and stay through an edit of theirs and the
+    /// replace's undo and redo, with no name left on a dead entity.
+    #[test]
+    fn a_replaced_light_keeps_its_named_children() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("light-replace-child");
+        step(&mut app, &mut link, frame_lamp(10.0));
+        step(
+            &mut app,
+            &mut link,
+            frame_prim(serde_json::json!({
+                "name": "shade", "shape": "Cuboid", "position": [1.0, 0.0, 0.0],
+                "parent": "lamp",
+            })),
+        );
+        let out = frame_run(&mut app, &mut link, vec![frame_lamp(20.0)]);
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        let r = step(&mut app, &mut link, frame_move("shade", 3.0));
+        frame_chk!(v, matches!(r, GenResponse::Modified { .. }), "edit: {r:?}");
+        for (cmd, lamp, shade_x, what) in [
+            (None, 20000, 3000, "replaced and edited"),
+            (Some(GenCommand::Undo), 20000, 1000, "edit undone"),
+            (Some(GenCommand::Undo), 10000, 1000, "replace undone"),
+            (Some(GenCommand::Redo), 20000, 1000, "replace redone"),
+            (Some(GenCommand::Redo), 20000, 3000, "edit redone"),
+        ] {
+            if let Some(cmd) = cmd {
+                step(&mut app, &mut link, cmd);
+            }
+            let l = frame_lamps(&mut app);
+            let s = frame_state(&mut app, "shade");
+            frame_chk!(v, l == (Some(lamp), 1, 1), "{what}: lamp {l:?}");
+            frame_chk!(
+                v,
+                s.alive
+                    && s.named == 1
+                    && s.parent.as_deref() == Some("lamp")
+                    && s.local.map(|l| l.0[0]) == Some(shade_x),
+                "{what}: shade {s:?}"
+            );
+            let dead = frame_dead_names(&app);
+            frame_chk!(v, dead.is_empty(), "{what}: dead names {dead:?}");
+        }
+        frame_done(v);
+    }
+
+    /// `gen_set_light` under a name an entity that is not a light holds is
+    /// refused, naming it, and changes nothing.
+    #[test]
+    fn a_light_over_a_name_a_non_light_holds_is_refused() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("light-over-non-light");
+        step(&mut app, &mut link, frame_npc_cmd());
+        let c0 = frame_undo_count(&app);
+        let revision = app.world().resource::<UndoStack>().revision();
+        for name in ["guard", "boat"] {
+            let r = link.send(
+                &mut app,
+                GenCommand::SetLight(
+                    serde_json::from_value(serde_json::json!({
+                        "name": name, "light_type": "point", "position": [9.0, 0.0, 0.0],
+                    }))
+                    .unwrap(),
+                ),
+            );
+            frame_chk!(
+                v,
+                matches!(&r, GenResponse::Error { message } if message.contains(&format!("'{name}'"))),
+                "{name}: {r:?}"
+            );
+        }
+        app.update();
+        frame_chk!(
+            v,
+            frame_count::<PointLight>(&mut app) == 0,
+            "a light was made"
+        );
+        frame_chk!(v, frame_undo_count(&app) == c0, "history changed");
+        frame_chk!(
+            v,
+            app.world().resource::<UndoStack>().revision() == revision,
+            "revision changed"
+        );
+        let n = frame_npc_state(&mut app);
+        frame_chk!(
+            v,
+            n.starts_with("npcs=1 plates=1 x=Some(1.0)"),
+            "guard: {n}"
+        );
+        let b = frame_state(&mut app, "boat");
+        frame_chk!(v, frame_at(&b, 2000), "boat: {b:?}");
+        frame_done(v);
+    }
+
+    fn frame_shade() -> GenCommand {
+        frame_prim(serde_json::json!({
+            "name": "shade", "shape": "Cuboid", "position": [1.0, 0.0, 0.0], "parent": "lamp",
+        }))
+    }
+
+    /// Whether the shade is alive under the lamp at x (x1000).
+    fn frame_shade_under_lamp(app: &mut App, x: i32) -> Result<(), String> {
+        let s = frame_state(app, "shade");
+        let ok =
+            s.alive && s.parent.as_deref() == Some("lamp") && s.local.map(|l| l.0[0]) == Some(x);
+        let dead = frame_dead_names(app);
+        if ok && dead.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("shade {s:?}, dead names {dead:?}"))
+        }
+    }
+
+    /// A child spawned in the frame of the light's replace, then moved or
+    /// deleted in that frame, is undone back under the light that holds
+    /// the name: its record names the new light, not the replaced one.
+    #[test]
+    fn a_child_spawned_in_the_frame_of_a_light_replace_keeps_the_new_light() {
+        let mut v = Vec::new();
+        for (what, edit) in [
+            ("move", frame_move("shade", 3.0)),
+            (
+                "delete",
+                GenCommand::DeleteEntity {
+                    name: "shade".into(),
+                },
+            ),
+        ] {
+            let (mut app, mut link) = lone_boat(&format!("light-replace-child-frame-{what}"));
+            step(&mut app, &mut link, frame_lamp(10.0));
+            let out = frame_run(
+                &mut app,
+                &mut link,
+                vec![frame_shade(), frame_lamp(20.0), edit],
+            );
+            frame_chk!(v, frame_no_errors(&out), "{what}: {out:?}");
+            step(&mut app, &mut link, GenCommand::Undo);
+            let r = frame_shade_under_lamp(&mut app, 1000);
+            frame_chk!(v, r.is_ok(), "{what} undone: {r:?}");
+        }
+        frame_done(v);
+    }
+
+    /// A child an undo respawned and handed back to the old light in one
+    /// frame, then moved in that frame, is undone back under that light.
+    #[test]
+    fn a_child_handed_back_by_an_undo_then_moved_in_the_frame_keeps_the_light() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("light-replace-child-handed-back");
+        step(&mut app, &mut link, frame_lamp(10.0));
+        step(&mut app, &mut link, frame_shade());
+        step(&mut app, &mut link, frame_lamp(20.0));
+        step(&mut app, &mut link, frame_move("shade", 3.0));
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![GenCommand::Undo, GenCommand::Undo, frame_move("shade", 4.0)],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        let l = frame_lamps(&mut app);
+        frame_chk!(v, l == (Some(10000), 1, 1), "after the frame: lamp {l:?}");
+        let r = frame_shade_under_lamp(&mut app, 4000);
+        frame_chk!(v, r.is_ok(), "after the frame: {r:?}");
+        step(&mut app, &mut link, GenCommand::Undo);
+        let r = frame_shade_under_lamp(&mut app, 1000);
+        frame_chk!(v, r.is_ok(), "the move to 4 undone: {r:?}");
         frame_done(v);
     }
 }
