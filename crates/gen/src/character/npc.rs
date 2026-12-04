@@ -41,6 +41,34 @@ pub enum NpcBehavior {
     },
 }
 
+impl NpcBehavior {
+    /// The same walk from its start: the first patrol point next, no
+    /// wander target yet, no wait.
+    pub fn restarted(&self) -> Self {
+        match self.clone() {
+            NpcBehavior::Idle => NpcBehavior::Idle,
+            NpcBehavior::Patrol { points, speed, .. } => NpcBehavior::Patrol {
+                points,
+                speed,
+                current_index: 0,
+                wait_timer: 0.0,
+            },
+            NpcBehavior::Wander {
+                spawn_position,
+                radius,
+                speed,
+                ..
+            } => NpcBehavior::Wander {
+                spawn_position,
+                radius,
+                target_position: None,
+                speed,
+                wait_timer: 0.0,
+            },
+        }
+    }
+}
+
 /// Parameters for spawning an NPC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnNpcParams {
@@ -95,13 +123,6 @@ pub fn spawn_npc(
 ) -> Entity {
     let position = Vec3::from_array(params.position);
 
-    // NPC visual: capsule mesh (placeholder)
-    let capsule_mesh = meshes.add(Capsule3d::new(0.3, 1.2));
-    let npc_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.6, 0.4, 0.3),
-        ..default()
-    });
-
     // Determine behavior
     let behavior = match params.behavior.to_lowercase().as_str() {
         "patrol" => {
@@ -130,31 +151,52 @@ pub fn spawn_npc(
     let npc_entity = commands
         .spawn((
             Name::new(params.name.clone()),
-            Npc {
-                name: params.name.clone(),
-                dialogue_id: params.dialogue_id.clone(),
-            },
-            behavior,
             Transform::from_translation(position),
             Visibility::default(),
-            Mesh3d(capsule_mesh),
-            MeshMaterial3d(npc_material),
-            crate::terrain::TerrainFollower,
         ))
         .id();
+    let npc = Npc {
+        name: params.name.clone(),
+        dialogue_id: params.dialogue_id.clone(),
+    };
+    let material = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.6, 0.4, 0.3),
+        ..default()
+    });
+    make_npc(commands, npc_entity, meshes, npc, behavior, material);
+
+    npc_entity
+}
+
+/// Make an entity an NPC: its marker and walk, its body (a capsule, as a
+/// placeholder) in `material`, terrain following and a nameplate.
+pub fn make_npc(
+    commands: &mut Commands,
+    entity: Entity,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    npc: Npc,
+    behavior: NpcBehavior,
+    material: Handle<StandardMaterial>,
+) {
+    let name = npc.name.clone();
+    commands.entity(entity).insert((
+        npc,
+        behavior,
+        Mesh3d(meshes.add(Capsule3d::new(0.3, 1.2))),
+        MeshMaterial3d(material),
+        crate::terrain::TerrainFollower,
+    ));
 
     // Spawn Nameplate
     commands.spawn((
         Name::new("Nameplate"),
-        Text2d::new(params.name.clone()),
+        Text2d::new(name),
         TextColor(Color::WHITE),
         TextLayout::justify(Justify::Center),
         Transform::from_xyz(0.0, 1.1, 0.0).with_scale(Vec3::splat(0.01)), // Scale down text
         NpcNameplate,
-        ChildOf(npc_entity),
+        ChildOf(entity),
     ));
-
-    npc_entity
 }
 
 /// System for NPC idle behavior - face nearby player.

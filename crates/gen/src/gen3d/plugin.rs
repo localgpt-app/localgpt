@@ -129,7 +129,21 @@ pub struct GenInitialWorld {
 pub struct UndoStack {
     pub history: wt::EditHistory,
     revision: u64,
+    /// Per edit, by its place in the history: the NPCs its undo brings
+    /// back, then those its redo does.
+    npcs: std::collections::HashMap<usize, (NpcRestores, NpcRestores)>,
 }
+
+/// What makes an entity an NPC, which its record does not hold: an undo or
+/// redo that brings the entity back makes it one again from this.
+#[derive(Clone)]
+pub struct NpcRestore {
+    npc: crate::character::npc::Npc,
+    /// The walk from its start.
+    behavior: crate::character::npc::NpcBehavior,
+}
+
+type NpcRestores = std::collections::HashMap<wt::EntityId, NpcRestore>;
 
 impl UndoStack {
     /// Current scene revision.
@@ -139,14 +153,45 @@ impl UndoStack {
 
     /// Record an undoable edit and advance the revision.
     pub fn record(&mut self, op: wt::EditOp, inverse: wt::EditOp, author: Option<String>) {
+        // Pushing drops the edits after the cursor; their NPCs go with them.
+        let cursor = self.history.cursor;
+        self.npcs.retain(|&index, _| index < cursor);
         self.history.push(op, inverse, author);
         self.revision += 1;
+    }
+
+    /// The NPCs the edit just recorded brings back on undo and on redo.
+    fn record_npcs(&mut self, undo: NpcRestores, redo: NpcRestores) {
+        if let Some(index) = self.history.edits.len().checked_sub(1)
+            && !(undo.is_empty() && redo.is_empty())
+        {
+            self.npcs.insert(index, (undo, redo));
+        }
     }
 
     /// Replace the whole history (world load / clear) and advance the revision.
     pub fn reset(&mut self, history: wt::EditHistory) {
         self.history = history;
+        self.npcs.clear();
         self.revision += 1;
+    }
+
+    /// The NPCs the edit just undone brings back.
+    fn undone_npcs(&self) -> NpcRestores {
+        self.npcs
+            .get(&self.history.cursor)
+            .map(|(undo, _)| undo.clone())
+            .unwrap_or_default()
+    }
+
+    /// The NPCs the edit just redone brings back.
+    fn redone_npcs(&self) -> NpcRestores {
+        self.history
+            .cursor
+            .checked_sub(1)
+            .and_then(|index| self.npcs.get(&index))
+            .map(|(_, redo)| redo.clone())
+            .unwrap_or_default()
     }
 
     /// Next operation to undo, advancing the revision if there is one.
@@ -582,6 +627,7 @@ struct GenCommandParams<'w, 's> {
     player_camera_query: Query<'w, 's, &'static mut crate::character::PlayerCamera>,
     terrain_q: Query<'w, 's, (&'static crate::terrain::Terrain, &'static Transform)>,
     npc_behaviors: Query<'w, 's, &'static mut crate::character::npc::NpcBehavior>,
+    npcs: Query<'w, 's, &'static crate::character::npc::Npc>,
     blockout_generated_q: Query<'w, 's, (Entity, &'static crate::worldgen::BlockoutGenerated)>,
     current_blockout: Option<Res<'w, crate::worldgen::CurrentBlockout>>,
     tier_q: Query<'w, 's, &'static crate::worldgen::PlacementTier>,
@@ -729,7 +775,8 @@ fn process_gen_commands(
                 &mut pending,
             ),
             GenCommand::ModifyEntity(cmd) => {
-                let (resp, record) = modify_entity(&cmd, &mut params, &mut commands, &mut pending);
+                let (resp, record, npc) =
+                    modify_entity(&cmd, &mut params, &mut commands, &mut pending);
                 if let Some((old_we, new_we)) = record {
                     let id = old_we.id;
                     params.undo_stack.record(
@@ -741,6 +788,11 @@ fn process_gen_commands(
                         },
                         None,
                     );
+                    if let Some((before, after)) = npc {
+                        params
+                            .undo_stack
+                            .record_npcs([(id, before)].into(), [(id, after)].into());
+                    }
                 }
                 resp
             }
@@ -892,15 +944,20 @@ fn process_gen_commands(
                 let mut results = Vec::with_capacity(entities.len());
                 let mut undo_ops = Vec::new();
                 let mut redo_ops = Vec::new();
+                let (mut undo_npcs, mut redo_npcs) = (NpcRestores::new(), NpcRestores::new());
 
                 for cmd in entities {
-                    let (resp, record) =
+                    let (resp, record, npc) =
                         modify_entity(&cmd, &mut params, &mut commands, &mut pending);
                     match &resp {
                         GenResponse::Modified { name } => {
                             results.push(format!("Modified: {}", name));
                             if let Some((old_we, new_we)) = record {
                                 let id = old_we.id;
+                                if let Some((before, after)) = npc {
+                                    undo_npcs.insert(id, before);
+                                    redo_npcs.insert(id, after);
+                                }
                                 undo_ops.push(wt::EditOp::delete(id));
                                 undo_ops.push(wt::EditOp::spawn(old_we));
                                 redo_ops.push(wt::EditOp::delete(id));
@@ -923,6 +980,7 @@ fn process_gen_commands(
                         wt::EditOp::Batch { ops: undo_ops },
                         None,
                     );
+                    params.undo_stack.record_npcs(undo_npcs, redo_npcs);
                 }
 
                 GenResponse::BatchResult {
@@ -5449,13 +5507,19 @@ fn validate_delete_batch(names: &[String], registry: &NameRegistry) -> Vec<Strin
 /// `gen_modify_batch` apply it: the scene, the behaviors' bases, an NPC's
 /// wander centre or patrol and, on a new parent, the change of frame.
 /// Answers the response and, when it applied, the entity before and after
-/// for the undo history.
+/// for the undo history, with an NPC's walk before and after, which the
+/// entity's record does not hold.
+#[allow(clippy::type_complexity)]
 fn modify_entity(
     cmd: &ModifyEntityCmd,
     params: &mut GenCommandParams,
     commands: &mut Commands,
     pending: &mut PendingEdits,
-) -> (GenResponse, Option<(wt::WorldEntity, wt::WorldEntity)>) {
+) -> (
+    GenResponse,
+    Option<(wt::WorldEntity, wt::WorldEntity)>,
+    Option<(NpcRestore, NpcRestore)>,
+) {
     // A parent nothing is named: refused before anything is queued, or the
     // rest of the edit would apply and the reparent silently not.
     if let Some(Some(parent_name)) = &cmd.parent
@@ -5469,6 +5533,7 @@ fn modify_entity(
                 ),
             },
             None,
+            None,
         );
     }
     // Under one of its own descendants, counting the parents earlier edits
@@ -5480,8 +5545,18 @@ fn modify_entity(
             parent_now(e, pending, &params.parent_query)
         })
     {
-        return (GenResponse::Error { message }, None);
+        return (GenResponse::Error { message }, None, None);
     }
+    // An NPC's walk before the edit, from its start: an earlier edit this
+    // frame changed the component in place, so it holds what that left.
+    let npc_restore = |params: &GenCommandParams| {
+        let entity = params.registry.get_entity(&cmd.name)?;
+        Some(NpcRestore {
+            npc: params.npcs.get(entity).ok()?.clone(),
+            behavior: params.npc_behaviors.get(entity).ok()?.restarted(),
+        })
+    };
+    let npc_before = npc_restore(params);
     // Snapshot before modify so we can undo, with what an earlier edit
     // this frame set: the scene does not hold it yet.
     let pre_snapshot = params.registry.get_entity(&cmd.name).and_then(|e| {
@@ -5682,7 +5757,11 @@ fn modify_entity(
         }
         _ => None,
     };
-    (resp, record)
+    let npc = match (&record, npc_before) {
+        (Some(_), Some(before)) => npc_restore(params).map(|after| (before, after)),
+        _ => None,
+    };
+    (resp, record, npc)
 }
 
 /// What the edits this frame set, whose commands are still deferred: the
@@ -7526,6 +7605,16 @@ fn handle_undo(
         pending_gltf,
         audio_engine,
     );
+    let npcs = undo_stack.undone_npcs();
+    restore_npcs(
+        &op,
+        &npcs,
+        commands,
+        meshes,
+        materials,
+        registry,
+        asset_server,
+    );
     GenResponse::Undone { description }
 }
 
@@ -7559,7 +7648,63 @@ fn handle_redo(
         pending_gltf,
         audio_engine,
     );
+    let npcs = undo_stack.redone_npcs();
+    restore_npcs(
+        &op,
+        &npcs,
+        commands,
+        meshes,
+        materials,
+        registry,
+        asset_server,
+    );
     GenResponse::Redone { description }
+}
+
+/// Make the entities an undone or redone op spawned NPCs again where the
+/// edit recorded one: the op's records hold the place, the material and
+/// the record, not the walk, the marker or the body.
+fn restore_npcs(
+    op: &wt::EditOp,
+    npcs: &NpcRestores,
+    commands: &mut Commands,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    materials: &mut ResMut<Assets<StandardMaterial>>,
+    registry: &NameRegistry,
+    asset_server: &AssetServer,
+) {
+    match op {
+        wt::EditOp::Batch { ops } => {
+            for op in ops {
+                restore_npcs(
+                    op,
+                    npcs,
+                    commands,
+                    meshes,
+                    materials,
+                    registry,
+                    asset_server,
+                );
+            }
+        }
+        wt::EditOp::SpawnEntity { entity: we } => {
+            if let Some(restore) = npcs.get(&we.id)
+                && let Some(entity) = registry.get_entity_by_id(&we.id)
+            {
+                let mat = we.material.clone().unwrap_or_default();
+                let (material, _) = textured_material(&mat, None, asset_server);
+                crate::character::npc::make_npc(
+                    commands,
+                    entity,
+                    meshes,
+                    restore.npc.clone(),
+                    restore.behavior.clone(),
+                    materials.add(material),
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9314,6 +9459,58 @@ mod tests {
             let guard = entity_named(&app, "guard");
             let at = app.world().get::<Transform>(guard).unwrap().translation;
             assert_eq!(at, Vec3::new(1.0, 0.0, 0.0), "{when}");
+        }
+    }
+
+    /// Undoing an NPC's edit brings back the NPC, not a plain entity: its
+    /// `Npc`, its walk as it was before the edit, its record and its body,
+    /// at where it was placed; redoing it, the walk as the edit left it.
+    #[test]
+    fn an_undone_or_redone_npc_edit_brings_back_the_npc() {
+        use crate::character::npc::{Npc, NpcBehavior};
+        let (mut app, mut link, _) = walked_tool_npc("tool-npc-undo-walk");
+        let mut cmd = modify_cmd("guard");
+        cmd.position = Some([11.0, 0.0, 0.0]);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        for (cmd, at, points) in [
+            (GenCommand::Undo, 1.0, [1.0, 5.0]),
+            (GenCommand::Redo, 11.0, [11.0, 15.0]),
+        ] {
+            let when = format!("{cmd:?}");
+            let resp = link.send(&mut app, cmd);
+            assert!(
+                matches!(
+                    resp,
+                    GenResponse::Undone { .. } | GenResponse::Redone { .. }
+                ),
+                "{resp:?}"
+            );
+            app.update();
+            let guard = entity_named(&app, "guard");
+            let npc = app.world().get::<Npc>(guard).expect(&when);
+            assert_eq!(npc.name, "guard", "{when}");
+            match app.world().get::<NpcBehavior>(guard).expect(&when) {
+                NpcBehavior::Patrol {
+                    points: walk,
+                    current_index,
+                    ..
+                } => {
+                    assert_eq!(
+                        walk,
+                        &points.map(|x| Vec3::new(x, 0.0, 0.0)).to_vec(),
+                        "{when}"
+                    );
+                    assert_eq!(*current_index, 0, "{when}");
+                }
+                other => panic!("{when}: {other:?}"),
+            }
+            assert!(app.world().get::<Mesh3d>(guard).is_some(), "{when}: a body");
+            let start = Vec3::new(at, 0.0, 0.0);
+            assert_eq!(record_position(&app, guard), start, "{when}");
+            let here = app.world().get::<Transform>(guard).unwrap().translation;
+            assert_eq!(here, start, "{when}");
         }
     }
 
