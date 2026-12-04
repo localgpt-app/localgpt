@@ -149,22 +149,40 @@ pub struct NpcRestore {
 
 /// What makes `entity` an NPC, for the history to bring back: one helper
 /// for every entry whose undo or redo deletes and respawns an entity.
-fn npc_restore(params: &GenCommandParams, entity: Entity) -> Option<NpcRestore> {
+fn npc_restore(
+    params: &GenCommandParams,
+    pending: &PendingEdits,
+    entity: Entity,
+) -> Option<NpcRestore> {
+    let dialogue = pending
+        .dialogues
+        .get(&entity)
+        .or_else(|| params.dialogues.get(entity).ok())
+        .cloned();
+    // One spawned this frame: its parts are deferred inserts.
+    if let Some(restore) = pending.npcs.get(&entity) {
+        return Some(NpcRestore {
+            npc: restore.npc.clone(),
+            behavior: restore.behavior.restarted(),
+            dialogue,
+        });
+    }
     Some(NpcRestore {
         npc: params.npcs.get(entity).ok()?.clone(),
         behavior: params.npc_behaviors.get(entity).ok()?.restarted(),
-        dialogue: params.dialogues.get(entity).ok().cloned(),
+        dialogue,
     })
 }
 
 /// [`npc_restore`] for each of `entities` that is an NPC, by id.
 fn npc_restores(
     params: &GenCommandParams,
+    pending: &PendingEdits,
     entities: impl IntoIterator<Item = (wt::EntityId, Entity)>,
 ) -> NpcRestores {
     entities
         .into_iter()
-        .filter_map(|(id, entity)| Some((id, npc_restore(params, entity)?)))
+        .filter_map(|(id, entity)| Some((id, npc_restore(params, pending, entity)?)))
         .collect()
 }
 
@@ -732,6 +750,9 @@ fn process_gen_commands(
         } else {
             break;
         };
+        // An arm that records its own entry moves the revision; the
+        // generic spawn record below is then not taken a second time.
+        let revision_before = params.undo_stack.revision();
         let response = match cmd {
             GenCommand::SceneInfo => handle_scene_info(
                 params.undo_stack.revision(),
@@ -878,7 +899,8 @@ fn process_gen_commands(
                     message: format!("Entity '{}' not found", name),
                 },
                 Some(root) => {
-                    let (removed, npcs) = delete_subtree(root, &mut params, &mut commands);
+                    let (removed, npcs) =
+                        delete_subtree(root, &mut params, &mut commands, &pending);
                     record_replace(&mut params, removed, Vec::new(), npcs);
                     GenResponse::Deleted { name }
                 }
@@ -916,12 +938,8 @@ fn process_gen_commands(
                                 && let Some(id) = params.registry.get_id(ent)
                             {
                                 params.dirty_tracker.mark_dirty(id);
-                                spawned_entities.push(snapshot_entity(
-                                    name,
-                                    ent,
-                                    id,
-                                    &snap_queries!(params),
-                                ));
+                                spawned_entities
+                                    .push(snapshot_now(name, ent, id, &params, &pending));
                             }
                         }
                         GenResponse::Error { message } => {
@@ -933,18 +951,18 @@ fn process_gen_commands(
                     }
                 }
 
-                // Record undo for batch spawn (single batch delete)
+                // Record the batch: redo spawns them all, undo deletes them.
                 if !spawned_entities.is_empty() {
                     let ids: Vec<wt::EntityId> = spawned_entities.iter().map(|we| we.id).collect();
                     params.undo_stack.record(
-                        wt::EditOp::Batch {
-                            ops: ids.into_iter().map(wt::EditOp::delete).collect(),
-                        },
                         wt::EditOp::Batch {
                             ops: spawned_entities
                                 .into_iter()
                                 .map(wt::EditOp::spawn)
                                 .collect(),
+                        },
+                        wt::EditOp::Batch {
+                            ops: ids.into_iter().rev().map(wt::EditOp::delete).collect(),
                         },
                         None,
                     );
@@ -1035,7 +1053,8 @@ fn process_gen_commands(
                         results.push(format!("Deleted: {} (with its parent)", name));
                         continue;
                     };
-                    let (records, npcs) = delete_subtree(root, &mut params, &mut commands);
+                    let (records, npcs) =
+                        delete_subtree(root, &mut params, &mut commands, &pending);
                     removed.extend(records);
                     removed_npcs.extend(npcs);
                     results.push(format!("Deleted: {}", name));
@@ -1122,12 +1141,15 @@ fn process_gen_commands(
                     // The record of what was authored (an unset direction
                     // stays unset), so a save doesn't bake the handler's
                     // spawn-time aim into the file.
+                    let record = super::extras::set_light_record(&cmd_for_record, new_id);
+                    pending.spawns.insert(new_ent, record.clone());
+                    pending
+                        .records
+                        .insert(new_ent, super::extras::Authored::new(record.clone()));
                     commands
                         .entity(new_ent)
-                        .insert(super::extras::Authored::new(
-                            super::extras::set_light_record(&cmd_for_record, new_id),
-                        ));
-                    let new_we = snapshot_entity(name, new_ent, new_id, &snap_queries!(params));
+                        .insert(super::extras::Authored::new(record));
+                    let new_we = snapshot_now(name, new_ent, new_id, &params, &pending);
                     params.dirty_tracker.mark_dirty(new_id);
                     if let Some(old_we) = old_light_snapshot {
                         // Replacing existing light: undo restores old, redo re-applies new
@@ -1489,10 +1511,8 @@ fn process_gen_commands(
                 let def_for_record = cmd.behavior.clone();
                 // Snapshot before adding behavior for undo
                 let pre_snapshot = params.registry.get_entity(&cmd.entity).and_then(|e| {
-                    params
-                        .registry
-                        .get_id(e)
-                        .map(|id| snapshot_entity(&cmd.entity, e, id, &snap_queries!(params)))
+                    let id = params.registry.get_id(e)?;
+                    Some(snapshot_now(&cmd.entity, e, id, &params, &pending))
                 });
                 let entity_name = cmd.entity.clone();
                 let resp = behaviors::handle_add_behavior(
@@ -1520,6 +1540,7 @@ fn process_gen_commands(
                         })
                         .ok()
                         .unwrap_or_else(|| vec![wt::BehaviorDef::from(&def_for_record)]);
+                    pending.behaviors.insert(e, live.clone());
                     update_record(&params, &mut commands, e, move |we| we.behaviors = live);
                 }
                 if let GenResponse::BehaviorAdded { .. } = &resp
@@ -1527,7 +1548,7 @@ fn process_gen_commands(
                     && let Some(e) = params.registry.get_entity(&entity_name)
                     && let Some(id) = params.registry.get_id(e)
                 {
-                    let new_we = snapshot_entity(&entity_name, e, id, &snap_queries!(params));
+                    let new_we = snapshot_now(&entity_name, e, id, &params, &pending);
                     params.undo_stack.record(
                         wt::EditOp::Batch {
                             ops: vec![wt::EditOp::delete(id), wt::EditOp::spawn(new_we)],
@@ -1537,7 +1558,7 @@ fn process_gen_commands(
                         },
                         None,
                     );
-                    let npcs = npc_restores(&params, [(id, e)]);
+                    let npcs = npc_restores(&params, &pending, [(id, e)]);
                     params.undo_stack.record_npcs(npcs.clone(), npcs);
                 }
                 resp
@@ -1548,10 +1569,8 @@ fn process_gen_commands(
             } => {
                 // Snapshot before removing behavior for undo
                 let pre_snapshot = params.registry.get_entity(&entity).and_then(|e| {
-                    params
-                        .registry
-                        .get_id(e)
-                        .map(|id| snapshot_entity(&entity, e, id, &snap_queries!(params)))
+                    let id = params.registry.get_id(e)?;
+                    Some(snapshot_now(&entity, e, id, &params, &pending))
                 });
                 let entity_name = entity.clone();
                 let resp = behaviors::handle_remove_behavior(
@@ -1577,6 +1596,7 @@ fn process_gen_commands(
                         })
                         .ok()
                         .unwrap_or_default();
+                    pending.behaviors.insert(e, live.clone());
                     update_record(&params, &mut commands, e, move |we| we.behaviors = live);
                 }
                 if let GenResponse::BehaviorRemoved { count, .. } = &resp
@@ -1585,7 +1605,7 @@ fn process_gen_commands(
                     && let Some(e) = params.registry.get_entity(&entity_name)
                     && let Some(id) = params.registry.get_id(e)
                 {
-                    let new_we = snapshot_entity(&entity_name, e, id, &snap_queries!(params));
+                    let new_we = snapshot_now(&entity_name, e, id, &params, &pending);
                     params.undo_stack.record(
                         wt::EditOp::Batch {
                             ops: vec![wt::EditOp::delete(id), wt::EditOp::spawn(new_we)],
@@ -1595,7 +1615,7 @@ fn process_gen_commands(
                         },
                         None,
                     );
-                    let npcs = npc_restores(&params, [(id, e)]);
+                    let npcs = npc_restores(&params, &pending, [(id, e)]);
                     params.undo_stack.record_npcs(npcs.clone(), npcs);
                 }
                 resp
@@ -1848,7 +1868,7 @@ fn process_gen_commands(
                         cleared.push((id, *ent));
                     }
                 }
-                let cleared_npcs = npc_restores(&params, cleared);
+                let cleared_npcs = npc_restores(&params, &pending, cleared);
 
                 let resp = handle_clear_scene(
                     keep_camera,
@@ -1992,7 +2012,7 @@ fn process_gen_commands(
             GenCommand::SpawnNpc(p) => {
                 let name = p.name.clone();
                 let wid = params.next_entity_id.alloc();
-                let entity = crate::character::spawn_npc(
+                let (entity, npc, behavior) = crate::character::spawn_npc(
                     &mut commands,
                     &mut params.meshes,
                     &mut params.materials,
@@ -2011,6 +2031,25 @@ fn process_gen_commands(
                 // its walk moves the scene's transform, not this.
                 let mut record = wt::WorldEntity::new(wid.0, &name);
                 record.transform.position = p.position;
+                // An undo or redo of it, or an edit later this frame, reads
+                // these: the marker, walk and record are deferred inserts.
+                let mut spawned = record.clone();
+                spawned.material = Some(wt::MaterialDef {
+                    color: crate::character::npc::NPC_COLOR,
+                    ..Default::default()
+                });
+                pending.spawns.insert(entity, spawned);
+                pending
+                    .records
+                    .insert(entity, super::extras::Authored::new(record.clone()));
+                pending.npcs.insert(
+                    entity,
+                    NpcRestore {
+                        npc,
+                        behavior,
+                        dialogue: None,
+                    },
+                );
                 commands
                     .entity(entity)
                     .insert(super::extras::Authored::new(record));
@@ -2028,6 +2067,7 @@ fn process_gen_commands(
                 };
                 let npc_name = p.npc_id.clone();
                 let tree = crate::character::DialogueTree::from(p);
+                pending.dialogues.insert(entity, tree.clone());
                 commands.entity(entity).insert(tree);
                 let _ = channel_res
                     .channels
@@ -4649,11 +4689,18 @@ fn process_gen_commands(
                     && let Some(id) = params.registry.get_id(bevy_ent)
                 {
                     params.dirty_tracker.mark_dirty(id);
-                    // Record undo: inverse of spawn is delete
-                    let we = snapshot_entity(name, bevy_ent, id, &snap_queries!(params));
-                    params
-                        .undo_stack
-                        .record(wt::EditOp::spawn(we), wt::EditOp::delete(id), None);
+                    // Record undo: inverse of spawn is delete, the redo
+                    // from the spawn as the frame has it.
+                    if params.undo_stack.revision() == revision_before {
+                        let we = snapshot_now(name, bevy_ent, id, &params, &pending);
+                        params.undo_stack.record(
+                            wt::EditOp::spawn(we),
+                            wt::EditOp::delete(id),
+                            None,
+                        );
+                        let npcs = npc_restores(&params, &pending, [(id, bevy_ent)]);
+                        params.undo_stack.record_npcs(NpcRestores::new(), npcs);
+                    }
                 }
             }
             GenResponse::Modified { name }
@@ -5525,7 +5572,7 @@ fn handle_spawn_primitive(
             },
             parametric,
             crate::terrain::TerrainFollower,
-            super::extras::Authored::new(record),
+            super::extras::Authored::new(record.clone()),
         ))
         .id();
 
@@ -5543,6 +5590,12 @@ fn handle_spawn_primitive(
         transform,
         parent,
     );
+    // The whole record, shape and material included, for an undo or redo
+    // record or an edit later this frame.
+    pending.spawns.insert(entity, record.clone());
+    pending
+        .records
+        .insert(entity, super::extras::Authored::new(record));
 
     GenResponse::Spawned {
         name: cmd.name,
@@ -5767,28 +5820,15 @@ fn modify_entity(
     }
     // An NPC's walk before the edit, from its start: an earlier edit this
     // frame changed the component in place, so it holds what that left.
-    let npc_now =
-        |params: &GenCommandParams| npc_restore(params, params.registry.get_entity(&cmd.name)?);
-    let npc_before = npc_now(params);
-    // Snapshot before modify so we can undo, with what an earlier edit
-    // this frame set: the scene does not hold it yet.
+    let npc_before = params
+        .registry
+        .get_entity(&cmd.name)
+        .and_then(|e| npc_restore(params, pending, e));
+    // Snapshot before modify so we can undo, with what an earlier edit or
+    // the spawn this frame set: the scene does not hold it yet.
     let pre_snapshot = params.registry.get_entity(&cmd.name).and_then(|e| {
-        let mut we = params
-            .registry
-            .get_id(e)
-            .map(|id| snapshot_entity(&cmd.name, e, id, &snap_queries!(params)))?;
-        if let Some(record) = pending.records.get(&e) {
-            we.transform = record.entity.transform.clone();
-        } else if let Some(t) = pending.transforms.get(&e) {
-            let (x, y, z) = t.rotation.to_euler(EulerRot::XYZ);
-            we.transform.position = t.translation.to_array();
-            we.transform.rotation_degrees = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
-            we.transform.scale = t.scale.to_array();
-        }
-        if let Some(&parent) = pending.parents.get(&e) {
-            we.parent = parent.and_then(|p| params.registry.get_id(p));
-        }
-        Some(we)
+        let id = params.registry.get_id(e)?;
+        Some(snapshot_now(&cmd.name, e, id, params, pending))
     });
     // A new parent: the frames the behaviors' authored transform
     // moves between, read before the reparent is applied. The
@@ -5882,9 +5922,9 @@ fn modify_entity(
     if let GenResponse::Modified { .. } = &resp
         && let Some((entity, _, _)) = reframe
         && let Some(change) = &change
-        && let Ok(mut npc_beh) = params.npc_behaviors.get_mut(entity)
+        && let Some(npc_beh) = npc_walk(params, pending, entity)
     {
-        match npc_beh.as_mut() {
+        match npc_beh {
             crate::character::npc::NpcBehavior::Wander {
                 spawn_position,
                 target_position,
@@ -5933,9 +5973,9 @@ fn modify_entity(
         // Update NPC wander center / patrol waypoints, the
         // center from the edit, not the pose the walk left.
         if let Some(new_pos) = cmd.position
-            && let Ok(mut npc_beh) = params.npc_behaviors.get_mut(entity)
+            && let Some(npc_beh) = npc_walk(params, pending, entity)
         {
-            match npc_beh.as_mut() {
+            match npc_beh {
                 crate::character::npc::NpcBehavior::Wander {
                     spawn_position,
                     target_position,
@@ -5961,20 +6001,55 @@ fn modify_entity(
             }
         }
     }
+    // An NPC spawned this frame: its walk is a deferred insert, so the
+    // edit's change to it goes in after.
+    if let GenResponse::Modified { .. } = &resp
+        && let Some(e) = params.registry.get_entity(&cmd.name)
+        && let Some(restore) = pending.npcs.get(&e)
+    {
+        commands.entity(e).insert(restore.behavior.clone());
+    }
     let record = match (&resp, pre_snapshot) {
         (GenResponse::Modified { .. }, Some(old_we)) => {
             let mut new_we = old_we.clone();
             apply_modify_to_snapshot(&mut new_we, cmd, change.as_ref());
             params.dirty_tracker.mark_dirty(old_we.id);
+            // One spawned this frame is, from here, as this edit left it.
+            if let Some(e) = params.registry.get_entity(&cmd.name)
+                && let Some(spawned) = pending.spawns.get_mut(&e)
+            {
+                *spawned = new_we.clone();
+            }
             Some((old_we, new_we))
         }
         _ => None,
     };
     let npc = match (&record, npc_before) {
-        (Some(_), Some(before)) => npc_now(params).map(|after| (before, after)),
+        (Some(_), Some(before)) => params
+            .registry
+            .get_entity(&cmd.name)
+            .and_then(|e| npc_restore(params, pending, e))
+            .map(|after| (before, after)),
         _ => None,
     };
     (resp, record, npc)
+}
+
+/// An NPC's walk for an edit to change: the pending one for an NPC
+/// spawned this frame, whose component is a deferred insert.
+fn npc_walk<'a>(
+    params: &'a mut GenCommandParams,
+    pending: &'a mut PendingEdits,
+    entity: Entity,
+) -> Option<&'a mut crate::character::npc::NpcBehavior> {
+    match pending.npcs.get_mut(&entity) {
+        Some(restore) => Some(&mut restore.behavior),
+        None => params
+            .npc_behaviors
+            .get_mut(entity)
+            .ok()
+            .map(|walk| walk.into_inner()),
+    }
 }
 
 /// What the edits this frame set, whose commands are still deferred: the
@@ -5985,6 +6060,16 @@ pub(crate) struct PendingEdits {
     parents: std::collections::HashMap<Entity, Option<Entity>>,
     transforms: std::collections::HashMap<Entity, Transform>,
     records: std::collections::HashMap<Entity, super::extras::Authored>,
+    /// Each entity spawned this frame as the frame has it: what its spawn
+    /// knew, with the edits after it applied. An undo or redo record of it
+    /// is taken from this, since the scene holds none of it yet.
+    spawns: std::collections::HashMap<Entity, wt::WorldEntity>,
+    /// What makes an NPC spawned this frame one.
+    npcs: std::collections::HashMap<Entity, NpcRestore>,
+    /// Behaviors set this frame, whose component may be a deferred insert.
+    behaviors: std::collections::HashMap<Entity, Vec<wt::BehaviorDef>>,
+    /// Dialogues set this frame.
+    dialogues: std::collections::HashMap<Entity, crate::character::DialogueTree>,
 }
 
 impl PendingEdits {
@@ -6008,8 +6093,58 @@ pub(crate) fn register_spawned(
     transform: Transform,
     parent: Option<Entity>,
 ) {
+    let mut record = wt::WorldEntity::new(id.0, &name);
+    record.transform = world_transform(&transform);
+    record.parent = parent.and_then(|p| registry.get_id(p));
+    pending.spawns.insert(entity, record);
     registry.insert_with_id(name, entity, id);
     pending.spawned(entity, transform, parent);
+}
+
+/// A transform as the format holds it.
+fn world_transform(t: &Transform) -> wt::WorldTransform {
+    let (x, y, z) = t.rotation.to_euler(EulerRot::XYZ);
+    wt::WorldTransform {
+        position: t.translation.to_array(),
+        rotation_degrees: [x.to_degrees(), y.to_degrees(), z.to_degrees()],
+        scale: t.scale.to_array(),
+        visible: true,
+    }
+}
+
+/// An entity as the frame has it, for an undo or redo record: one spawned
+/// this frame from what its spawn knew and the edits after it, since the
+/// scene holds none of it until the commands apply; any other from the
+/// scene, with the transform and parent edits this frame set. Behaviors
+/// set this frame count either way.
+fn snapshot_now(
+    name: &str,
+    entity: Entity,
+    id: wt::EntityId,
+    params: &GenCommandParams,
+    pending: &PendingEdits,
+) -> wt::WorldEntity {
+    let mut we = match pending.spawns.get(&entity) {
+        Some(spawned) => spawned.clone(),
+        None => {
+            let mut we = snapshot_entity(name, entity, id, &snap_queries!(params));
+            if let Some(record) = pending.records.get(&entity) {
+                we.transform = record.entity.transform.clone();
+            } else if let Some(t) = pending.transforms.get(&entity) {
+                let visible = we.transform.visible;
+                we.transform = world_transform(t);
+                we.transform.visible = visible;
+            }
+            if let Some(&parent) = pending.parents.get(&entity) {
+                we.parent = parent.and_then(|p| params.registry.get_id(p));
+            }
+            we
+        }
+    };
+    if let Some(behaviors) = pending.behaviors.get(&entity) {
+        we.behaviors = behaviors.clone();
+    }
+    we
 }
 
 /// Where an entity is in the world as of the edits and spawns this frame:
@@ -6314,7 +6449,8 @@ fn handle_define_creation(
         if params.registry.contains_name(&name) && !members.iter().any(|(n, _, _)| *n == name) {
             return error(format!("An entity named '{name}' already exists"));
         }
-        let removed_npcs = npc_restores(params, members.iter().map(|(_, e, id)| (*id, *e)));
+        let removed_npcs =
+            npc_restores(params, pending, members.iter().map(|(_, e, id)| (*id, *e)));
         for (name, _, id) in &members {
             params.registry.remove_by_name(name);
             params.dirty_tracker.mark_dirty(*id);
@@ -6422,13 +6558,14 @@ fn delete_subtree(
     root: Entity,
     params: &mut GenCommandParams,
     commands: &mut Commands,
+    pending: &PendingEdits,
 ) -> (Vec<wt::WorldEntity>, NpcRestores) {
     let members = subtree(root, &params.registry, &params.parent_query);
     let records: Vec<wt::WorldEntity> = members
         .iter()
-        .map(|(name, e, id)| snapshot_entity(name, *e, *id, &snap_queries!(params)))
+        .map(|(name, e, id)| snapshot_now(name, *e, *id, params, pending))
         .collect();
-    let npcs = npc_restores(params, members.iter().map(|(_, e, id)| (*id, *e)));
+    let npcs = npc_restores(params, pending, members.iter().map(|(_, e, id)| (*id, *e)));
     for (name, _, id) in &members {
         params.registry.remove_by_name(name);
         params.dirty_tracker.mark_dirty(*id);
@@ -6995,10 +7132,15 @@ pub(crate) fn spawn_world_entities(
                     mesh.node_overrides.clone(),
                 ));
             }
-            ec.insert(super::extras::Authored {
+            let authored = super::extras::Authored {
                 entity: we.clone(),
                 part_of,
-            });
+            };
+            if let Some(pending) = pending.as_deref_mut() {
+                pending.spawns.insert(bevy_entity, we.clone());
+                pending.records.insert(bevy_entity, authored.clone());
+            }
+            ec.insert(authored);
         }
 
         if let Some(modulated) = localgpt_world_bevy::modulation::modulated(we) {
@@ -7886,7 +8028,7 @@ fn handle_undo(
         Some(op) => op,
         None => return GenResponse::NothingToUndo,
     };
-    let live = live_dialogues(&op, registry, dialogues);
+    let live = live_dialogues(&op, registry, dialogues, pending);
     let kept = keep_children(&op, registry, children, commands);
 
     let description = apply_edit_op(
@@ -7936,7 +8078,7 @@ fn handle_redo(
         Some(op) => op,
         None => return GenResponse::NothingToRedo,
     };
-    let live = live_dialogues(&op, registry, dialogues);
+    let live = live_dialogues(&op, registry, dialogues, pending);
     let kept = keep_children(&op, registry, children, commands);
 
     let description = apply_edit_op(
@@ -7975,6 +8117,7 @@ fn live_dialogues(
     op: &wt::EditOp,
     registry: &NameRegistry,
     dialogues: &Query<&crate::character::DialogueTree>,
+    pending: &PendingEdits,
 ) -> std::collections::HashMap<wt::EntityId, Option<crate::character::DialogueTree>> {
     let mut live = std::collections::HashMap::new();
     let mut ops = vec![op];
@@ -7983,7 +8126,11 @@ fn live_dialogues(
             wt::EditOp::Batch { ops: inner } => ops.extend(inner),
             wt::EditOp::SpawnEntity { entity: we } => {
                 if let Some(entity) = registry.get_entity_by_id(&we.id) {
-                    live.insert(we.id, dialogues.get(entity).ok().cloned());
+                    let now = pending
+                        .dialogues
+                        .get(&entity)
+                        .or_else(|| dialogues.get(entity).ok());
+                    live.insert(we.id, now.cloned());
                 }
             }
             _ => {}
@@ -10629,6 +10776,289 @@ mod tests {
                 "{when}: guard is an NPC"
             );
         }
+    }
+
+    /// Where `name` is, local to its parent, and whether it has a mesh.
+    fn pose_and_mesh(app: &App, name: &str) -> (Vec3, bool) {
+        let e = entity_named(app, name);
+        (
+            app.world().get::<Transform>(e).unwrap().translation,
+            app.world().get::<Mesh3d>(e).is_some(),
+        )
+    }
+
+    /// A spawn undone and redone comes back where it was spawned, with its
+    /// shape where its record holds one: every spawn tool, and the other
+    /// placing tools as far as their records allow. A raw mesh and a
+    /// teleporter come back as a place with no shape: the format has no
+    /// field for a raw mesh's vertices or a teleporter's pad.
+    #[test]
+    fn a_redone_spawn_comes_back_where_it_was_spawned() {
+        let at = Vec3::new(5.0, 0.0, 0.0);
+        let box_at =
+            || serde_json::json!({"name": "crate", "shape": "Cuboid", "position": [5.0, 0.0, 0.0]});
+        let cases: Vec<(&str, Vec<GenCommand>, &str, bool)> = vec![
+            (
+                "primitive",
+                vec![GenCommand::SpawnPrimitive(
+                    serde_json::from_value(box_at()).unwrap(),
+                )],
+                "crate",
+                true,
+            ),
+            (
+                "batch",
+                vec![GenCommand::SpawnBatch {
+                    entities: vec![serde_json::from_value(box_at()).unwrap()],
+                    expected_revision: None,
+                }],
+                "crate",
+                true,
+            ),
+            (
+                "mesh",
+                vec![GenCommand::SpawnMesh(
+                    serde_json::from_value(serde_json::json!({
+                        "name": "crate",
+                        "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                        "indices": [0, 1, 2], "position": [5.0, 0.0, 0.0],
+                    }))
+                    .unwrap(),
+                )],
+                "crate",
+                false,
+            ),
+            (
+                "light",
+                vec![GenCommand::SetLight(
+                    serde_json::from_value(serde_json::json!({
+                        "name": "crate", "light_type": "point", "position": [5.0, 0.0, 0.0],
+                    }))
+                    .unwrap(),
+                )],
+                "crate",
+                false,
+            ),
+            (
+                "teleporter",
+                vec![GenCommand::AddTeleporter(
+                    serde_json::from_value(serde_json::json!({
+                        "label": "crate", "position": [5.0, 0.0, 0.0],
+                        "destination": [0.0, 0.0, 0.0],
+                    }))
+                    .unwrap(),
+                )],
+                "crate",
+                false,
+            ),
+        ];
+        for (tool, cmds, name, mesh) in cases {
+            let (mut app, mut link) = lone_boat(&format!("redo-spawn-{tool}"));
+            for cmd in cmds {
+                step(&mut app, &mut link, cmd);
+            }
+            assert_eq!(pose_and_mesh(&app, name).0, at, "{tool}: spawned");
+            step(&mut app, &mut link, GenCommand::Undo);
+            assert!(
+                app.world()
+                    .resource::<NameRegistry>()
+                    .get_entity(name)
+                    .is_none(),
+                "{tool}: undone"
+            );
+            step(&mut app, &mut link, GenCommand::Redo);
+            assert_eq!(pose_and_mesh(&app, name), (at, mesh), "{tool}: redone");
+            if tool == "light" {
+                assert!(
+                    app.world()
+                        .get::<PointLight>(entity_named(&app, name))
+                        .is_some(),
+                    "light: redone as a light"
+                );
+            }
+        }
+    }
+
+    /// A dialogue set in the same frame as an undo of an edit to the NPC
+    /// is the one the NPC comes back with.
+    #[test]
+    fn a_dialogue_set_in_the_frame_of_an_undo_is_kept() {
+        let (mut app, mut link, _) = walked_tool_npc("dialogue-undo-frame");
+        step(&mut app, &mut link, say("Old"));
+        step(&mut app, &mut link, move_guard());
+        one_frame(&mut app, &mut link, vec![say("New"), GenCommand::Undo]);
+        assert_eq!(guard_says(&app).as_deref(), Some("New"));
+    }
+
+    /// An instance undone and redone comes back where it was placed, its
+    /// parts with their shapes.
+    #[test]
+    fn a_redone_instance_comes_back_where_it_was_placed() {
+        let (mut app, mut link) = lone_boat("redo-instance");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnPrimitive(
+                serde_json::from_value(serde_json::json!({"name": "plank", "shape": "Cuboid"}))
+                    .unwrap(),
+            ),
+        );
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DefineCreation(
+                serde_json::from_value(
+                    serde_json::json!({"name": "pier", "entities": ["plank"], "replace": false}),
+                )
+                .unwrap(),
+            ),
+        );
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnInstance(
+                serde_json::from_value(serde_json::json!({
+                    "creation": "pier", "name": "pier_1", "position": [5.0, 0.0, 0.0],
+                }))
+                .unwrap(),
+            ),
+        );
+        for cmd in [GenCommand::Undo, GenCommand::Redo] {
+            step(&mut app, &mut link, cmd);
+        }
+        assert_eq!(pose_and_mesh(&app, "pier_1").0, Vec3::new(5.0, 0.0, 0.0));
+        assert!(pose_and_mesh(&app, "pier_1/plank").1, "the part's shape");
+    }
+
+    /// An edit in the frame of the spawn is saved, and its undo brings the
+    /// entity back with its shape where it was spawned.
+    #[test]
+    fn an_edit_in_the_frame_of_its_spawn_is_saved_and_undone_with_its_shape() {
+        let (mut app, mut link) = lone_boat("edit-in-spawn-frame");
+        let mut moved = modify_cmd("crate");
+        moved.position = Some([7.0, 0.0, 0.0]);
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![
+                GenCommand::SpawnPrimitive(
+                    serde_json::from_value(serde_json::json!({
+                        "name": "crate", "shape": "Cuboid", "position": [5.0, 0.0, 0.0],
+                    }))
+                    .unwrap(),
+                ),
+                GenCommand::ModifyEntity(moved),
+            ],
+        );
+        assert_eq!(
+            pose_and_mesh(&app, "crate"),
+            (Vec3::new(7.0, 0.0, 0.0), true)
+        );
+        let resp = link.send(
+            &mut app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: "edit_in_spawn_frame".into(),
+                description: None,
+                path: None,
+            }),
+        );
+        let GenResponse::WorldSaved { path, .. } = resp else {
+            panic!("{resp:?}");
+        };
+        let text = std::fs::read_to_string(Path::new(&path).join("world.ron")).unwrap();
+        let saved: wt::WorldManifest = ron::from_str(&text).unwrap();
+        let crate_ = saved.entities.iter().find(|e| e.name.as_str() == "crate");
+        assert_eq!(
+            crate_.map(|e| e.transform.position),
+            Some([7.0, 0.0, 0.0]),
+            "saved where it was moved"
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        assert_eq!(
+            pose_and_mesh(&app, "crate"),
+            (Vec3::new(5.0, 0.0, 0.0), true),
+            "the move undone"
+        );
+    }
+
+    /// An NPC spawned and edited in the same frame takes the edit, its
+    /// patrol included, and the edit undoes to the NPC.
+    #[test]
+    fn an_npc_spawned_and_edited_in_one_frame_takes_the_edit() {
+        use crate::character::npc::NpcBehavior;
+        let workspace =
+            std::env::temp_dir().join(format!("gen-npc-spawn-frame-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        let params: crate::character::SpawnNpcParams = serde_json::from_value(serde_json::json!({
+            "name": "guard", "position": [1.0, 0.0, 0.0], "behavior": "patrol",
+            "patrol_points": [[1.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        }))
+        .unwrap();
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![GenCommand::SpawnNpc(params), move_guard()],
+        );
+        let guard = entity_named(&app, "guard");
+        match app.world().get::<NpcBehavior>(guard) {
+            Some(NpcBehavior::Patrol { points, .. }) => assert_eq!(
+                points,
+                &[Vec3::new(11.0, 0.0, 0.0), Vec3::new(15.0, 0.0, 0.0)]
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(record_position(&app, guard), Vec3::new(11.0, 0.0, 0.0));
+        step(&mut app, &mut link, GenCommand::Undo);
+        assert_guard_is_an_npc(&mut app, "the move undone");
+    }
+
+    /// A behavior added to an entity that had none, undone and redone, is
+    /// back.
+    #[test]
+    fn a_redone_behavior_on_an_entity_without_any_is_back() {
+        let (mut app, mut link) = lone_boat("redo-first-behavior");
+        let bob = AddBehaviorCmd {
+            entity: "boat".into(),
+            behavior_id: None,
+            behavior: BehaviorDef::Bob {
+                axis: [0.0, 1.0, 0.0],
+                amplitude: 0.5,
+                frequency: 1.0,
+                phase: 0.0,
+            },
+        };
+        step(&mut app, &mut link, GenCommand::AddBehavior(bob));
+        for cmd in [GenCommand::Undo, GenCommand::Redo] {
+            step(&mut app, &mut link, cmd);
+        }
+        let count = app
+            .world()
+            .get::<EntityBehaviors>(entity_named(&app, "boat"))
+            .map(|b| b.behaviors.len());
+        assert_eq!(count, Some(1));
+    }
+
+    /// `gen_add_npc` undone and redone brings back the NPC: marker, walk,
+    /// body and nameplate.
+    #[test]
+    fn a_redone_add_npc_brings_back_the_npc() {
+        let (mut app, mut link, _) = walked_tool_npc("redo-add-npc");
+        step(&mut app, &mut link, GenCommand::Undo);
+        assert!(
+            app.world()
+                .resource::<NameRegistry>()
+                .get_entity("guard")
+                .is_none()
+        );
+        step(&mut app, &mut link, GenCommand::Redo);
+        assert_guard_is_an_npc(&mut app, "redone");
+        assert_eq!(
+            app.world()
+                .get::<Transform>(entity_named(&app, "guard"))
+                .unwrap()
+                .translation,
+            Vec3::new(1.0, 0.0, 0.0)
+        );
     }
 
     /// `gen_spawn_primitive` and `gen_spawn_mesh` refuse a parent that does

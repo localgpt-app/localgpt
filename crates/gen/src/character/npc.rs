@@ -114,13 +114,17 @@ impl Default for SpawnNpcParams {
     }
 }
 
-/// Spawn an NPC entity.
+/// The colour of an NPC's body.
+pub const NPC_COLOR: [f32; 4] = [0.6, 0.4, 0.3, 1.0];
+
+/// Spawn an NPC entity, and hand back the marker and walk it was given:
+/// they are deferred inserts the caller's later edits in the frame read.
 pub fn spawn_npc(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
     params: &SpawnNpcParams,
-) -> Entity {
+) -> (Entity, Npc, NpcBehavior) {
     let position = Vec3::from_array(params.position);
 
     // Determine behavior
@@ -159,13 +163,21 @@ pub fn spawn_npc(
         name: params.name.clone(),
         dialogue_id: params.dialogue_id.clone(),
     };
+    let [r, g, b, a] = NPC_COLOR;
     let material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.6, 0.4, 0.3),
+        base_color: Color::srgba(r, g, b, a),
         ..default()
     });
-    make_npc(commands, npc_entity, meshes, npc, behavior, material);
+    make_npc(
+        commands,
+        npc_entity,
+        meshes,
+        npc.clone(),
+        behavior.clone(),
+        material,
+    );
 
-    npc_entity
+    (npc_entity, npc, behavior)
 }
 
 /// Make an entity an NPC: its marker and walk, its body (a capsule, as a
