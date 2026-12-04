@@ -17,6 +17,7 @@ mod bar;
 mod document;
 mod drive;
 mod history;
+mod keys;
 mod scene;
 mod share;
 mod state;
@@ -258,6 +259,8 @@ struct Shell {
     scene: scene::Scene,
     document: document::Document,
     history: history::History,
+    /// Every key, opened from the bar or with `?`.
+    keymap: keys::KeyMap,
     /// Where the panels are: the page's columns, until a hand moves them.
     layout: tiles::Layout,
     state: State,
@@ -305,6 +308,7 @@ impl Shell {
             scene: scene::Scene::new(),
             document: document::Document::new(),
             history: history::History::default(),
+            keymap: keys::KeyMap::default(),
             layout,
             state: State::default(),
             started: Instant::now(),
@@ -332,6 +336,27 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// The panel the keys go to: the world, a terminal, the document's text
+    /// or its find bar, another text field, the timeline, or none of them.
+    fn keys_holder(&self, ctx: &egui::Context) -> keys::Where {
+        use keys::Where;
+        if self.world.has_keys() {
+            Where::World
+        } else if self.terminals.has_keys(ctx) {
+            Where::Terminal
+        } else if let Some(at) = self.document.has_keys(ctx) {
+            at
+        } else if ctx.text_edit_focused() {
+            Where::Field
+        } else if self.timeline.has_keys() && !ctx.egui_wants_keyboard_input() {
+            Where::Timeline
+        } else {
+            Where::Anywhere
+        }
+    }
+}
+
 impl eframe::App for Shell {
     fn on_exit(&mut self) {
         self.layout.on_exit();
@@ -351,9 +376,23 @@ impl eframe::App for Shell {
         let ctx = ui.ctx().clone();
         self.check_shot(&ctx);
 
+        // Who has the keys, as the panels left them last frame: the strip's
+        // context, and whether `?` is a key here or a character typed.
+        let holder = self.keys_holder(&ctx);
+        if self.keymap.asked(&ctx, holder == keys::Where::World) {
+            self.keymap.toggle();
+        }
         egui::Panel::top("bar").show(ui, |ui| {
-            self.bar.ui(ui, &self.state, &self.end, &mut self.layout)
+            self.bar.ui(
+                ui,
+                &self.state,
+                &self.end,
+                &mut self.layout,
+                &mut self.keymap,
+            )
         });
+        let now = keys::Now::new(holder, &self.state);
+        egui::Panel::bottom("hints").show(ui, |ui| keys::strip(ui, &now));
         // The rest are tiles: the left column (the document, a live
         // canvas's history, the world's things), the world, the terminals,
         // and the timeline across their foot, until a hand moves them. Their
@@ -388,6 +427,7 @@ impl eframe::App for Shell {
         if let Some(track) = self.scene.take_reveal() {
             self.timeline.reveal(track);
         }
+        self.keymap.ui(&ctx);
         // The world moves on its own: show its newest frame.
         ctx.request_repaint_after(Duration::from_millis(16));
     }

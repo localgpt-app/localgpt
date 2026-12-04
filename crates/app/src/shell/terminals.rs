@@ -45,6 +45,8 @@ pub struct Terminals {
     /// picked or left in front by a hand here is typed into at once, as in
     /// any terminal, without a click in it first.
     focus: bool,
+    /// The tab in front's screen, as egui knows it: whether it has the keys.
+    screen: Option<egui::Id>,
 }
 
 impl Terminals {
@@ -57,11 +59,18 @@ impl Terminals {
             born: Instant::now(),
             made: 0,
             focus: false,
+            screen: None,
         };
         if open {
             terminals.open();
         }
         terminals
+    }
+
+    /// A terminal has the keys: everything typed goes to its program.
+    pub fn has_keys(&self, ctx: &egui::Context) -> bool {
+        self.screen
+            .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
     }
 
     /// A tab id no other page has: a phone opens tabs too.
@@ -257,6 +266,7 @@ impl Terminals {
             });
         }
         let id = ui.scope_id().with(("terminal", &tab.id));
+        self.screen = Some(id);
         let focus = std::mem::take(&mut self.focus);
         let asks = tab.screen.show(ui, id, &mut self.style, blink, focus);
         if asks.focused {

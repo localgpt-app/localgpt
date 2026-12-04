@@ -44,7 +44,7 @@ A song opens as the world Verse builds for it. The on-device analysis — tempo,
 
 ### A package {#package}
 
-A folder holding a `.world`'s `manifest.json` opens as a **live canvas**: the window holds the world's authority and serves the folder's local API, and no agent runs in the window. Agents — Claude Code, Codex, `localgpt world`, a script — change the world through batches of ops, each committed whole or refused with a reason; you edit by hand with handles in the viewport. The history panel draws the log as a graph, newest at the top and one lane per branch, with **main**'s head marked; a click on an entry shows the world as it was then, and the transport under the graph steps through the entries in the order they were written, or plays them. Moving through history writes nothing. A previs package's shots are on the [timeline](#timeline), where they are trimmed and moved like clips. This is the mode previs boards open in; the whole of it, the editing keys included, is on the [Live canvas](/docs/gen/live-canvas/) page.
+A folder holding a `.world`'s `manifest.json` opens as a **live canvas**: the window holds the world's authority and serves the folder's local API, and no agent runs in the window. Agents — Claude Code, Codex, `localgpt world`, a script — change the world through batches of ops, each committed whole or refused with a reason; you edit by hand with handles in the viewport. The history panel draws the log as a graph, newest at the top and one lane per branch, with **main**'s head marked; a click on an entry shows the world as it was then, and the transport under the graph steps through the entries in the order they were written, or plays them. Moving through history writes nothing. A previs package's shots are on the [timeline](#timeline), where they are trimmed and moved like clips. This is the mode previs boards open in; the whole of it is on the [Live canvas](/docs/gen/live-canvas/) page, and its editing keys are under [Keys](#keys).
 
 ## The timeline {#timeline}
 
@@ -106,19 +106,53 @@ Under it, **Join a session** takes an address, or finds the sessions on this net
 
 ## Keys {#keys}
 
-| Key | What it does |
-|-----|--------------|
-| **W A S D**, mouse | In the world: fly and look; **Q** descends, Space rises |
-| **1–9** | Look through a shot (a previs package); **Esc** hands the free camera back |
-| **Esc** | Clear the selection |
-| **Space** | In the timeline: play and pause |
-| **← →**, **Shift+← →** | In the timeline: a beat back or on (a second with no beat grid); the previous or the next cut |
-| **Home**, **End** | In the timeline: to the start, to the end |
-| **Enter**, **Esc** | Accept or reject an agent's proposal, in the world or the timeline |
-| **⌥** while dragging | In the timeline: no snapping |
-| **⌘C ⌘V ⌘A ⌘Z** | In a field or the document: copy, paste, select all, undo |
-| **⌘F** | In the document editor: find |
-| **Shift+Enter** | In an agent's terminal: a new line |
+**Keys** in the bar, or **?** wherever nothing is being typed, opens this list in the app, and a quiet line under the panels shows the few keys that apply to what has the keys now. ⌘ is Command.
+
+| Where | Key | What it does |
+|-------|-----|--------------|
+| Anywhere | **?** | Open or close this list of keys (Esc closes it too); not while a field, the document or a terminal has the keys |
+| World | **W A S D** | Fly forward, left, back and right (not while looking through a shot) |
+| World | **Space**, **Q** | Rise, descend |
+| World | **Right-drag** | Look around |
+| World | **⌥ + right-drag** | Orbit the camera around the selection |
+| World | **Wheel** | Fly faster or slower |
+| World | **Click**, **Shift-click**, **⌘-click** | Select a thing; with Shift or ⌘, add it to the selection or take it out |
+| World | **Esc** | Clear the selection |
+| Live canvas | **Enter**, **Esc** | Accept or reject an agent's proposal, with review on (LOCALGPT_REVIEW=1) |
+| Live canvas | **1–9** | Look through a shot by its number; Esc hands the free camera back |
+| Live canvas | **Drag** | Move what is dragged along the ground; with ⌥ held, up and down |
+| Live canvas | **Drag on nothing**, **Shift-drag** | Select what the box encloses; with Shift, add it to the selection |
+| Live canvas | **Drag a handle** | Move along an axis (an arrow), turn about one (a ring), scale (the cube) |
+| Live canvas | **⌥-drag an arrow** | Scale along the thing's own matching axis |
+| Live canvas | **⌘ while dragging** | Snap the other way from Y |
+| Live canvas | **← → ↑ ↓** | Nudge the selection one grid step, along the axis nearest the view |
+| Live canvas | **PgUp**, **PgDn** | Nudge the selection up, down |
+| Live canvas | **,**, **.** | Turn the selection one angle step left, right |
+| Live canvas | **-**, **=** | Scale the selection down, up by one step (÷1.1, ×1.1) |
+| Live canvas | **Delete**, **Backspace** | Delete the selection, with what is under it |
+| Live canvas | **⌘D** | Duplicate the selection beside it |
+| Live canvas | **⌘G** | Group the selection under a new empty at its centre |
+| Live canvas | **Y** | Snapping to the grid and the angle step, on or off |
+| Live canvas | **L** | The handles along the world's axes, or the thing's own |
+| Live canvas | **⌘Z** | Undo your own newest change on the branch on screen |
+| Live canvas | **⌥⌘Z** | Undo anyone's newest change |
+| Live canvas | **Shift+⌘Z** | Redo your newest undo |
+| Timeline | **Space** | Play, pause |
+| Timeline | **←**, **→** | A beat back or on (a second with no beat grid) |
+| Timeline | **Shift+←**, **Shift+→** | To the cut before, the cut after |
+| Timeline | **Home**, **End** | To the start, to the end |
+| Timeline | **Enter**, **Esc** | Accept or reject an agent's proposal, with review on (LOCALGPT_REVIEW=1) |
+| Timeline | **Esc** | Let go of the selected shot; during a drag, let go without writing |
+| Timeline | **⌥ while dragging** | No snapping |
+| Timeline | **⌘ + wheel** | Zoom about the pointer |
+| Document | **⌘F** | Find in the text |
+| Find bar | **Enter**, **Shift+Enter** | The next match, the one before |
+| Find bar | **Esc** | Close the find bar, back to the text |
+| Text fields | **⌘C**, **⌘X**, **⌘V** | Copy, cut, paste |
+| Text fields | **⌘A** | Select all |
+| Text fields | **⌘Z**, **Shift+⌘Z** | Undo, redo |
+| Terminal | **Shift+Enter** | A new line, the way an agent's prompt expects one |
+| Terminal | **⌘C**, **⌘V** | Copy the selected text, paste; every other key goes to the program |
 
 The keys go where the last click went: typing in a panel or a terminal never moves the world, and keys in the world never reach a panel.
 

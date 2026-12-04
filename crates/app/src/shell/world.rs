@@ -466,6 +466,11 @@ impl Panel {
         }
     }
 
+    /// The world has the keys: it was clicked into, and nothing since.
+    pub fn has_keys(&self) -> bool {
+        self.focused
+    }
+
     fn send(&self, input: Input) {
         if matches!(
             input,
