@@ -146,6 +146,7 @@ impl OpsApplier<'_, '_> {
             &mut self.commands,
             &mut self.registry,
             &mut self.next_entity_id,
+            None,
         );
     }
 
@@ -413,6 +414,7 @@ impl OpsApplier<'_, '_> {
                             &mut self.commands,
                             &mut self.registry,
                             &mut self.next_entity_id,
+                            None,
                         );
                     }
                     None => {

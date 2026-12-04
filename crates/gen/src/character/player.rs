@@ -122,6 +122,14 @@ pub struct SpawnPlayerParams {
     pub collision_height: f32,
 }
 
+impl SpawnPlayerParams {
+    /// Where the player is placed: at its position, turned about Y only.
+    pub fn transform(&self) -> Transform {
+        Transform::from_translation(Vec3::from_array(self.position))
+            .with_rotation(Quat::from_rotation_y(self.rotation[1].to_radians()))
+    }
+}
+
 fn default_spawn_position() -> [f32; 3] {
     [0.0, 1.0, 0.0]
 }
@@ -192,9 +200,6 @@ pub fn spawn_player(
     scheme_configs: &mut ResMut<Assets<PlayerSchemeConfig>>,
     params: &SpawnPlayerParams,
 ) -> Entity {
-    let position = Vec3::from_array(params.position);
-    let rotation = Quat::from_rotation_y(params.rotation[1].to_radians());
-
     let capsule_mesh = meshes.add(Capsule3d::new(
         params.collision_radius,
         params.collision_height - params.collision_radius * 2.0,
@@ -228,7 +233,7 @@ pub fn spawn_player(
             Player,
             params.to_config(),
             PlayerInput::default(),
-            Transform::from_translation(position).with_rotation(rotation),
+            params.transform(),
             Visibility::default(),
             Mesh3d(capsule_mesh),
             MeshMaterial3d(capsule_material),
@@ -255,9 +260,6 @@ pub fn spawn_player(
     materials: &mut ResMut<Assets<StandardMaterial>>,
     params: &SpawnPlayerParams,
 ) -> Entity {
-    let position = Vec3::from_array(params.position);
-    let rotation = Quat::from_rotation_y(params.rotation[1].to_radians());
-
     let capsule_mesh = meshes.add(Capsule3d::new(
         params.collision_radius,
         params.collision_height - params.collision_radius * 2.0,
@@ -273,7 +275,7 @@ pub fn spawn_player(
             Player,
             params.to_config(),
             PlayerInput::default(),
-            Transform::from_translation(position).with_rotation(rotation),
+            params.transform(),
             Visibility::default(),
             Mesh3d(capsule_mesh),
             MeshMaterial3d(capsule_material),

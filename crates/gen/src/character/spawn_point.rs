@@ -68,11 +68,16 @@ impl Default for KillPlane {
 }
 
 /// Spawn a spawn point entity.
-pub fn spawn_spawn_point(commands: &mut Commands, params: &SpawnPointParams) -> Entity {
-    let position = Vec3::from_array(params.position);
-    // Y-axis rotation only
-    let rotation = Quat::from_rotation_y(params.rotation[1].to_radians());
+impl SpawnPointParams {
+    /// Where the spawn point is placed: at its position, turned about Y
+    /// only.
+    pub fn transform(&self) -> Transform {
+        Transform::from_translation(Vec3::from_array(self.position))
+            .with_rotation(Quat::from_rotation_y(self.rotation[1].to_radians()))
+    }
+}
 
+pub fn spawn_spawn_point(commands: &mut Commands, params: &SpawnPointParams) -> Entity {
     commands
         .spawn((
             Name::new(
@@ -85,7 +90,7 @@ pub fn spawn_spawn_point(commands: &mut Commands, params: &SpawnPointParams) -> 
                 name: params.name.clone(),
                 is_default: params.is_default,
             },
-            Transform::from_translation(position).with_rotation(rotation),
+            params.transform(),
             Visibility::default(),
         ))
         .id()

@@ -1110,6 +1110,7 @@ fn process_gen_commands(
                     &mut commands,
                     &mut params.registry,
                     &mut params.next_entity_id,
+                    &mut pending,
                 );
                 // Record undo: if we replaced an old light, use batch to restore it
                 if let GenResponse::LightSet { ref name } = resp
@@ -1329,6 +1330,7 @@ fn process_gen_commands(
                     &mut commands,
                     &mut params.registry,
                     &mut params.next_entity_id,
+                    Some(&mut pending),
                 );
                 // The record: the attached entity's, or the standalone
                 // emitter's own (registered by the handler above).
@@ -1780,6 +1782,7 @@ fn process_gen_commands(
                                 &mut commands,
                                 &mut params.registry,
                                 &mut params.next_entity_id,
+                                Some(&mut pending),
                             );
                         }
 
@@ -1940,7 +1943,15 @@ fn process_gen_commands(
                     &mut params.materials,
                     &p,
                 );
-                params.registry.insert_with_id(name.clone(), entity, wid);
+                register_spawned(
+                    &mut params.registry,
+                    &mut pending,
+                    name.clone(),
+                    entity,
+                    wid,
+                    p.transform(),
+                    None,
+                );
                 // Switch to Player camera mode so player systems activate
                 *params.camera_mode = avatar::CameraMode::Player;
                 // Attach PlayerCamera to the main_camera so camera_follow_system tracks the player
@@ -1958,7 +1969,15 @@ fn process_gen_commands(
                 let name = p.name.clone().unwrap_or_else(|| "SpawnPoint".to_string());
                 let wid = params.next_entity_id.alloc();
                 let entity = crate::character::spawn_spawn_point(&mut commands, &p);
-                params.registry.insert_with_id(name.clone(), entity, wid);
+                register_spawned(
+                    &mut params.registry,
+                    &mut pending,
+                    name.clone(),
+                    entity,
+                    wid,
+                    p.transform(),
+                    None,
+                );
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -1973,9 +1992,12 @@ fn process_gen_commands(
                     &mut params.materials,
                     &p,
                 );
-                params.registry.insert_with_id(name.clone(), entity, wid);
-                pending.spawned(
+                register_spawned(
+                    &mut params.registry,
+                    &mut pending,
+                    name.clone(),
                     entity,
+                    wid,
                     Transform::from_translation(Vec3::from_array(p.position)),
                     None,
                 );
@@ -2077,6 +2099,7 @@ fn process_gen_commands(
                     alpha_mode: AlphaMode::Blend,
                     ..default()
                 });
+                let transform = Transform::from_translation(position);
                 let entity = commands
                     .spawn((
                         Name::new(name.clone()),
@@ -2086,7 +2109,7 @@ fn process_gen_commands(
                         },
                         Mesh3d(mesh),
                         MeshMaterial3d(material),
-                        Transform::from_translation(position),
+                        transform,
                         Visibility::default(),
                         crate::interaction::InteractionEntity,
                         crate::interaction::ProximityTrigger {
@@ -2100,7 +2123,15 @@ fn process_gen_commands(
                         },
                     ))
                     .id();
-                params.registry.insert_with_id(name.clone(), entity, wid);
+                register_spawned(
+                    &mut params.registry,
+                    &mut pending,
+                    name.clone(),
+                    entity,
+                    wid,
+                    transform,
+                    None,
+                );
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -2247,6 +2278,7 @@ fn process_gen_commands(
                     perceptual_roughness: 0.9,
                     ..default()
                 });
+                let transform = Transform::from_translation(p.position);
                 let entity = commands
                     .spawn((
                         Name::new(name.clone()),
@@ -2256,7 +2288,7 @@ fn process_gen_commands(
                         },
                         Mesh3d(mesh),
                         MeshMaterial3d(material),
-                        Transform::from_translation(p.position),
+                        transform,
                         Visibility::default(),
                         crate::terrain::Terrain {
                             size: p.size,
@@ -2269,7 +2301,15 @@ fn process_gen_commands(
                         },
                     ))
                     .id();
-                params.registry.insert_with_id(name.clone(), entity, wid);
+                register_spawned(
+                    &mut params.registry,
+                    &mut pending,
+                    name.clone(),
+                    entity,
+                    wid,
+                    transform,
+                    None,
+                );
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -2296,6 +2336,7 @@ fn process_gen_commands(
                     ..default()
                 });
                 let pos = p.position.unwrap_or(Vec3::new(0.0, p.height, 0.0));
+                let transform = Transform::from_translation(pos);
                 let entity = commands
                     .spawn((
                         Name::new(name.clone()),
@@ -2310,11 +2351,19 @@ fn process_gen_commands(
                         },
                         Mesh3d(mesh),
                         MeshMaterial3d(material),
-                        Transform::from_translation(pos),
+                        transform,
                         Visibility::default(),
                     ))
                     .id();
-                params.registry.insert_with_id(name.clone(), entity, wid);
+                register_spawned(
+                    &mut params.registry,
+                    &mut pending,
+                    name.clone(),
+                    entity,
+                    wid,
+                    transform,
+                    None,
+                );
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -2332,6 +2381,7 @@ fn process_gen_commands(
                     perceptual_roughness: 0.85,
                     ..default()
                 });
+                let transform = Transform::from_translation(origin);
                 let entity = commands
                     .spawn((
                         Name::new(name.clone()),
@@ -2342,11 +2392,19 @@ fn process_gen_commands(
                         crate::terrain::Path { width: path_width },
                         Mesh3d(mesh),
                         MeshMaterial3d(material),
-                        Transform::from_translation(origin),
+                        transform,
                         Visibility::default(),
                     ))
                     .id();
-                params.registry.insert_with_id(name.clone(), entity, wid);
+                register_spawned(
+                    &mut params.registry,
+                    &mut pending,
+                    name.clone(),
+                    entity,
+                    wid,
+                    transform,
+                    None,
+                );
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -2372,6 +2430,7 @@ fn process_gen_commands(
                 // Spawn parent group
                 let name = "Foliage".to_string();
                 let wid = params.next_entity_id.alloc();
+                let transform = Transform::from_translation(p.area.center);
                 let parent_entity = commands
                     .spawn((
                         Name::new(name.clone()),
@@ -2382,7 +2441,7 @@ fn process_gen_commands(
                         crate::terrain::Foliage {
                             foliage_type: p.foliage_type,
                         },
-                        Transform::from_translation(p.area.center),
+                        transform,
                         Visibility::default(),
                     ))
                     .id();
@@ -2396,9 +2455,15 @@ fn process_gen_commands(
                         ChildOf(parent_entity),
                     ));
                 }
-                params
-                    .registry
-                    .insert_with_id(name.clone(), parent_entity, wid);
+                register_spawned(
+                    &mut params.registry,
+                    &mut pending,
+                    name.clone(),
+                    parent_entity,
+                    wid,
+                    transform,
+                    None,
+                );
                 let _ = channel_res.channels.resp_tx.send(GenResponse::Spawned {
                     name: format!("Foliage ({} instances)", count),
                     entity_id: wid.0,
@@ -2501,7 +2566,15 @@ fn process_gen_commands(
                         ChildOf(entity),
                     ));
                 }
-                params.registry.insert_with_id(name.clone(), entity, wid);
+                register_spawned(
+                    &mut params.registry,
+                    &mut pending,
+                    name.clone(),
+                    entity,
+                    wid,
+                    transform,
+                    None,
+                );
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -2744,6 +2817,7 @@ fn process_gen_commands(
             GenCommand::AddForce(p) => {
                 let name = "ForceField".to_string();
                 let wid = params.next_entity_id.alloc();
+                let transform = Transform::from_translation(p.position);
                 let entity = commands
                     .spawn((
                         Name::new(name.clone()),
@@ -2751,7 +2825,7 @@ fn process_gen_commands(
                             entity_type: GenEntityType::Primitive,
                             world_id: wid,
                         },
-                        Transform::from_translation(p.position),
+                        transform,
                         Visibility::default(),
                         crate::physics::ForceField {
                             force_type: p.force_type,
@@ -2764,7 +2838,15 @@ fn process_gen_commands(
                         },
                     ))
                     .id();
-                params.registry.insert_with_id(name.clone(), entity, wid);
+                register_spawned(
+                    &mut params.registry,
+                    &mut pending,
+                    name.clone(),
+                    entity,
+                    wid,
+                    transform,
+                    None,
+                );
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -2776,6 +2858,7 @@ fn process_gen_commands(
                     let radius = p.zone_radius.unwrap_or(10.0);
                     let name = "GravityZone".to_string();
                     let wid = params.next_entity_id.alloc();
+                    let transform = Transform::from_translation(zone_pos);
                     let entity = commands
                         .spawn((
                             Name::new(name.clone()),
@@ -2783,7 +2866,7 @@ fn process_gen_commands(
                                 entity_type: GenEntityType::Primitive,
                                 world_id: wid,
                             },
-                            Transform::from_translation(zone_pos),
+                            transform,
                             Visibility::default(),
                             crate::physics::GravityZone {
                                 center: zone_pos,
@@ -2793,7 +2876,15 @@ fn process_gen_commands(
                             },
                         ))
                         .id();
-                    params.registry.insert_with_id(name.clone(), entity, wid);
+                    register_spawned(
+                        &mut params.registry,
+                        &mut pending,
+                        name.clone(),
+                        entity,
+                        wid,
+                        transform,
+                        None,
+                    );
                     GenResponse::Spawned {
                         name,
                         entity_id: wid.0,
@@ -2912,11 +3003,12 @@ fn process_gen_commands(
                     });
                     let wid = params.next_entity_id.alloc();
                     let name = format!("blockout_terrain_{}", wid.0);
+                    let transform = Transform::from_translation(tp.position);
                     let entity = commands
                         .spawn((
                             Mesh3d(mesh),
                             MeshMaterial3d(mat),
-                            Transform::from_translation(tp.position),
+                            transform,
                             crate::gen3d::registry::GenEntity {
                                 entity_type: crate::gen3d::registry::GenEntityType::Primitive,
                                 world_id: wid,
@@ -2937,7 +3029,15 @@ fn process_gen_commands(
                             crate::worldgen::SemanticRole::Ground,
                         ))
                         .id();
-                    params.registry.insert_with_id(name.clone(), entity, wid);
+                    register_spawned(
+                        &mut params.registry,
+                        &mut pending,
+                        name.clone(),
+                        entity,
+                        wid,
+                        transform,
+                        None,
+                    );
                     entities_spawned += 1;
                 }
 
@@ -2971,11 +3071,12 @@ fn process_gen_commands(
 
                         let wid = params.next_entity_id.alloc();
                         let name = format!("blockout_region_{}_{}", region.id, wid.0);
+                        let transform = Transform::from_xyz(cx, height / 2.0, cz);
                         let entity = commands
                             .spawn((
                                 Mesh3d(mesh),
                                 MeshMaterial3d(mat),
-                                Transform::from_xyz(cx, height / 2.0, cz),
+                                transform,
                                 crate::gen3d::registry::GenEntity {
                                     entity_type: crate::gen3d::registry::GenEntityType::Primitive,
                                     world_id: wid,
@@ -2991,7 +3092,15 @@ fn process_gen_commands(
                                 },
                             ))
                             .id();
-                        params.registry.insert_with_id(name.clone(), entity, wid);
+                        register_spawned(
+                            &mut params.registry,
+                            &mut pending,
+                            name.clone(),
+                            entity,
+                            wid,
+                            transform,
+                            None,
+                        );
                         entities_spawned += 1;
 
                         // Spawn hero slot markers (gold translucent boxes)
@@ -3009,15 +3118,16 @@ fn process_gen_commands(
                             });
                             let slot_wid = params.next_entity_id.alloc();
                             let slot_name = format!("blockout_hero_{}_{}", region.id, slot_wid.0);
+                            let transform = Transform::from_xyz(
+                                slot.position[0],
+                                slot.position[1] + slot.size[1] / 2.0,
+                                slot.position[2],
+                            );
                             let slot_entity = commands
                                 .spawn((
                                     Mesh3d(slot_mesh),
                                     MeshMaterial3d(slot_mat),
-                                    Transform::from_xyz(
-                                        slot.position[0],
-                                        slot.position[1] + slot.size[1] / 2.0,
-                                        slot.position[2],
-                                    ),
+                                    transform,
                                     crate::gen3d::registry::GenEntity {
                                         entity_type:
                                             crate::gen3d::registry::GenEntityType::Primitive,
@@ -3034,10 +3144,14 @@ fn process_gen_commands(
                                     },
                                 ))
                                 .id();
-                            params.registry.insert_with_id(
+                            register_spawned(
+                                &mut params.registry,
+                                &mut pending,
                                 slot_name.clone(),
                                 slot_entity,
                                 slot_wid,
+                                transform,
+                                None,
                             );
                             entities_spawned += 1;
                         }
@@ -3108,11 +3222,12 @@ fn process_gen_commands(
                                 "blockout_path_{}_to_{}_{}",
                                 path_conn.from, path_conn.to, wid.0
                             );
+                            let transform = Transform::from_translation(origin);
                             let entity = commands
                                 .spawn((
                                     Mesh3d(mesh),
                                     MeshMaterial3d(mat),
-                                    Transform::from_translation(origin),
+                                    transform,
                                     crate::gen3d::registry::GenEntity {
                                         entity_type:
                                             crate::gen3d::registry::GenEntityType::Primitive,
@@ -3128,7 +3243,15 @@ fn process_gen_commands(
                                     crate::worldgen::SemanticRole::Ground,
                                 ))
                                 .id();
-                            params.registry.insert_with_id(name.clone(), entity, wid);
+                            register_spawned(
+                                &mut params.registry,
+                                &mut pending,
+                                name.clone(),
+                                entity,
+                                wid,
+                                transform,
+                                None,
+                            );
                             entities_spawned += 1;
                             path_count += 1;
                         }
@@ -3214,11 +3337,12 @@ fn process_gen_commands(
                                         let wid = params.next_entity_id.alloc();
                                         let name =
                                             format!("blockout_foliage_{}_{}", region_id, wid.0);
+                                        let transform = Transform::from_translation(*pos);
                                         let entity = commands
                                             .spawn((
                                                 Mesh3d(mesh),
                                                 MeshMaterial3d(mat),
-                                                Transform::from_translation(*pos),
+                                                transform,
                                                 crate::gen3d::registry::GenEntity {
                                                     entity_type:
                                                         crate::gen3d::registry::GenEntityType::Primitive,
@@ -3232,7 +3356,15 @@ fn process_gen_commands(
                                                 crate::worldgen::SemanticRole::Vegetation,
                                             ))
                                             .id();
-                                        params.registry.insert_with_id(name.clone(), entity, wid);
+                                        register_spawned(
+                                            &mut params.registry,
+                                            &mut pending,
+                                            name.clone(),
+                                            entity,
+                                            wid,
+                                            transform,
+                                            None,
+                                        );
                                         spawned += 1;
                                     }
                                 }
@@ -3394,11 +3526,12 @@ fn process_gen_commands(
                                 });
                                 let wid = params.next_entity_id.alloc();
                                 let name = format!("blockout_region_{}_{}", region.id, wid.0);
+                                let transform = Transform::from_xyz(cx, height / 2.0, cz);
                                 let entity = commands
                                     .spawn((
                                         Mesh3d(mesh),
                                         MeshMaterial3d(mat),
-                                        Transform::from_xyz(cx, height / 2.0, cz),
+                                        transform,
                                         crate::gen3d::registry::GenEntity {
                                             entity_type:
                                                 crate::gen3d::registry::GenEntityType::Primitive,
@@ -3415,7 +3548,15 @@ fn process_gen_commands(
                                         },
                                     ))
                                     .id();
-                                params.registry.insert_with_id(name, entity, wid);
+                                register_spawned(
+                                    &mut params.registry,
+                                    &mut pending,
+                                    name,
+                                    entity,
+                                    wid,
+                                    transform,
+                                    None,
+                                );
                                 entities_spawned_count += 1;
                                 ("add_region".to_string(), region.id.clone())
                             }
@@ -4970,6 +5111,7 @@ fn process_pending_world_setup(
             &mut commands,
             &mut registry,
             &mut next_entity_id,
+            None,
         );
     }
 
@@ -5376,9 +5518,15 @@ fn handle_spawn_primitive(
     if let Some(parent_entity) = parent {
         attach_to_parent(commands, entity, parent_entity);
     }
-    pending.spawned(entity, transform, parent);
-
-    registry.insert_with_id(cmd.name.clone(), entity, wid);
+    register_spawned(
+        registry,
+        pending,
+        cmd.name.clone(),
+        entity,
+        wid,
+        transform,
+        parent,
+    );
 
     GenResponse::Spawned {
         name: cmd.name,
@@ -5830,6 +5978,22 @@ impl PendingEdits {
         self.transforms.insert(entity, transform);
         self.parents.insert(entity, parent);
     }
+}
+
+/// Register a named entity spawned this frame, and record the transform
+/// and parent its spawn gave it, which a later edit in the frame reads:
+/// every tool that registers a placed entity goes through here.
+pub(crate) fn register_spawned(
+    registry: &mut NameRegistry,
+    pending: &mut PendingEdits,
+    name: String,
+    entity: Entity,
+    id: wt::EntityId,
+    transform: Transform,
+    parent: Option<Entity>,
+) {
+    registry.insert_with_id(name, entity, id);
+    pending.spawned(entity, transform, parent);
 }
 
 /// Where an entity is in the world as of the edits and spawns this frame:
@@ -6357,6 +6521,7 @@ fn handle_set_light(
     commands: &mut Commands,
     registry: &mut ResMut<NameRegistry>,
     next_id: &mut ResMut<NextEntityId>,
+    pending: &mut PendingEdits,
 ) -> GenResponse {
     let color = Color::srgba(cmd.color[0], cmd.color[1], cmd.color[2], cmd.color[3]);
 
@@ -6367,12 +6532,12 @@ fn handle_set_light(
     }
 
     let wid = next_id.alloc();
-    let entity = match cmd.light_type {
+    let (entity, transform) = match cmd.light_type {
         LightType::Directional => {
             let dir = cmd.direction.unwrap_or([0.0, -1.0, -0.5]);
             let transform = Transform::from_translation(Vec3::new(0.0, 10.0, 0.0))
                 .looking_at(Vec3::new(0.0, 10.0, 0.0) + Vec3::from_array(dir), Vec3::Y);
-            commands
+            let entity = commands
                 .spawn((
                     DirectionalLight {
                         illuminance: cmd.intensity,
@@ -6387,7 +6552,8 @@ fn handle_set_light(
                         world_id: wid,
                     },
                 ))
-                .id()
+                .id();
+            (entity, transform)
         }
         LightType::Point => {
             let pos = cmd.position.unwrap_or([0.0, 5.0, 0.0]);
@@ -6400,17 +6566,19 @@ fn handle_set_light(
             if let Some(r) = cmd.range {
                 pl.range = r;
             }
-            commands
+            let transform = Transform::from_translation(Vec3::from_array(pos));
+            let entity = commands
                 .spawn((
                     pl,
-                    Transform::from_translation(Vec3::from_array(pos)),
+                    transform,
                     Name::new(cmd.name.clone()),
                     GenEntity {
                         entity_type: GenEntityType::Light,
                         world_id: wid,
                     },
                 ))
-                .id()
+                .id();
+            (entity, transform)
         }
         LightType::Spot => {
             let pos = cmd.position.unwrap_or([0.0, 5.0, 0.0]);
@@ -6432,7 +6600,7 @@ fn handle_set_light(
             if let Some(ia) = cmd.inner_angle {
                 sl.inner_angle = ia;
             }
-            commands
+            let entity = commands
                 .spawn((
                     sl,
                     transform,
@@ -6442,11 +6610,20 @@ fn handle_set_light(
                         world_id: wid,
                     },
                 ))
-                .id()
+                .id();
+            (entity, transform)
         }
     };
 
-    registry.insert_with_id(cmd.name.clone(), entity, wid);
+    register_spawned(
+        registry,
+        pending,
+        cmd.name.clone(),
+        entity,
+        wid,
+        transform,
+        None,
+    );
 
     GenResponse::LightSet { name: cmd.name }
 }
@@ -6563,14 +6740,20 @@ fn handle_spawn_mesh(
         ))
         .id();
 
-    registry.insert_with_id(cmd.name.clone(), entity, wid);
-
     // Parent
     let parent = cmd.parent.as_deref().and_then(|p| registry.get_entity(p));
     if let Some(parent_entity) = parent {
         attach_to_parent(commands, entity, parent_entity);
     }
-    pending.spawned(entity, transform, parent);
+    register_spawned(
+        registry,
+        pending,
+        cmd.name.clone(),
+        entity,
+        wid,
+        transform,
+        parent,
+    );
 
     GenResponse::Spawned {
         name: cmd.name,
@@ -6753,11 +6936,19 @@ pub(crate) fn spawn_world_entities(
             commands.entity(bevy_entity).insert(Visibility::Hidden);
         }
 
-        registry.insert_with_id(name.clone(), bevy_entity, world_id);
         // What a later edit this frame reads: the queries hold none of it
         // until the commands apply. The parent is set in the second pass.
-        if let Some(pending) = pending.as_deref_mut() {
-            pending.spawned(bevy_entity, transform, None);
+        match pending.as_deref_mut() {
+            Some(pending) => register_spawned(
+                registry,
+                pending,
+                name.clone(),
+                bevy_entity,
+                world_id,
+                transform,
+                None,
+            ),
+            None => registry.insert_with_id(name.clone(), bevy_entity, world_id),
         }
 
         // The record itself, the source of truth for saving and undo; the
@@ -7638,6 +7829,7 @@ pub(crate) fn apply_edit_op(
                 commands,
                 registry,
                 next_entity_id,
+                pending,
             );
             format!("re-spawned audio emitter '{}'", name)
         }
@@ -10345,6 +10537,86 @@ mod tests {
         let boat = entity_named(&app, "boat");
         assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), dock);
         assert_boat_kept_its_world_pose(&app, "under the respawned dock");
+    }
+
+    /// A boat at (2, 0, 0) and nothing else, with transforms propagated.
+    fn lone_boat(case: &str) -> (App, CommandLink) {
+        let workspace =
+            std::env::temp_dir().join(format!("gen-lone-boat-{case}-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        app.add_plugins(bevy::transform::TransformPlugin);
+        let spawn = serde_json::json!({
+            "name": "boat", "shape": "Cuboid", "position": [2.0, 0.0, 0.0],
+        });
+        let resp = link.send(
+            &mut app,
+            GenCommand::SpawnPrimitive(serde_json::from_value(spawn).unwrap()),
+        );
+        assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        app.update();
+        (app, link)
+    }
+
+    /// Put the boat under `parent` in the frame `spawn` runs, and check it
+    /// stayed where it was in the world.
+    fn reparent_in_the_spawn_frame(case: &str, spawn: GenCommand, parent: &str) {
+        let (mut app, mut link) = lone_boat(case);
+        app.world_mut()
+            .resource_mut::<NextEntityId>()
+            .ensure_at_least(1000);
+        let mut cmd = modify_cmd("boat");
+        cmd.parent = Some(Some(parent.into()));
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![spawn, GenCommand::ModifyEntity(cmd)],
+        );
+        let parent = entity_named(&app, parent);
+        let boat = entity_named(&app, "boat");
+        assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), parent);
+        assert_boat_kept_its_world_pose(&app, case);
+    }
+
+    /// A light set in the same frame is where `gen_set_light` put it.
+    #[test]
+    fn a_reparent_under_a_light_set_that_frame_keeps_the_world_pose() {
+        let light: SetLightCmd = serde_json::from_value(serde_json::json!({
+            "name": "lamp", "light_type": "point", "position": [10.0, 0.0, 0.0],
+        }))
+        .unwrap();
+        reparent_in_the_spawn_frame("light", GenCommand::SetLight(light), "lamp");
+    }
+
+    /// A teleporter added in the same frame is where `gen_add_teleporter`
+    /// put it.
+    #[test]
+    fn a_reparent_under_a_teleporter_added_that_frame_keeps_the_world_pose() {
+        let gate: crate::interaction::TeleporterParams =
+            serde_json::from_value(serde_json::json!({
+                "label": "gate", "position": [10.0, 0.0, 0.0], "destination": [0.0, 0.0, 0.0],
+            }))
+            .unwrap();
+        reparent_in_the_spawn_frame("teleporter", GenCommand::AddTeleporter(gate), "gate");
+    }
+
+    /// A blockout region volume placed in the same frame is where
+    /// `gen_apply_blockout` put it, (10, 5, 0).
+    #[test]
+    fn a_reparent_under_a_blockout_region_placed_that_frame_keeps_the_world_pose() {
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "regions": [{"id": "yard", "bounds": {"center": [10.0, 0.0], "size": [4.0, 4.0]}}],
+        }))
+        .unwrap();
+        reparent_in_the_spawn_frame(
+            "blockout",
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: false,
+                generate_paths: false,
+            },
+            "blockout_region_yard_1000",
+        );
     }
 
     /// A parent edit that keeps the parent it had (none, or the same one)

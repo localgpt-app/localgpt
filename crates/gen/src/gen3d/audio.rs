@@ -552,12 +552,13 @@ pub fn handle_set_ambience(cmd: AmbienceCmd, engine: &mut AudioEngine) -> GenRes
     GenResponse::AmbienceSet
 }
 
-pub fn handle_spawn_audio_emitter(
+pub(crate) fn handle_spawn_audio_emitter(
     cmd: AudioEmitterCmd,
     engine: &mut AudioEngine,
     bevy_commands: &mut Commands,
     registry: &mut NameRegistry,
     next_entity_id: &mut super::registry::NextEntityId,
+    pending: Option<&mut super::plugin::PendingEdits>,
 ) -> GenResponse {
     if !engine.active {
         return GenResponse::AudioEmitterSpawned {
@@ -603,9 +604,10 @@ pub fn handle_spawn_audio_emitter(
         }
     } else if let Some(pos) = cmd.position {
         let wid = next_entity_id.alloc();
+        let transform = Transform::from_translation(bevy::math::Vec3::from_array(pos));
         let entity = bevy_commands
             .spawn((
-                Transform::from_translation(bevy::math::Vec3::from_array(pos)),
+                transform,
                 Name::new(cmd.name.clone()),
                 GenEntity {
                     entity_type: super::registry::GenEntityType::AudioEmitter,
@@ -619,7 +621,19 @@ pub fn handle_spawn_audio_emitter(
                 },
             ))
             .id();
-        registry.insert_with_id(cmd.name.clone(), entity, wid);
+        // Recorded for a later edit in the frame, when there is one.
+        match pending {
+            Some(pending) => super::plugin::register_spawned(
+                registry,
+                pending,
+                cmd.name.clone(),
+                entity,
+                wid,
+                transform,
+                None,
+            ),
+            None => registry.insert_with_id(cmd.name.clone(), entity, wid),
+        }
     }
 
     GenResponse::AudioEmitterSpawned { name: cmd.name }
