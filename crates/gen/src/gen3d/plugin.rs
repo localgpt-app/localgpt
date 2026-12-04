@@ -141,7 +141,9 @@ pub struct NpcRestore {
     npc: crate::character::npc::Npc,
     /// The walk from its start.
     behavior: crate::character::npc::NpcBehavior,
-    /// What it says, which every dialogue system reads on an NPC.
+    /// What it said when the entry was made, which every dialogue system
+    /// reads on an NPC: used only when no live entity holds the id, since
+    /// an undo or redo keeps the dialogue the NPC has now.
     dialogue: Option<crate::character::DialogueTree>,
 }
 
@@ -1903,6 +1905,7 @@ fn process_gen_commands(
                 &mut params.pending_gltf,
                 &mut params.audio_engine,
                 &mut pending,
+                &params.dialogues,
             ),
             GenCommand::Redo => handle_redo(
                 &mut params.undo_stack,
@@ -1916,6 +1919,7 @@ fn process_gen_commands(
                 &mut params.pending_gltf,
                 &mut params.audio_engine,
                 &mut pending,
+                &params.dialogues,
             ),
             GenCommand::UndoInfo => GenResponse::UndoInfoResult {
                 undo_count: params.undo_stack.history.undo_count(),
@@ -7853,11 +7857,13 @@ fn handle_undo(
     pending_gltf: &mut ResMut<PendingGltfLoads>,
     audio_engine: &mut audio::AudioEngine,
     pending: &mut PendingEdits,
+    dialogues: &Query<&crate::character::DialogueTree>,
 ) -> GenResponse {
     let op = match undo_stack.undo() {
         Some(op) => op,
         None => return GenResponse::NothingToUndo,
     };
+    let live = live_dialogues(&op, registry, dialogues);
 
     let description = apply_edit_op(
         &op,
@@ -7872,7 +7878,7 @@ fn handle_undo(
         audio_engine,
         Some(pending),
     );
-    let npcs = undo_stack.undone_npcs();
+    let npcs = with_live_dialogues(undo_stack.undone_npcs(), &live);
     restore_npcs(
         &op,
         &npcs,
@@ -7898,11 +7904,13 @@ fn handle_redo(
     pending_gltf: &mut ResMut<PendingGltfLoads>,
     audio_engine: &mut audio::AudioEngine,
     pending: &mut PendingEdits,
+    dialogues: &Query<&crate::character::DialogueTree>,
 ) -> GenResponse {
     let op = match undo_stack.redo() {
         Some(op) => op,
         None => return GenResponse::NothingToRedo,
     };
+    let live = live_dialogues(&op, registry, dialogues);
 
     let description = apply_edit_op(
         &op,
@@ -7917,7 +7925,7 @@ fn handle_redo(
         audio_engine,
         Some(pending),
     );
-    let npcs = undo_stack.redone_npcs();
+    let npcs = with_live_dialogues(undo_stack.redone_npcs(), &live);
     restore_npcs(
         &op,
         &npcs,
@@ -7928,6 +7936,45 @@ fn handle_redo(
         asset_server,
     );
     GenResponse::Redone { description }
+}
+
+/// The dialogue each entity the op respawns has now, by id, read before the
+/// op despawns it: a dialogue is not in the history, so an undo or redo
+/// keeps what the NPC says now. An id no live entity holds (a delete undone,
+/// or the originals a creation replaced) is absent, and the dialogue the
+/// entry captured stands.
+fn live_dialogues(
+    op: &wt::EditOp,
+    registry: &NameRegistry,
+    dialogues: &Query<&crate::character::DialogueTree>,
+) -> std::collections::HashMap<wt::EntityId, Option<crate::character::DialogueTree>> {
+    let mut live = std::collections::HashMap::new();
+    let mut ops = vec![op];
+    while let Some(op) = ops.pop() {
+        match op {
+            wt::EditOp::Batch { ops: inner } => ops.extend(inner),
+            wt::EditOp::SpawnEntity { entity: we } => {
+                if let Some(entity) = registry.get_entity_by_id(&we.id) {
+                    live.insert(we.id, dialogues.get(entity).ok().cloned());
+                }
+            }
+            _ => {}
+        }
+    }
+    live
+}
+
+/// `npcs` with each dialogue replaced by the live one, where there is one.
+fn with_live_dialogues(
+    mut npcs: NpcRestores,
+    live: &std::collections::HashMap<wt::EntityId, Option<crate::character::DialogueTree>>,
+) -> NpcRestores {
+    for (id, restore) in npcs.iter_mut() {
+        if let Some(dialogue) = live.get(id) {
+            restore.dialogue = dialogue.clone();
+        }
+    }
+    npcs
 }
 
 /// Make the entities an undone or redone op spawned NPCs again where the
@@ -9946,6 +9993,58 @@ mod tests {
                 .unwrap_or_else(|| panic!("{when}: no dialogue"));
             assert_eq!(tree.start_node, "hi", "{when}");
             assert!(tree.nodes.contains_key("hi"), "{when}");
+        }
+    }
+
+    /// `gen_set_npc_dialogue` for the guard, one node saying `text`.
+    fn say(text: &str) -> GenCommand {
+        GenCommand::SetNpcDialogue(
+            serde_json::from_value(serde_json::json!({
+                "npc_id": "guard", "nodes": [{"id": "hi", "text": text}],
+                "start_node": "hi",
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// What the guard's one dialogue node says, if it has a dialogue.
+    fn guard_says(app: &App) -> Option<String> {
+        app.world()
+            .get::<crate::character::DialogueTree>(entity_named(app, "guard"))
+            .map(|tree| tree.nodes["hi"].text.clone())
+    }
+
+    /// A move of the guard to x = 11.
+    fn move_guard() -> GenCommand {
+        let mut cmd = modify_cmd("guard");
+        cmd.position = Some([11.0, 0.0, 0.0]);
+        GenCommand::ModifyEntity(cmd)
+    }
+
+    /// A dialogue is not in the history: one set after an edit is still
+    /// there once the edit is undone and redone.
+    #[test]
+    fn a_dialogue_set_after_an_npc_edit_survives_its_undo_and_redo() {
+        let (mut app, mut link, _) = walked_tool_npc("dialogue-after-edit");
+        step(&mut app, &mut link, move_guard());
+        step(&mut app, &mut link, say("Hello"));
+        for (cmd, when) in [(GenCommand::Undo, "undone"), (GenCommand::Redo, "redone")] {
+            step(&mut app, &mut link, cmd);
+            assert_eq!(guard_says(&app).as_deref(), Some("Hello"), "{when}");
+        }
+    }
+
+    /// An undo and a redo of an edit bring back the dialogue the NPC has
+    /// now, not the one it had when the edit was made.
+    #[test]
+    fn an_undone_and_redone_npc_edit_keeps_the_dialogue_it_has_now() {
+        let (mut app, mut link, _) = walked_tool_npc("dialogue-replaced");
+        step(&mut app, &mut link, say("Old"));
+        step(&mut app, &mut link, move_guard());
+        step(&mut app, &mut link, say("New"));
+        for (cmd, when) in [(GenCommand::Undo, "undone"), (GenCommand::Redo, "redone")] {
+            step(&mut app, &mut link, cmd);
+            assert_eq!(guard_says(&app).as_deref(), Some("New"), "{when}");
         }
     }
 
