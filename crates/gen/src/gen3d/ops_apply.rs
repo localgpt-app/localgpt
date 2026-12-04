@@ -111,6 +111,7 @@ impl OpsApplier<'_, '_> {
             &self.asset_server,
             &mut self.pending_gltf,
             world_dir,
+            None,
         );
         for entity in &sounding {
             self.sound(entity);
@@ -229,6 +230,7 @@ impl OpsApplier<'_, '_> {
                     &self.asset_server,
                     &mut self.pending_gltf,
                     &mut self.audio_engine,
+                    None,
                 );
             }
             wt::EditOp::Batch { ops } => self.apply_ops(ops),

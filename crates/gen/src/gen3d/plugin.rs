@@ -797,7 +797,7 @@ fn process_gen_commands(
                 resp
             }
             GenCommand::DefineCreation(cmd) => {
-                handle_define_creation(cmd, &mut params, &mut commands)
+                handle_define_creation(cmd, &mut params, &mut commands, &mut pending)
             }
             GenCommand::SpawnInstance(cmd) => {
                 let place = wt::WorldTransform {
@@ -833,6 +833,7 @@ fn process_gen_commands(
                         cmd.overrides,
                         &mut params,
                         &mut commands,
+                        &mut pending,
                     ) {
                         Ok(added) => {
                             let entity_id = added[0].id.0;
@@ -1731,6 +1732,7 @@ fn process_gen_commands(
                                 &params.asset_server,
                                 &mut params.pending_gltf,
                                 Some(&world_dir),
+                                Some(&mut pending),
                             );
                         }
 
@@ -1860,6 +1862,7 @@ fn process_gen_commands(
                 &params.asset_server,
                 &mut params.pending_gltf,
                 &mut params.audio_engine,
+                &mut pending,
             ),
             GenCommand::Redo => handle_redo(
                 &mut params.undo_stack,
@@ -1872,6 +1875,7 @@ fn process_gen_commands(
                 &params.asset_server,
                 &mut params.pending_gltf,
                 &mut params.audio_engine,
+                &mut pending,
             ),
             GenCommand::UndoInfo => GenResponse::UndoInfoResult {
                 undo_count: params.undo_stack.history.undo_count(),
@@ -4025,6 +4029,7 @@ fn process_gen_commands(
                             &params.asset_server,
                             &mut params.pending_gltf,
                             world_dir.as_deref(),
+                            Some(&mut pending),
                         );
 
                         let entity_count = region.entities.len() as u32;
@@ -5768,7 +5773,7 @@ fn modify_entity(
 /// queries hold the frame's start, so a second edit of the same entity
 /// starts from these instead.
 #[derive(Default)]
-struct PendingEdits {
+pub(crate) struct PendingEdits {
     parents: std::collections::HashMap<Entity, Option<Entity>>,
     transforms: std::collections::HashMap<Entity, Transform>,
     records: std::collections::HashMap<Entity, super::extras::Authored>,
@@ -6010,6 +6015,7 @@ fn handle_define_creation(
     cmd: DefineCreationCmd,
     params: &mut GenCommandParams,
     commands: &mut Commands,
+    pending: &mut PendingEdits,
 ) -> GenResponse {
     let error = |message: String| GenResponse::Error { message };
     if params.creation_library.by_name(&cmd.name).is_some() {
@@ -6095,7 +6101,8 @@ fn handle_define_creation(
             position: origin,
             ..Default::default()
         };
-        let added = match spawn_instance(&name, &def, place, Vec::new(), params, commands) {
+        let added = match spawn_instance(&name, &def, place, Vec::new(), params, commands, pending)
+        {
             Ok(added) => added,
             Err(message) => return error(message),
         };
@@ -6119,6 +6126,7 @@ fn spawn_instance(
     overrides: Vec<wt::PartOverride>,
     params: &mut GenCommandParams,
     commands: &mut Commands,
+    pending: &mut PendingEdits,
 ) -> Result<Vec<wt::WorldEntity>, String> {
     if params.registry.contains_name(name) {
         return Err(format!("An entity named '{name}' already exists"));
@@ -6150,6 +6158,7 @@ fn spawn_instance(
         &params.asset_server,
         &mut params.pending_gltf,
         params.current_world.path.as_deref(),
+        Some(pending),
     );
     Ok(entities)
 }
@@ -6542,6 +6551,7 @@ pub(crate) fn spawn_world_entities(
     asset_server: &Res<AssetServer>,
     pending_gltf: &mut ResMut<PendingGltfLoads>,
     world_dir: Option<&Path>,
+    mut pending: Option<&mut PendingEdits>,
 ) {
     // Expanded parts of instances, so saving can fold them back.
     let part_links = wt::part_links(world_entities);
@@ -6693,6 +6703,11 @@ pub(crate) fn spawn_world_entities(
         }
 
         registry.insert_with_id(name.clone(), bevy_entity, world_id);
+        // What a later edit this frame reads: the queries hold none of it
+        // until the commands apply. The parent is set in the second pass.
+        if let Some(pending) = pending.as_deref_mut() {
+            pending.spawned(bevy_entity, transform, None);
+        }
 
         // The record itself, the source of truth for saving and undo; the
         // format's triggers and mesh node overrides run from it.
@@ -6763,6 +6778,9 @@ pub(crate) fn spawn_world_entities(
             registry.get_entity(parent_name),
         ) {
             attach_to_parent(commands, child, parent);
+            if let Some(pending) = pending.as_deref_mut() {
+                pending.parents.insert(child, Some(parent));
+            }
         }
     }
 }
@@ -7374,6 +7392,7 @@ pub(crate) fn apply_edit_op(
     asset_server: &Res<AssetServer>,
     pending_gltf: &mut ResMut<PendingGltfLoads>,
     audio_engine: &mut audio::AudioEngine,
+    mut pending: Option<&mut PendingEdits>,
 ) -> String {
     match op {
         wt::EditOp::DeleteEntity { id } => {
@@ -7399,6 +7418,7 @@ pub(crate) fn apply_edit_op(
                 asset_server,
                 pending_gltf,
                 None, // No world_dir for undo/redo — paths are absolute
+                pending,
             );
             format!("re-spawned '{}'", name)
         }
@@ -7424,6 +7444,7 @@ pub(crate) fn apply_edit_op(
                     asset_server,
                     pending_gltf,
                     None, // No world_dir for undo/redo — paths are absolute
+                    pending,
                 );
                 format!("modified '{}'", name)
             } else {
@@ -7524,6 +7545,7 @@ pub(crate) fn apply_edit_op(
                         asset_server,
                         pending_gltf,
                         audio_engine,
+                        pending.as_deref_mut(),
                     )
                 })
                 .collect();
@@ -7587,6 +7609,7 @@ fn handle_undo(
     asset_server: &Res<AssetServer>,
     pending_gltf: &mut ResMut<PendingGltfLoads>,
     audio_engine: &mut audio::AudioEngine,
+    pending: &mut PendingEdits,
 ) -> GenResponse {
     let op = match undo_stack.undo() {
         Some(op) => op,
@@ -7604,6 +7627,7 @@ fn handle_undo(
         asset_server,
         pending_gltf,
         audio_engine,
+        Some(pending),
     );
     let npcs = undo_stack.undone_npcs();
     restore_npcs(
@@ -7630,6 +7654,7 @@ fn handle_redo(
     asset_server: &Res<AssetServer>,
     pending_gltf: &mut ResMut<PendingGltfLoads>,
     audio_engine: &mut audio::AudioEngine,
+    pending: &mut PendingEdits,
 ) -> GenResponse {
     let op = match undo_stack.redo() {
         Some(op) => op,
@@ -7647,6 +7672,7 @@ fn handle_redo(
         asset_server,
         pending_gltf,
         audio_engine,
+        Some(pending),
     );
     let npcs = undo_stack.redone_npcs();
     restore_npcs(
@@ -8347,6 +8373,7 @@ mod tests {
                         &asset_server,
                         &mut pending,
                         None,
+                        None,
                     );
                 },
             )
@@ -8957,6 +8984,7 @@ mod tests {
                             &asset_server,
                             &mut pending,
                             Some(&world_dir),
+                            None,
                         );
                     },
                 )
@@ -10001,6 +10029,107 @@ mod tests {
                 record_position(&app, boat)
             );
         }
+    }
+
+    /// Send the commands, run one frame, and take one answer for each:
+    /// they all ran in that frame.
+    fn one_frame(app: &mut App, link: &mut CommandLink, cmds: Vec<GenCommand>) {
+        let count = cmds.len();
+        for cmd in cmds {
+            link.tx.send(cmd).unwrap();
+        }
+        app.update();
+        for _ in 0..count {
+            let resp = link.rx.try_recv().expect("answered in the frame");
+            assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        }
+        app.update();
+    }
+
+    /// The boat at (2, 0, 0), unturned and unscaled, in the world.
+    fn assert_boat_kept_its_world_pose(app: &App, case: &str) {
+        let world = app
+            .world()
+            .get::<GlobalTransform>(entity_named(app, "boat"))
+            .unwrap()
+            .compute_transform();
+        assert!(
+            world
+                .translation
+                .abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-4)
+                && world.rotation.abs_diff_eq(Quat::IDENTITY, 1e-4)
+                && world.scale.abs_diff_eq(Vec3::ONE, 1e-4),
+            "{case}: {world:?}"
+        );
+    }
+
+    /// A parent placed by `gen_spawn_instance` in the same frame is where
+    /// the instance put it, as a spawned primitive is.
+    #[test]
+    fn a_reparent_under_an_instance_placed_that_frame_keeps_the_world_pose() {
+        let workspace =
+            std::env::temp_dir().join(format!("gen-instance-parent-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        app.add_plugins(bevy::transform::TransformPlugin);
+        for spawn in [
+            serde_json::json!({"name": "plank", "shape": "Cuboid"}),
+            serde_json::json!({"name": "boat", "shape": "Cuboid", "position": [2.0, 0.0, 0.0]}),
+        ] {
+            let resp = link.send(
+                &mut app,
+                GenCommand::SpawnPrimitive(serde_json::from_value(spawn).unwrap()),
+            );
+            assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        }
+        let define: DefineCreationCmd = serde_json::from_value(
+            serde_json::json!({"name": "pier", "entities": ["plank"], "replace": false}),
+        )
+        .unwrap();
+        let resp = link.send(&mut app, GenCommand::DefineCreation(define));
+        assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        app.update();
+        let instance: SpawnInstanceCmd = serde_json::from_value(serde_json::json!({
+            "creation": "pier", "name": "pier_1", "position": [10.0, 0.0, 0.0],
+            "rotation_degrees": [0.0, 90.0, 0.0], "scale": [2.0, 2.0, 2.0],
+        }))
+        .unwrap();
+        let mut cmd = modify_cmd("boat");
+        cmd.parent = Some(Some("pier_1".into()));
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![
+                GenCommand::SpawnInstance(instance),
+                GenCommand::ModifyEntity(cmd),
+            ],
+        );
+        let pier = entity_named(&app, "pier_1");
+        let boat = entity_named(&app, "boat");
+        assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), pier);
+        assert_boat_kept_its_world_pose(&app, "under the instance");
+    }
+
+    /// A parent an undo respawned in the same frame is where its record
+    /// puts it.
+    #[test]
+    fn a_reparent_under_a_parent_an_undo_respawned_that_frame_keeps_the_world_pose() {
+        let (mut app, mut link) = turned_dock_and_boat("undo-respawned-parent");
+        let mut recolour = modify_cmd("dock");
+        recolour.color = Some([1.0, 0.0, 0.0, 1.0]);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(recolour));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        let mut cmd = modify_cmd("boat");
+        cmd.parent = Some(Some("dock".into()));
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![GenCommand::Undo, GenCommand::ModifyEntity(cmd)],
+        );
+        let dock = entity_named(&app, "dock");
+        let boat = entity_named(&app, "boat");
+        assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), dock);
+        assert_boat_kept_its_world_pose(&app, "under the respawned dock");
     }
 
     /// A parent edit that keeps the parent it had (none, or the same one)
