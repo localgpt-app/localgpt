@@ -557,6 +557,73 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The package's head as a closed command reads it, without the id
+    /// floor (ids are never reused, so an undo does not lower it).
+    fn head_state(dir: &Path) -> Value {
+        let world = LiveWorld::open(dir).unwrap();
+        let mut state = serde_json::to_value(world.head().to_manifest()).unwrap();
+        state.as_object_mut().unwrap().remove("next_entity_id");
+        state
+    }
+
+    fn redo(author: &str) -> Command {
+        Command::Redo {
+            author: author.into(),
+            at: None,
+            own: false,
+        }
+    }
+
+    #[test]
+    fn a_take_on_a_rig_undoes_and_redoes_whole() {
+        // A camera, then one batch that spawns a rig with a track, moves the
+        // camera under it and gives it a track and a new lens: undo gives
+        // back the camera as it was, block and all, and redo the take.
+        let dir = temp("take");
+        run(&dir, Command::Init { git: false }).unwrap();
+        submit(
+            &dir,
+            json!([{"SpawnEntity": {"entity": {"name": "HAND",
+                "transform": {"position": [0.0, 1.6, 4.0]},
+                "ext-cinematography": {"camera": {"focal_length_mm": 50.0},
+                    "aim": [0.0, 1.0, 0.0]}}}}]),
+        )
+        .unwrap();
+        let before = head_state(&dir);
+        let channel = |to: [f64; 3]| {
+            json!({"clip": {"start_s": 0.0, "end_s": 4.0}, "channels": {"rotation": [
+                {"time_s": 0.0, "value": [0.0, 0.0, 0.0]}, {"time_s": 4.0, "value": to}]}})
+        };
+        submit(
+            &dir,
+            json!([
+                {"SpawnEntity": {"entity": {"name": "HAND-rig",
+                    "transform": {"position": [0.0, 1.6, 4.0]},
+                    "ext-cinematography": {"track": channel([0.0, 60.0, 0.0])}}}},
+                {"ModifyEntity": {"id": "HAND", "patch": {"parent": "HAND-rig",
+                    "transform": {"position": [0.0, 0.0, 0.0]},
+                    "ext-cinematography": {"camera": {"focal_length_mm": 35.0},
+                        "track": channel([-10.0, 0.0, 0.0])}}}}
+            ]),
+        )
+        .unwrap();
+        let taken = head_state(&dir);
+        assert_ne!(taken, before);
+
+        run(&dir, undo("test")).expect("undo");
+        assert_eq!(head_state(&dir), before, "the undo left part of the take");
+        run(&dir, redo("test")).expect("redo");
+        assert_eq!(
+            head_state(&dir),
+            taken,
+            "the redo did not give the take back"
+        );
+        run(&dir, undo("test")).expect("undo the redo");
+        assert_eq!(head_state(&dir), before);
+        assert!(LiveWorld::open(&dir).unwrap().verify().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn only_writes_need_the_folder_to_themselves() {
         assert!(

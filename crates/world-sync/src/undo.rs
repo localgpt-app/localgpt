@@ -1,9 +1,13 @@
 //! Computing the inverse of a committed batch, for per-author undo.
 //!
 //! The document computes inverses against its state *before* the batch
-//! applied, so call this before [`WorldDoc::apply_all`]. A setting the
-//! world did not have (a camera, an environment, an entity's sound) comes
-//! back absent, not as a default. Inverses are
+//! applied, so call this before [`WorldDoc::apply_all`]. Within the batch,
+//! each op's inverse is computed against the state that op was about to
+//! change (the batch walked forward over a trial copy), as the format
+//! crate's own inverse (`EditOp::compute_inverse`) does: an op's inverse
+//! must not see what an earlier op in the same batch had not yet done, or
+//! undid. A setting the world did not have (a camera, an environment, an
+//! entity's sound) comes back absent, not as a default. Inverses are
 //! themselves batches: undoing is just applying more ops, which means undo
 //! travels over the wire and into the op log like any other change.
 
@@ -15,11 +19,30 @@ use crate::doc::WorldDoc;
 
 /// The ops that undo `ops`, in application order (inner batches keep their
 /// atomicity; the top-level sequence is reversed).
+///
+/// Each op's inverse reads the state just before that op, not the state
+/// before the whole batch. Undoing `[spawn rig, move camera under rig]`
+/// gives `[move camera back, delete rig]`; the redo of that undo must
+/// re-spawn the rig alone, since by the time the delete applies the camera
+/// has already left it. Read against the state before the undo, the
+/// delete would re-spawn the rig's whole subtree, camera included, and the
+/// redo would fail on a camera that already exists.
 pub fn compute_inverse(doc: &WorldDoc, ops: &[EditOp]) -> Vec<EditOp> {
-    ops.iter()
-        .rev()
-        .flat_map(|op| inverse_of(doc, op))
-        .collect()
+    let mut inverses = Vec::with_capacity(ops.len());
+    match ops {
+        [] => {}
+        [op] => inverses.push(inverse_of(doc, op)),
+        _ => {
+            let mut trial = doc.clone();
+            for op in ops {
+                inverses.push(inverse_of(&trial, op));
+                // An op that fails here fails the batch it is in, and the
+                // inverse is never used; the rest is read where it stood.
+                let _ = trial.apply(op);
+            }
+        }
+    }
+    inverses.into_iter().rev().flatten().collect()
 }
 
 fn inverse_of(doc: &WorldDoc, op: &EditOp) -> Vec<EditOp> {
@@ -333,6 +356,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn undo_and_redo_a_new_parent_with_an_existing_entity_moved_under_it() {
+        let doc = doc_with(vec![entity(1, "HAND", None), entity(2, "tree", None)]);
+        let ops = vec![
+            EditOp::spawn(entity(3, "HAND-rig", None)),
+            EditOp::modify(
+                EntityId(1),
+                EntityPatch {
+                    parent: Some(Some(EntityId(3))),
+                    transform: Some(wt::WorldTransform::default()),
+                    ..Default::default()
+                },
+            ),
+        ];
+        round_trip(&doc, &ops);
+    }
+
+    #[test]
+    fn undo_and_redo_a_new_parent_with_a_new_child() {
+        let doc = doc_with(vec![entity(1, "tree", None)]);
+        let ops = vec![
+            EditOp::spawn(entity(2, "rig", None)),
+            EditOp::spawn(entity(3, "camera", Some(2))),
+        ];
+        round_trip(&doc, &ops);
+    }
+
+    #[test]
+    fn undo_and_redo_a_move_under_an_existing_parent() {
+        let doc = doc_with(vec![entity(1, "rig", None), entity(2, "camera", None)]);
+        let ops = vec![EditOp::modify(
+            EntityId(2),
+            EntityPatch {
+                parent: Some(Some(EntityId(1))),
+                ..Default::default()
+            },
+        )];
+        round_trip(&doc, &ops);
+    }
+
+    #[test]
+    fn undo_and_redo_a_delete_of_a_parent_whose_child_left_first() {
+        let doc = doc_with(vec![entity(1, "rig", None), entity(2, "camera", Some(1))]);
+        let ops = vec![
+            EditOp::modify(
+                EntityId(2),
+                EntityPatch {
+                    parent: Some(None),
+                    ..Default::default()
+                },
+            ),
+            EditOp::delete(EntityId(1)),
+        ];
+        round_trip(&doc, &ops);
+    }
+
     fn camera() -> wt::CameraDef {
         wt::CameraDef {
             position: [1.0, 2.0, 3.0],
@@ -438,6 +517,52 @@ mod tests {
                 audio: rain(),
             }],
         );
+    }
+
+    #[test]
+    fn a_rename_then_a_removed_emitter_undoes_and_redoes() {
+        let mut lamp = entity(1, "lamp", None);
+        lamp.audio = Some(rain());
+        let doc = doc_with(vec![lamp]);
+        round_trip(
+            &doc,
+            &[
+                EditOp::modify(
+                    EntityId(1),
+                    EntityPatch {
+                        name: Some(wt::EntityName::new("lamp2")),
+                        ..Default::default()
+                    },
+                ),
+                EditOp::RemoveAudioEmitter {
+                    name: "lamp2".into(),
+                    audio: rain(),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn a_group_delete_undoes_redoes_and_undoes_again() {
+        let doc = doc_with(vec![
+            entity(1, "house", None),
+            entity(2, "roof", Some(1)),
+            entity(3, "chimney", Some(2)),
+        ]);
+        let ops = vec![EditOp::delete(EntityId(1))];
+        let undo = compute_inverse(&doc, &ops);
+        let mut after = doc.clone();
+        after.apply_all(&ops).unwrap();
+        let redo = compute_inverse(&after, &undo);
+        let mut undone = after.clone();
+        undone.apply_all(&undo).unwrap();
+        // The redo is itself a batch an undo takes back.
+        let undo_again = compute_inverse(&undone, &redo);
+        let mut redone = undone.clone();
+        redone.apply_all(&redo).unwrap();
+        assert_eq!(state(&redone), state(&after));
+        redone.apply_all(&undo_again).unwrap();
+        assert_eq!(state(&redone), state(&doc));
     }
 
     #[test]
