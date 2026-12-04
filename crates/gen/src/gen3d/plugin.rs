@@ -1894,6 +1894,7 @@ fn process_gen_commands(
             }
 
             GenCommand::Undo => handle_undo(
+                &params.children_query,
                 &mut params.undo_stack,
                 &mut commands,
                 &mut params.meshes,
@@ -1908,6 +1909,7 @@ fn process_gen_commands(
                 &params.dialogues,
             ),
             GenCommand::Redo => handle_redo(
+                &params.children_query,
                 &mut params.undo_stack,
                 &mut commands,
                 &mut params.meshes,
@@ -7866,6 +7868,7 @@ pub(crate) fn apply_edit_op(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_undo(
+    children: &Query<&Children>,
     undo_stack: &mut ResMut<UndoStack>,
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
@@ -7884,6 +7887,7 @@ fn handle_undo(
         None => return GenResponse::NothingToUndo,
     };
     let live = live_dialogues(&op, registry, dialogues);
+    let kept = keep_children(&op, registry, children, commands);
 
     let description = apply_edit_op(
         &op,
@@ -7898,6 +7902,7 @@ fn handle_undo(
         audio_engine,
         Some(pending),
     );
+    reattach_children(kept, registry, commands, pending);
     let npcs = with_live_dialogues(undo_stack.undone_npcs(), &live);
     restore_npcs(
         &op,
@@ -7913,6 +7918,7 @@ fn handle_undo(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_redo(
+    children: &Query<&Children>,
     undo_stack: &mut ResMut<UndoStack>,
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
@@ -7931,6 +7937,7 @@ fn handle_redo(
         None => return GenResponse::NothingToRedo,
     };
     let live = live_dialogues(&op, registry, dialogues);
+    let kept = keep_children(&op, registry, children, commands);
 
     let description = apply_edit_op(
         &op,
@@ -7945,6 +7952,7 @@ fn handle_redo(
         audio_engine,
         Some(pending),
     );
+    reattach_children(kept, registry, commands, pending);
     let npcs = with_live_dialogues(undo_stack.redone_npcs(), &live);
     restore_npcs(
         &op,
@@ -7982,6 +7990,75 @@ fn live_dialogues(
         }
     }
     live
+}
+
+/// The ids an op deletes and those it spawns, through its batches.
+fn deleted_and_spawned(
+    op: &wt::EditOp,
+) -> (
+    std::collections::HashSet<wt::EntityId>,
+    std::collections::HashSet<wt::EntityId>,
+) {
+    let mut deleted = std::collections::HashSet::new();
+    let mut spawned = std::collections::HashSet::new();
+    let mut ops = vec![op];
+    while let Some(op) = ops.pop() {
+        match op {
+            wt::EditOp::Batch { ops: inner } => ops.extend(inner),
+            wt::EditOp::DeleteEntity { id } => {
+                deleted.insert(*id);
+            }
+            wt::EditOp::SpawnEntity { entity: we } => {
+                spawned.insert(we.id);
+            }
+            _ => {}
+        }
+    }
+    (deleted, spawned)
+}
+
+/// Before an undo or redo deletes and respawns an entity, take its named
+/// children off it, so the despawn does not take them too: each, with the
+/// id of the parent it goes back under. A child the op deletes itself goes.
+fn keep_children(
+    op: &wt::EditOp,
+    registry: &NameRegistry,
+    children: &Query<&Children>,
+    commands: &mut Commands,
+) -> Vec<(wt::EntityId, Entity)> {
+    let (deleted, spawned) = deleted_and_spawned(op);
+    let mut kept = Vec::new();
+    for id in deleted.intersection(&spawned) {
+        let Some(parent) = registry.get_entity_by_id(id) else {
+            continue;
+        };
+        for child in children.get(parent).into_iter().flatten() {
+            if registry
+                .get_id(*child)
+                .is_some_and(|child_id| !deleted.contains(&child_id))
+            {
+                commands.entity(*child).remove::<ChildOf>();
+                kept.push((*id, *child));
+            }
+        }
+    }
+    kept
+}
+
+/// Put the children [`keep_children`] took off back under their respawned
+/// parents; their transforms are local to it, so they stay where they were.
+fn reattach_children(
+    kept: Vec<(wt::EntityId, Entity)>,
+    registry: &NameRegistry,
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+) {
+    for (parent_id, child) in kept {
+        if let Some(parent) = registry.get_entity_by_id(&parent_id) {
+            commands.entity(child).insert(ChildOf(parent));
+            pending.parents.insert(child, Some(parent));
+        }
+    }
 }
 
 /// `npcs` with each dialogue replaced by the live one, where there is one.
@@ -10495,6 +10572,61 @@ mod tests {
                 app.world().resource::<UndoStack>().revision(),
                 revision,
                 "batch {batch}: nothing recorded"
+            );
+        }
+    }
+
+    /// An undo or redo that deletes and respawns a parent keeps its
+    /// children: alive, registered, under the respawned parent and where
+    /// they were in the world. An NPC child stays an NPC.
+    #[test]
+    fn an_undone_or_redone_parent_edit_keeps_its_children() {
+        let (mut app, mut link) = turned_dock_and_boat("undo-keeps-children");
+        let npc: crate::character::SpawnNpcParams = serde_json::from_value(serde_json::json!({
+            "name": "guard", "position": [4.0, 0.0, 0.0], "behavior": "idle",
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::SpawnNpc(npc));
+        step(&mut app, &mut link, reparent_cmd("boat", Some("dock")));
+        step(&mut app, &mut link, reparent_cmd("guard", Some("dock")));
+        app.update();
+        let guard_world = app
+            .world()
+            .get::<GlobalTransform>(entity_named(&app, "guard"))
+            .unwrap()
+            .compute_transform();
+        let mut recolour = modify_cmd("dock");
+        recolour.color = Some([1.0, 0.0, 0.0, 1.0]);
+        step(&mut app, &mut link, GenCommand::ModifyEntity(recolour));
+        for (cmd, when) in [(GenCommand::Undo, "undone"), (GenCommand::Redo, "redone")] {
+            step(&mut app, &mut link, cmd);
+            app.update();
+            let dock = entity_named(&app, "dock");
+            for child in ["boat", "guard"] {
+                let e = entity_named(&app, child);
+                assert!(app.world().get_entity(e).is_ok(), "{when}: {child} alive");
+                assert_eq!(
+                    app.world().get::<ChildOf>(e).map(|c| c.parent()),
+                    Some(dock),
+                    "{when}: {child} under the dock"
+                );
+            }
+            assert_boat_kept_its_world_pose(&app, when);
+            let guard = entity_named(&app, "guard");
+            let world = app
+                .world()
+                .get::<GlobalTransform>(guard)
+                .unwrap()
+                .compute_transform();
+            assert!(
+                world.translation.abs_diff_eq(guard_world.translation, 1e-4),
+                "{when}: guard {world:?}"
+            );
+            assert!(
+                app.world()
+                    .get::<crate::character::npc::Npc>(guard)
+                    .is_some(),
+                "{when}: guard is an NPC"
             );
         }
     }
