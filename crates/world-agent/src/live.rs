@@ -2735,6 +2735,30 @@ entry it builds on — the branch is the treatment.
   entry, `?tip=head` for main's tip. Add `&vs=<id>` to put two tips' boards
   side by side, changed shots marked — how two treatments get compared.
 
+## Dialogue shots
+
+Do not work out the line, the side or a lens distance by hand:
+
+- `localgpt world shots coverage MAYA KAI --scene 4 --in 0 --out 6` — five
+  cameras for two people talking: a 24 mm master (`WS`), an over-the-shoulder
+  on each (`OTS`, 50 mm) and a single on each (`MCU`, 50 mm), named with
+  the five letters after the scene's highest in use (`4A`…`4E`), every one on
+  one side of the line between the two. A subject with a child
+  `<name>.head` is aimed at by its head. The side is `--side <camera>`'s,
+  else the scene's first shot on either figure's; `--time-s` reads the
+  subjects at that second instead of `--in`.
+- `localgpt world shots reverse 4D` — that shot mirrored across the line
+  onto its partner (`--partner`, else the one the scene's other shots aim
+  at), on the same side, named with the scene's next letter. Refused, by
+  name, when a camera of the scene already stands there on the partner.
+
+Both print a batch of ordinary `SpawnEntity` ops (`{"message", "ops"}`),
+which `localgpt world submit -` takes; read it first, or add `--submit` to
+commit it and get the receipt. `--json` adds the subjects, the side and the
+line; a refusal is one line, exit status 1. Over MCP it is `world_shots`
+with `kind` `coverage` or `reverse`. Positions are rounded to 1 mm, and
+the lint holds the result to `line-crossed` like any shot.
+
 ## See and ask
 
 - `localgpt world show` — the head in a line per entity: its id and name,
@@ -2871,6 +2895,35 @@ calls as tools from `localgpt world mcp`.
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The guide's dialogue section says what `shots` does, with its lenses,
+    /// and names the tool: an agent reads it there before it reaches for the
+    /// arithmetic itself.
+    #[test]
+    fn the_guide_teaches_the_shot_helpers_with_their_numbers() {
+        use crate::shots;
+        let section = AGENTS_GUIDE
+            .split("## Dialogue shots")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .expect("a section on dialogue shots");
+        for said in [
+            "localgpt world shots coverage",
+            "localgpt world shots reverse",
+            "world_shots",
+            "`coverage` or `reverse`",
+            "`<name>.head`",
+            "--submit",
+            "--side",
+            "--partner",
+            "line-crossed",
+            "1 mm",
+        ] {
+            assert!(section.contains(said), "the section says {said}");
+        }
+        assert!(section.contains(&format!("{} mm master", shots::MASTER_MM)));
+        assert!(section.contains(&format!("{} mm", shots::SINGLE_MM)));
+    }
 
     /// A fresh package around a two-entity world.
     fn world() -> (PathBuf, LiveWorld) {

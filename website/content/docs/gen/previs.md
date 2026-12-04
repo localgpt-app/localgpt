@@ -73,6 +73,13 @@ localgpt world submit --author me -m "a 35 for 1B" <<'EOF'
 EOF
 ```
 
+For a new scene's dialogue, the [shot helpers](/docs/cli-commands/#shots) work out the coverage from where two people stand — a master, an over-the-shoulder and a single on each, every camera on one side of the line — and the reverse of any one shot, as a batch to look at before it is sent (`--submit` sends it). Over MCP it is `world_shots`. Unlike the draft, the over-the-shoulders are `OTS`, the master aims at the subjects' mean height, and numbers are rounded to the millimetre:
+
+```bash
+localgpt world shots coverage MAYA KAI --scene 4 --in 0 --out 6 | localgpt world submit -
+localgpt world shots reverse 4D --submit
+```
+
 Every commit lands in `ops.jsonl` and rewrites `manifest.json`; `localgpt world log` lists the entries and `localgpt world verify` checks that folding the log gives the manifest. A program can call the canvas's [API](/docs/gen/live-canvas/#routes) directly, with the URL and token in `.live/endpoint.json`.
 
 ## 4. Treatments as branches, compared as boards {#treatments}
