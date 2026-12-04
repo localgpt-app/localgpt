@@ -648,9 +648,9 @@ fn process_gen_commands(
         })
         .collect::<Vec<_>>()
         .into_iter();
-    // Parents set by edits this frame, whose `ChildOf` is still a deferred
-    // command: what a second edit of the same entity reframes from.
-    let mut pending_parents: std::collections::HashMap<Entity, Option<Entity>> = Default::default();
+    // What edits this frame set, still deferred commands: what a second
+    // edit of the same entity starts from.
+    let mut pending = PendingEdits::default();
 
     loop {
         let (cmd, reply) = if let Some(cmd) = internal.next() {
@@ -728,8 +728,7 @@ fn process_gen_commands(
                 &mut params.next_entity_id,
             ),
             GenCommand::ModifyEntity(cmd) => {
-                let (resp, record) =
-                    modify_entity(&cmd, &mut params, &mut commands, &mut pending_parents);
+                let (resp, record) = modify_entity(&cmd, &mut params, &mut commands, &mut pending);
                 if let Some((old_we, new_we)) = record {
                     let id = old_we.id;
                     params.undo_stack.record(
@@ -892,7 +891,7 @@ fn process_gen_commands(
 
                 for cmd in entities {
                     let (resp, record) =
-                        modify_entity(&cmd, &mut params, &mut commands, &mut pending_parents);
+                        modify_entity(&cmd, &mut params, &mut commands, &mut pending);
                     match &resp {
                         GenResponse::Modified { name } => {
                             results.push(format!("Modified: {}", name));
@@ -5367,21 +5366,34 @@ fn modify_entity(
     cmd: &ModifyEntityCmd,
     params: &mut GenCommandParams,
     commands: &mut Commands,
-    pending_parents: &mut std::collections::HashMap<Entity, Option<Entity>>,
+    pending: &mut PendingEdits,
 ) -> (GenResponse, Option<(wt::WorldEntity, wt::WorldEntity)>) {
-    // Snapshot before modify so we can undo
+    // Snapshot before modify so we can undo, with what an earlier edit
+    // this frame set: the scene does not hold it yet.
     let pre_snapshot = params.registry.get_entity(&cmd.name).and_then(|e| {
-        params
+        let mut we = params
             .registry
             .get_id(e)
-            .map(|id| snapshot_entity(&cmd.name, e, id, &snap_queries!(params)))
+            .map(|id| snapshot_entity(&cmd.name, e, id, &snap_queries!(params)))?;
+        if let Some(record) = pending.records.get(&e) {
+            we.transform = record.entity.transform.clone();
+        } else if let Some(t) = pending.transforms.get(&e) {
+            let (x, y, z) = t.rotation.to_euler(EulerRot::XYZ);
+            we.transform.position = t.translation.to_array();
+            we.transform.rotation_degrees = [x.to_degrees(), y.to_degrees(), z.to_degrees()];
+            we.transform.scale = t.scale.to_array();
+        }
+        if let Some(&parent) = pending.parents.get(&e) {
+            we.parent = parent.and_then(|p| params.registry.get_id(p));
+        }
+        Some(we)
     });
     // A new parent: the frames the behaviors' authored transform
     // moves between, read before the reparent is applied. The
     // old parent is one an earlier edit this frame set, if any.
     let reframe = cmd.parent.as_ref().and_then(|parent| {
         let entity = params.registry.get_entity(&cmd.name)?;
-        let old = match pending_parents.get(&entity) {
+        let old = match pending.parents.get(&entity) {
             Some(&pending) => pending,
             None => params.parent_query.get(entity).ok().map(|c| c.parent()),
         };
@@ -5413,7 +5425,12 @@ fn modify_entity(
     let authored_position = params
         .registry
         .get_entity(&cmd.name)
-        .and_then(|e| params.authored.get(e).ok())
+        .and_then(|e| {
+            pending
+                .records
+                .get(&e)
+                .or_else(|| params.authored.get(e).ok())
+        })
         .map(|record| record.entity.transform.position)
         .or(pre_snapshot.as_ref().map(|s| s.transform.position))
         .map(Vec3::from_array)
@@ -5425,6 +5442,7 @@ fn modify_entity(
         cmd.clone(),
         change.as_ref(),
         commands,
+        pending,
         &params.registry,
         &mut params.materials,
         &params.material_handles,
@@ -5435,7 +5453,7 @@ fn modify_entity(
     if let GenResponse::Modified { .. } = &resp
         && let Some((entity, _, new)) = reframe
     {
-        pending_parents.insert(entity, new);
+        pending.parents.insert(entity, new);
     }
     // Reparented: keep where the behaviors' authored pose is in the
     // world, as the entity's transform keeps its place, so they animate
@@ -5553,6 +5571,16 @@ fn modify_entity(
     (resp, record)
 }
 
+/// What the edits this frame set, whose commands are still deferred: the
+/// queries hold the frame's start, so a second edit of the same entity
+/// starts from these instead.
+#[derive(Default)]
+struct PendingEdits {
+    parents: std::collections::HashMap<Entity, Option<Entity>>,
+    transforms: std::collections::HashMap<Entity, Transform>,
+    records: std::collections::HashMap<Entity, super::extras::Authored>,
+}
+
 /// A parent edit that changes the parent: the old and the new parent's
 /// global transforms (identity for none), read before the edit applies,
 /// and the new parent's id.
@@ -5601,6 +5629,7 @@ fn handle_modify_entity(
     cmd: ModifyEntityCmd,
     change: Option<&ParentChange>,
     commands: &mut Commands,
+    pending: &mut PendingEdits,
     registry: &NameRegistry,
     materials: &mut ResMut<Assets<StandardMaterial>>,
     material_handles: &Query<&MeshMaterial3d<StandardMaterial>>,
@@ -5626,7 +5655,12 @@ fn handle_modify_entity(
         || cmd.scale.is_some()
         || change.is_some()
     {
-        let current = transforms.get(entity).copied().unwrap_or_default();
+        let current = pending
+            .transforms
+            .get(&entity)
+            .copied()
+            .or_else(|| transforms.get(entity).ok().copied())
+            .unwrap_or_default();
         let current = change.map_or(current, |change| change.carry(current));
         let new_transform = Transform {
             translation: cmd
@@ -5647,6 +5681,7 @@ fn handle_modify_entity(
             scale: cmd.scale.map(Vec3::from_array).unwrap_or(current.scale),
         };
         entity_commands.insert(new_transform);
+        pending.transforms.insert(entity, new_transform);
     }
 
     // Update material if any material properties changed
@@ -5720,10 +5755,15 @@ fn handle_modify_entity(
     }
 
     // Keep the record in step: saving and undo read it.
-    if let Ok(record) = authored.get(entity) {
+    if let Some(record) = pending
+        .records
+        .get(&entity)
+        .or_else(|| authored.get(entity).ok())
+    {
         let mut record = record.clone();
         apply_modify_to_snapshot(&mut record.entity, &cmd, change);
-        commands.entity(entity).insert(record);
+        commands.entity(entity).insert(record.clone());
+        pending.records.insert(entity, record);
     }
 
     GenResponse::Modified { name: cmd.name }
@@ -9213,6 +9253,93 @@ mod tests {
         assert!(
             position.abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-5),
             "back where it was authored: {position}"
+        );
+        // The transform and the record too: the second edit carries what
+        // the first left, not what the frame started with.
+        let local = *app.world().get::<Transform>(boat).unwrap();
+        assert!(
+            local
+                .translation
+                .abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-5),
+            "{local:?}"
+        );
+        let record = record_position(&app, boat);
+        assert!(
+            record.abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-5),
+            "record {record}"
+        );
+        // And the history: both undone, then both redone, it is back.
+        for cmd in [GenCommand::Undo, GenCommand::Undo] {
+            let resp = link.send(&mut app, cmd);
+            assert!(matches!(resp, GenResponse::Undone { .. }), "{resp:?}");
+        }
+        for cmd in [GenCommand::Redo, GenCommand::Redo] {
+            let resp = link.send(&mut app, cmd);
+            assert!(matches!(resp, GenResponse::Redone { .. }), "{resp:?}");
+        }
+        app.update();
+        let boat = entity_named(&app, "boat");
+        assert!(app.world().get::<ChildOf>(boat).is_none());
+        let local = *app.world().get::<Transform>(boat).unwrap();
+        assert!(
+            local
+                .translation
+                .abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-4),
+            "redone: {local:?}"
+        );
+    }
+
+    fn record_position(app: &App, entity: Entity) -> Vec3 {
+        let record = app
+            .world()
+            .get::<super::super::extras::Authored>(entity)
+            .expect("a record");
+        Vec3::from_array(record.entity.transform.position)
+    }
+
+    /// A reparent, then an edit with a position under the same parent in
+    /// the same frame: what the second edit leaves alone is what the first
+    /// left (its place in the world kept), not the old frame's.
+    #[test]
+    fn a_reparent_then_a_move_in_one_frame_keeps_the_first_edits_frame() {
+        let (mut app, mut link) = turned_dock_and_boat("reparent-then-move");
+        let (dock, boat) = (entity_named(&app, "dock"), entity_named(&app, "boat"));
+        let dock_global = *app.world().get::<GlobalTransform>(dock).unwrap();
+        link.tx.send(reparent_cmd("boat", Some("dock"))).unwrap();
+        let mut cmd = modify_cmd("boat");
+        cmd.parent = Some(Some("dock".into()));
+        cmd.position = Some([1.0, 0.5, 0.0]);
+        link.tx.send(GenCommand::ModifyEntity(cmd)).unwrap();
+        app.update();
+        for _ in 0..2 {
+            let resp = link
+                .rx
+                .try_recv()
+                .expect("both edits answered in the frame");
+            assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        }
+        app.update();
+        assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), dock);
+        let local = *app.world().get::<Transform>(boat).unwrap();
+        let kept = GlobalTransform::IDENTITY.reparented_to(&dock_global);
+        assert!(
+            local
+                .translation
+                .abs_diff_eq(Vec3::new(1.0, 0.5, 0.0), 1e-5),
+            "{local:?}"
+        );
+        assert!(local.rotation.abs_diff_eq(kept.rotation, 1e-5), "{local:?}");
+        assert!(local.scale.abs_diff_eq(kept.scale, 1e-5), "{local:?}");
+        let record = app
+            .world()
+            .get::<super::super::extras::Authored>(boat)
+            .unwrap()
+            .entity
+            .transform
+            .clone();
+        assert!(
+            Vec3::from_array(record.scale).abs_diff_eq(kept.scale, 1e-5),
+            "record {record:?}"
         );
     }
 
