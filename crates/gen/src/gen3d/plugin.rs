@@ -141,9 +141,10 @@ pub struct NpcRestore {
     npc: crate::character::npc::Npc,
     /// The walk from its start.
     behavior: crate::character::npc::NpcBehavior,
-    /// What it said when the entry was made, which every dialogue system
+    /// What it said when the entry was made, or when an undo or redo last
+    /// deleted it (`keep_deleted_dialogues`), which every dialogue system
     /// reads on an NPC: used only when no live entity holds the id, since
-    /// an undo or redo keeps the dialogue the NPC has now.
+    /// an undo or redo that respawns it keeps the dialogue it has now.
     dialogue: Option<crate::character::DialogueTree>,
 }
 
@@ -291,6 +292,14 @@ impl UndoStack {
             .and_then(|index| self.npcs.get(&index))
             .map(|(_, redo)| redo.clone())
             .unwrap_or_default()
+    }
+
+    /// The NPCs the edit at `index` brings back on undo (`redo` false) or
+    /// on redo, to be kept as they are now.
+    fn npcs_mut(&mut self, index: usize, redo: bool) -> Option<&mut NpcRestores> {
+        self.npcs
+            .get_mut(&index)
+            .map(|(undo, r)| if redo { r } else { undo })
     }
 
     /// Next operation to undo, advancing the revision if there is one.
@@ -8226,6 +8235,12 @@ fn handle_undo(
         None => return GenResponse::NothingToUndo,
     };
     let live = live_dialogues(&op, registry, dialogues, pending);
+    // An NPC the undo deletes (a spawn undone) comes back on redo saying
+    // what it says now.
+    let index = undo_stack.history.cursor;
+    if let Some(redone) = undo_stack.npcs_mut(index, true) {
+        keep_deleted_dialogues(&op, redone, registry, dialogues, pending);
+    }
     let kept = keep_children(&op, registry, parent_query, pending, commands);
 
     let description = apply_edit_op(
@@ -8277,6 +8292,13 @@ fn handle_redo(
         None => return GenResponse::NothingToRedo,
     };
     let live = live_dialogues(&op, registry, dialogues, pending);
+    // An NPC the redo deletes (a delete redone) comes back on undo saying
+    // what it says now.
+    if let Some(index) = undo_stack.history.cursor.checked_sub(1)
+        && let Some(undone) = undo_stack.npcs_mut(index, false)
+    {
+        keep_deleted_dialogues(&op, undone, registry, dialogues, pending);
+    }
     let kept = keep_children(&op, registry, parent_query, pending, commands);
 
     let description = apply_edit_op(
@@ -8324,24 +8346,52 @@ fn live_dialogues(
         match op {
             wt::EditOp::Batch { ops: inner } => ops.extend(inner),
             wt::EditOp::SpawnEntity { entity: we } => {
-                if let Some(entity) = registry.get_entity_by_id(&we.id) {
-                    match pending.dialogues.get(&entity) {
-                        Some(tree) => {
-                            live.insert(we.id, Some(tree.clone()));
-                        }
-                        // Respawned earlier this frame with no dialogue yet:
-                        // as good as absent, so the entry's own tree stands.
-                        None if pending.spawns.contains_key(&entity) => {}
-                        None => {
-                            live.insert(we.id, dialogues.get(entity).ok().cloned());
-                        }
-                    }
+                if let Some(tree) = live_dialogue(&we.id, registry, dialogues, pending) {
+                    live.insert(we.id, tree);
                 }
             }
             _ => {}
         }
     }
     live
+}
+
+/// The dialogue the entity holding `id` has now, read through this frame's
+/// edits: `None` when no live entity holds the id, or when it was respawned
+/// earlier this frame with no dialogue yet (as good as absent, so an
+/// entry's own tree stands).
+fn live_dialogue(
+    id: &wt::EntityId,
+    registry: &NameRegistry,
+    dialogues: &Query<&crate::character::DialogueTree>,
+    pending: &PendingEdits,
+) -> Option<Option<crate::character::DialogueTree>> {
+    let entity = registry.get_entity_by_id(id)?;
+    match pending.dialogues.get(&entity) {
+        Some(tree) => Some(Some(tree.clone())),
+        None if pending.spawns.contains_key(&entity) => None,
+        None => Some(dialogues.get(entity).ok().cloned()),
+    }
+}
+
+/// For each NPC `op` deletes and does not respawn, read before it goes:
+/// the restore that brings it back (`restores`, the other direction's)
+/// takes the dialogue it has now, since a dialogue is not in the history.
+fn keep_deleted_dialogues(
+    op: &wt::EditOp,
+    restores: &mut NpcRestores,
+    registry: &NameRegistry,
+    dialogues: &Query<&crate::character::DialogueTree>,
+    pending: &PendingEdits,
+) {
+    let (deleted, spawned) = deleted_and_spawned(op);
+    for id in deleted.difference(&spawned) {
+        if let Some(restore) = restores.get_mut(id)
+            && let Some(tree) = live_dialogue(id, registry, dialogues, pending)
+        {
+            restore.dialogue = tree;
+        }
+    }
 }
 
 /// The ids an op deletes and those it spawns, through its batches.
@@ -13485,6 +13535,149 @@ mod tests {
         step(&mut app, &mut link, GenCommand::Undo);
         let r = frame_shade_under_lamp(&mut app, 1000);
         frame_chk!(v, r.is_ok(), "the move to 4 undone: {r:?}");
+        frame_done(v);
+    }
+
+    /// A dialogue set on an NPC after `gen_add_npc`, or after an undone
+    /// delete brought it back, comes back with it when the spawn is undone
+    /// and redone, or the delete redone and undone: the history keeps an
+    /// NPC's dialogue as it is now.
+    #[test]
+    fn a_dialogue_set_after_the_spawn_survives_its_undo_and_redo() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("dialogue-after-spawn");
+        step(&mut app, &mut link, frame_npc_cmd());
+        step(&mut app, &mut link, say("Hello"));
+        let hello =
+            "npcs=1 plates=1 x=Some(1.0) walk=Some(\"patrol [1.0, 5.0]\") says=Some(\"Hello\")";
+        let gone = "npcs=0 plates=0 x=None walk=None says=None";
+        for (cmd, want, what) in [
+            (GenCommand::Undo, gone, "spawn undone"),
+            (GenCommand::Redo, hello, "spawn redone"),
+        ] {
+            step(&mut app, &mut link, cmd);
+            app.update();
+            let n = frame_npc_state(&mut app);
+            frame_chk!(v, n == want, "{what}: {n}");
+        }
+        // The other way round: deleted, the delete undone, a new line said,
+        // then the delete redone and undone.
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity {
+                name: "guard".into(),
+            },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        step(&mut app, &mut link, say("Welcome"));
+        let welcome = hello.replace("Hello", "Welcome");
+        for (cmd, want, what) in [
+            (GenCommand::Redo, gone, "delete redone"),
+            (GenCommand::Undo, welcome.as_str(), "delete undone again"),
+        ] {
+            step(&mut app, &mut link, cmd);
+            app.update();
+            let n = frame_npc_state(&mut app);
+            frame_chk!(v, n == want, "{what}: {n}");
+        }
+        frame_done(v);
+    }
+
+    /// Whether `name` is an NPC, and what its dialogue's one node says.
+    fn frame_npc_says(app: &mut App, name: &str) -> (bool, Option<String>) {
+        let world = app.world();
+        let Some(e) = world.resource::<NameRegistry>().get_entity(name) else {
+            return (false, None);
+        };
+        (
+            world.get::<crate::character::npc::Npc>(e).is_some(),
+            world
+                .get::<crate::character::DialogueTree>(e)
+                .and_then(|t| t.nodes.get("hi").map(|n| n.text.clone())),
+        )
+    }
+
+    /// Two NPCs deleted in one entry each come back with their own
+    /// dialogue, also after one of them was given a new line between an
+    /// undo and a redo of the delete.
+    #[test]
+    fn two_npcs_deleted_in_one_entry_keep_their_own_dialogues() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("two-npc-dialogues");
+        let says = |npc: &str, text: &str| {
+            GenCommand::SetNpcDialogue(
+                serde_json::from_value(serde_json::json!({
+                    "npc_id": npc, "nodes": [{"id": "hi", "text": text}],
+                    "start_node": "hi",
+                }))
+                .unwrap(),
+            )
+        };
+        step(&mut app, &mut link, frame_npc_cmd());
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnNpc(
+                serde_json::from_value(serde_json::json!({
+                    "name": "merchant", "position": [3.0, 0.0, 0.0], "behavior": "idle",
+                }))
+                .unwrap(),
+            ),
+        );
+        step(&mut app, &mut link, says("guard", "Halt"));
+        step(&mut app, &mut link, says("merchant", "Wares"));
+        let r = step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteBatch {
+                names: vec!["guard".into(), "merchant".into()],
+                expected_revision: None,
+            },
+        );
+        frame_chk!(v, !matches!(r, GenResponse::Error { .. }), "delete: {r:?}");
+        let both = |guard: &str, merchant: &str| {
+            [
+                (true, Some(guard.to_string())),
+                (true, Some(merchant.to_string())),
+            ]
+        };
+        let gone = [(false, None), (false, None)];
+        for (cmd, want, what) in [
+            (None, gone.clone(), "deleted"),
+            (
+                Some(GenCommand::Undo),
+                both("Halt", "Wares"),
+                "delete undone",
+            ),
+            (
+                Some(says("guard", "Pass")),
+                both("Pass", "Wares"),
+                "guard changed",
+            ),
+            (Some(GenCommand::Redo), gone.clone(), "delete redone"),
+            (
+                Some(GenCommand::Undo),
+                both("Pass", "Wares"),
+                "delete undone again",
+            ),
+            (Some(GenCommand::Redo), gone.clone(), "redone again"),
+            (
+                Some(GenCommand::Undo),
+                both("Pass", "Wares"),
+                "undone a third time",
+            ),
+        ] {
+            if let Some(cmd) = cmd {
+                step(&mut app, &mut link, cmd);
+                app.update();
+            }
+            let got = [
+                frame_npc_says(&mut app, "guard"),
+                frame_npc_says(&mut app, "merchant"),
+            ];
+            frame_chk!(v, got == want, "{what}: {got:?}, want {want:?}");
+        }
         frame_done(v);
     }
 }
