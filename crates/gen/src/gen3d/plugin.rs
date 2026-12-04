@@ -5460,7 +5460,9 @@ fn validate_modify_batch(
                 })
             {
                 problems.push(problem);
-            } else if new.is_some() || parent.is_none() {
+            } else if (new.is_some() || parent.is_none()) && new != Some(entity) {
+                // Not an entity made its own parent: refused below, and
+                // counted, it would send a later item's walk in a loop.
                 batch_parents.insert(entity, new);
             }
         }
@@ -5562,6 +5564,16 @@ fn modify_entity(
     Option<(wt::WorldEntity, wt::WorldEntity)>,
     Option<(NpcRestore, NpcRestore)>,
 ) {
+    // An entity nothing is named: said first, whatever else is wrong.
+    if !params.registry.contains_name(&cmd.name) {
+        return (
+            GenResponse::Error {
+                message: format!("Entity '{}' not found", cmd.name),
+            },
+            None,
+            None,
+        );
+    }
     // A parent nothing is named: refused before anything is queued, or the
     // rest of the edit would apply and the reparent silently not.
     if let Some(Some(parent_name)) = &cmd.parent
@@ -8510,6 +8522,43 @@ mod tests {
             );
         }
         registry
+    }
+
+    /// An item that makes an entity its own parent is refused for that, and
+    /// a later item's cycle through the same entity is still reported.
+    #[test]
+    fn a_self_parent_item_does_not_hide_a_later_cycle() {
+        let registry = registry_with(&["a", "b"]);
+        let a = registry.get_entity("a").unwrap();
+        let b = registry.get_entity("b").unwrap();
+        let mut first = modify_cmd("b");
+        first.parent = Some(Some("b".into()));
+        let mut second = modify_cmd("a");
+        second.parent = Some(Some("b".into()));
+        // b is under a.
+        let problems =
+            validate_modify_batch(&[first, second], &registry, |e| (e == b).then_some(a));
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("its own parent"), "{problems:?}");
+        assert!(
+            problems[1].contains("'a'") && problems[1].contains("'b'"),
+            "{problems:?}"
+        );
+    }
+
+    /// An edit of an entity that does not exist says so first, whatever
+    /// else is wrong with it.
+    #[test]
+    fn a_missing_entity_is_reported_before_its_parent() {
+        let (mut app, mut link) = dock_and_bobbing_boat("missing-first", [1.0, 1.0, 1.0]);
+        let mut cmd = modify_cmd("ghost");
+        cmd.parent = Some(Some("nowhere".into()));
+        match link.send(&mut app, GenCommand::ModifyEntity(cmd)) {
+            GenResponse::Error { message } => {
+                assert_eq!(message, "Entity 'ghost' not found")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     fn spawn_cmd(name: &str, parent: Option<&str>) -> SpawnPrimitiveCmd {
