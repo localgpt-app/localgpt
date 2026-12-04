@@ -1365,7 +1365,7 @@ fn process_gen_commands(
                     .or_else(|| params.registry.get_entity(&name));
                 if let Some(entity) = target {
                     let audio = audio_def.clone();
-                    update_record(&params, &mut commands, entity, move |we| {
+                    update_record(&params, &mut pending, &mut commands, entity, move |we| {
                         we.audio = Some(audio);
                         if let Some(position) = cmd_for_record.position
                             && we.transform.position == [0.0, 0.0, 0.0]
@@ -1442,7 +1442,7 @@ fn process_gen_commands(
                         meta.base_volume,
                         meta.radius,
                     );
-                    update_record(&params, &mut commands, entity, move |we| {
+                    update_record(&params, &mut pending, &mut commands, entity, move |we| {
                         we.audio = Some(audio);
                     });
                 }
@@ -1488,7 +1488,9 @@ fn process_gen_commands(
                         .and_then(|e| params.registry.get_entity(e))
                         .or_else(|| params.registry.get_entity(&name));
                     if let Some(entity) = entity {
-                        update_record(&params, &mut commands, entity, |we| we.audio = None);
+                        update_record(&params, &mut pending, &mut commands, entity, |we| {
+                            we.audio = None
+                        });
                     }
                 }
                 // Push undo: inverse re-spawns the emitter
@@ -1541,7 +1543,9 @@ fn process_gen_commands(
                         .ok()
                         .unwrap_or_else(|| vec![wt::BehaviorDef::from(&def_for_record)]);
                     pending.behaviors.insert(e, live.clone());
-                    update_record(&params, &mut commands, e, move |we| we.behaviors = live);
+                    update_record(&params, &mut pending, &mut commands, e, move |we| {
+                        we.behaviors = live
+                    });
                 }
                 if let GenResponse::BehaviorAdded { .. } = &resp
                     && let Some(old_we) = pre_snapshot
@@ -1597,7 +1601,9 @@ fn process_gen_commands(
                         .ok()
                         .unwrap_or_default();
                     pending.behaviors.insert(e, live.clone());
-                    update_record(&params, &mut commands, e, move |we| we.behaviors = live);
+                    update_record(&params, &mut pending, &mut commands, e, move |we| {
+                        we.behaviors = live
+                    });
                 }
                 if let GenResponse::BehaviorRemoved { count, .. } = &resp
                     && *count > 0
@@ -1914,7 +1920,7 @@ fn process_gen_commands(
             }
 
             GenCommand::Undo => handle_undo(
-                &params.children_query,
+                &params.parent_query,
                 &mut params.undo_stack,
                 &mut commands,
                 &mut params.meshes,
@@ -1929,7 +1935,7 @@ fn process_gen_commands(
                 &params.dialogues,
             ),
             GenCommand::Redo => handle_redo(
-                &params.children_query,
+                &params.parent_query,
                 &mut params.undo_stack,
                 &mut commands,
                 &mut params.meshes,
@@ -6529,6 +6535,7 @@ fn subtree(
     root: Entity,
     registry: &NameRegistry,
     parent_query: &Query<&ChildOf>,
+    pending: &PendingEdits,
 ) -> Vec<(String, Entity, wt::EntityId)> {
     let (Some(name), Some(id)) = (registry.get_name(root), registry.get_id(root)) else {
         return Vec::new();
@@ -6538,7 +6545,7 @@ fn subtree(
         .filter_map(|(name, e)| {
             let mut cursor = e;
             for depth in 1..=64 {
-                cursor = parent_query.get(cursor).ok()?.parent();
+                cursor = parent_now(cursor, pending, parent_query)?;
                 if cursor == root {
                     return Some((depth, name.to_string(), e, registry.get_id(e)?));
                 }
@@ -6560,7 +6567,7 @@ fn delete_subtree(
     commands: &mut Commands,
     pending: &PendingEdits,
 ) -> (Vec<wt::WorldEntity>, NpcRestores) {
-    let members = subtree(root, &params.registry, &params.parent_query);
+    let members = subtree(root, &params.registry, &params.parent_query, pending);
     let records: Vec<wt::WorldEntity> = members
         .iter()
         .map(|(name, e, id)| snapshot_now(name, *e, *id, params, pending))
@@ -6580,12 +6587,24 @@ fn delete_subtree(
 /// authority.
 fn update_record(
     params: &GenCommandParams,
+    pending: &mut PendingEdits,
     commands: &mut Commands,
     entity: Entity,
     edit: impl FnOnce(&mut wt::WorldEntity),
 ) {
-    let mut record = match params.authored.get(entity) {
-        Ok(authored) => authored.clone(),
+    // What this frame set first: the record an earlier edit wrote, then
+    // what a spawn this frame knew; the scene holds neither yet.
+    let current = pending.records.get(&entity).cloned().or_else(|| {
+        pending
+            .spawns
+            .get(&entity)
+            .map(|we| super::extras::Authored::new(we.clone()))
+    });
+    let mut record = match current
+        .map(Ok)
+        .unwrap_or_else(|| params.authored.get(entity).cloned())
+    {
+        Ok(authored) => authored,
         Err(_) => {
             let (Some(name), Some(id)) = (
                 params.registry.get_name(entity),
@@ -6602,6 +6621,7 @@ fn update_record(
         }
     };
     edit(&mut record.entity);
+    pending.records.insert(entity, record.clone());
     commands.entity(entity).insert(record);
 }
 
@@ -7941,24 +7961,85 @@ pub(crate) fn apply_edit_op(
             }
         }
         wt::EditOp::Batch { ops } => {
-            let descriptions: Vec<String> = ops
+            // Every delete first, then every spawn in one pass, which
+            // places each under a parent spawned with it whatever the
+            // order: a batch that lists a child before its parent would
+            // otherwise put the respawned child under the old parent, and
+            // that parent's despawn would take it.
+            let mut flat = Vec::new();
+            let mut stack: Vec<&wt::EditOp> = ops.iter().rev().collect();
+            while let Some(op) = stack.pop() {
+                match op {
+                    wt::EditOp::Batch { ops } => stack.extend(ops.iter().rev()),
+                    op => flat.push(op),
+                }
+            }
+            let mut descriptions = Vec::new();
+            for op in flat
                 .iter()
-                .map(|o| {
-                    apply_edit_op(
-                        o,
-                        commands,
-                        meshes,
-                        materials,
-                        registry,
-                        next_entity_id,
-                        behavior_state,
-                        asset_server,
-                        pending_gltf,
-                        audio_engine,
-                        pending.as_deref_mut(),
-                    )
+                .filter(|op| matches!(op, wt::EditOp::DeleteEntity { .. }))
+            {
+                descriptions.push(apply_edit_op(
+                    op,
+                    commands,
+                    meshes,
+                    materials,
+                    registry,
+                    next_entity_id,
+                    behavior_state,
+                    asset_server,
+                    pending_gltf,
+                    audio_engine,
+                    pending.as_deref_mut(),
+                ));
+            }
+            let spawns: Vec<wt::WorldEntity> = flat
+                .iter()
+                .filter_map(|op| match op {
+                    wt::EditOp::SpawnEntity { entity } => Some(entity.clone()),
+                    _ => None,
                 })
                 .collect();
+            if !spawns.is_empty() {
+                spawn_world_entities(
+                    &spawns,
+                    commands,
+                    meshes,
+                    materials,
+                    registry,
+                    next_entity_id,
+                    behavior_state,
+                    asset_server,
+                    pending_gltf,
+                    None, // No world_dir for undo/redo — paths are absolute
+                    pending.as_deref_mut(),
+                );
+                descriptions.extend(
+                    spawns
+                        .iter()
+                        .map(|we| format!("re-spawned '{}'", we.name.as_str())),
+                );
+            }
+            for op in flat.iter().filter(|op| {
+                !matches!(
+                    op,
+                    wt::EditOp::DeleteEntity { .. } | wt::EditOp::SpawnEntity { .. }
+                )
+            }) {
+                descriptions.push(apply_edit_op(
+                    op,
+                    commands,
+                    meshes,
+                    materials,
+                    registry,
+                    next_entity_id,
+                    behavior_state,
+                    asset_server,
+                    pending_gltf,
+                    audio_engine,
+                    pending.as_deref_mut(),
+                ));
+            }
             descriptions.join("; ")
         }
         wt::EditOp::SetAmbience { ambience } => {
@@ -8010,7 +8091,7 @@ pub(crate) fn apply_edit_op(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_undo(
-    children: &Query<&Children>,
+    parent_query: &Query<&ChildOf>,
     undo_stack: &mut ResMut<UndoStack>,
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
@@ -8029,7 +8110,7 @@ fn handle_undo(
         None => return GenResponse::NothingToUndo,
     };
     let live = live_dialogues(&op, registry, dialogues, pending);
-    let kept = keep_children(&op, registry, children, commands);
+    let kept = keep_children(&op, registry, parent_query, pending, commands);
 
     let description = apply_edit_op(
         &op,
@@ -8054,13 +8135,14 @@ fn handle_undo(
         materials,
         registry,
         asset_server,
+        pending,
     );
     GenResponse::Undone { description }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_redo(
-    children: &Query<&Children>,
+    parent_query: &Query<&ChildOf>,
     undo_stack: &mut ResMut<UndoStack>,
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
@@ -8079,7 +8161,7 @@ fn handle_redo(
         None => return GenResponse::NothingToRedo,
     };
     let live = live_dialogues(&op, registry, dialogues, pending);
-    let kept = keep_children(&op, registry, children, commands);
+    let kept = keep_children(&op, registry, parent_query, pending, commands);
 
     let description = apply_edit_op(
         &op,
@@ -8104,6 +8186,7 @@ fn handle_redo(
         materials,
         registry,
         asset_server,
+        pending,
     );
     GenResponse::Redone { description }
 }
@@ -8126,11 +8209,17 @@ fn live_dialogues(
             wt::EditOp::Batch { ops: inner } => ops.extend(inner),
             wt::EditOp::SpawnEntity { entity: we } => {
                 if let Some(entity) = registry.get_entity_by_id(&we.id) {
-                    let now = pending
-                        .dialogues
-                        .get(&entity)
-                        .or_else(|| dialogues.get(entity).ok());
-                    live.insert(we.id, now.cloned());
+                    match pending.dialogues.get(&entity) {
+                        Some(tree) => {
+                            live.insert(we.id, Some(tree.clone()));
+                        }
+                        // Respawned earlier this frame with no dialogue yet:
+                        // as good as absent, so the entry's own tree stands.
+                        None if pending.spawns.contains_key(&entity) => {}
+                        None => {
+                            live.insert(we.id, dialogues.get(entity).ok().cloned());
+                        }
+                    }
                 }
             }
             _ => {}
@@ -8166,27 +8255,34 @@ fn deleted_and_spawned(
 
 /// Before an undo or redo deletes and respawns an entity, take its named
 /// children off it, so the despawn does not take them too: each, with the
-/// id of the parent it goes back under. A child the op deletes itself goes.
+/// id of the parent it goes back under. The children are those under it as
+/// of this frame (an earlier undo, spawn or reparent in the frame counts).
+/// A child the op deletes itself goes.
 fn keep_children(
     op: &wt::EditOp,
     registry: &NameRegistry,
-    children: &Query<&Children>,
+    parent_query: &Query<&ChildOf>,
+    pending: &PendingEdits,
     commands: &mut Commands,
 ) -> Vec<(wt::EntityId, Entity)> {
     let (deleted, spawned) = deleted_and_spawned(op);
+    let respawned: std::collections::HashMap<Entity, wt::EntityId> = deleted
+        .intersection(&spawned)
+        .filter_map(|id| Some((registry.get_entity_by_id(id)?, *id)))
+        .collect();
     let mut kept = Vec::new();
-    for id in deleted.intersection(&spawned) {
-        let Some(parent) = registry.get_entity_by_id(id) else {
+    for (_, child) in registry.all_names() {
+        let Some(child_id) = registry.get_id(child) else {
             continue;
         };
-        for child in children.get(parent).into_iter().flatten() {
-            if registry
-                .get_id(*child)
-                .is_some_and(|child_id| !deleted.contains(&child_id))
-            {
-                commands.entity(*child).remove::<ChildOf>();
-                kept.push((*id, *child));
-            }
+        if deleted.contains(&child_id) {
+            continue;
+        }
+        if let Some(parent) = parent_now(child, pending, parent_query)
+            && let Some(parent_id) = respawned.get(&parent)
+        {
+            commands.entity(child).remove::<ChildOf>();
+            kept.push((*parent_id, child));
         }
     }
     kept
@@ -8224,6 +8320,7 @@ fn with_live_dialogues(
 /// Make the entities an undone or redone op spawned NPCs again where the
 /// edit recorded one: the op's records hold the place, the material and
 /// the record, not the walk, the marker or the body.
+#[allow(clippy::too_many_arguments)]
 fn restore_npcs(
     op: &wt::EditOp,
     npcs: &NpcRestores,
@@ -8232,6 +8329,7 @@ fn restore_npcs(
     materials: &mut ResMut<Assets<StandardMaterial>>,
     registry: &NameRegistry,
     asset_server: &AssetServer,
+    pending: &mut PendingEdits,
 ) {
     match op {
         wt::EditOp::Batch { ops } => {
@@ -8244,6 +8342,7 @@ fn restore_npcs(
                     materials,
                     registry,
                     asset_server,
+                    pending,
                 );
             }
         }
@@ -8263,7 +8362,11 @@ fn restore_npcs(
                 );
                 if let Some(dialogue) = &restore.dialogue {
                     commands.entity(entity).insert(dialogue.clone());
+                    pending.dialogues.insert(entity, dialogue.clone());
                 }
+                // A later undo, redo or edit in this frame reads these: the
+                // components are deferred inserts.
+                pending.npcs.insert(entity, restore.clone());
             }
         }
         _ => {}
@@ -10888,6 +10991,22 @@ mod tests {
         step(&mut app, &mut link, move_guard());
         one_frame(&mut app, &mut link, vec![say("New"), GenCommand::Undo]);
         assert_eq!(guard_says(&app).as_deref(), Some("New"));
+        // Two undos in one frame: the second finds the NPC the first
+        // respawned, and keeps its dialogue.
+        step(&mut app, &mut link, GenCommand::Redo);
+        step(&mut app, &mut link, move_guard());
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![GenCommand::Undo, GenCommand::Undo],
+        );
+        assert_eq!(guard_says(&app).as_deref(), Some("New"), "[undo, undo]");
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![GenCommand::Redo, GenCommand::Redo],
+        );
+        assert_eq!(guard_says(&app).as_deref(), Some("New"), "[redo, redo]");
     }
 
     /// An instance undone and redone comes back where it was placed, its
@@ -11985,5 +12104,713 @@ mod tests {
             panorama_world_name(jiff::Timestamp::new(1_700_006_400, 0).unwrap()),
             "panorama_20231115_000000"
         );
+    }
+
+    // Cases in one frame: edits, undos and redos the frame's commands
+    // have not applied yet when the next one runs.
+
+    macro_rules! frame_chk {
+        ($v:expr, $cond:expr, $($arg:tt)*) => {
+            if !($cond) {
+                $v.push(format!($($arg)*));
+            }
+        };
+    }
+
+    fn frame_done(v: Vec<String>) {
+        assert!(
+            v.is_empty(),
+            "{} problem(s):\n  - {}",
+            v.len(),
+            v.join("\n  - ")
+        );
+    }
+
+    fn frame_q(v: Vec3) -> [i32; 3] {
+        [
+            (v.x * 1000.0).round() as i32,
+            (v.y * 1000.0).round() as i32,
+            (v.z * 1000.0).round() as i32,
+        ]
+    }
+
+    fn frame_qr(q: Quat) -> [i32; 4] {
+        let q = if q.w < 0.0 { -q } else { q };
+        [
+            (q.x * 1000.0).round() as i32,
+            (q.y * 1000.0).round() as i32,
+            (q.z * 1000.0).round() as i32,
+            (q.w * 1000.0).round() as i32,
+        ]
+    }
+
+    type FramePose = ([i32; 3], [i32; 4], [i32; 3]);
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct FrameState {
+        id: Option<u64>,
+        alive: bool,
+        named: usize,
+        mesh: bool,
+        parent: Option<String>,
+        local: Option<FramePose>,
+        world: Option<FramePose>,
+        /// position, has a shape, parent id, behaviors
+        record: Option<([i32; 3], bool, Option<u64>, usize)>,
+        npc: bool,
+    }
+
+    /// Run one more frame, then say how `name` is.
+    fn frame_state(app: &mut App, name: &str) -> FrameState {
+        app.update();
+        let named = {
+            let mut q = app.world_mut().query::<&Name>();
+            q.iter(app.world()).filter(|n| n.as_str() == name).count()
+        };
+        let world = app.world();
+        let reg = world.resource::<NameRegistry>();
+        let e = reg.get_entity(name);
+        let tf = |t: Transform| {
+            (
+                frame_q(t.translation),
+                frame_qr(t.rotation),
+                frame_q(t.scale),
+            )
+        };
+        FrameState {
+            id: e.and_then(|e| reg.get_id(e)).map(|id| id.0),
+            alive: e.is_some_and(|e| world.get_entity(e).is_ok()),
+            named,
+            mesh: e.is_some_and(|e| world.get::<Mesh3d>(e).is_some()),
+            parent: e.and_then(|e| world.get::<ChildOf>(e)).map(|c| {
+                reg.get_name(c.parent())
+                    .unwrap_or("<unregistered>")
+                    .to_string()
+            }),
+            local: e.and_then(|e| world.get::<Transform>(e)).map(|t| tf(*t)),
+            world: e
+                .and_then(|e| world.get::<GlobalTransform>(e))
+                .map(|g| tf(g.compute_transform())),
+            record: e
+                .and_then(|e| world.get::<super::super::extras::Authored>(e))
+                .map(|a| {
+                    (
+                        frame_q(Vec3::from_array(a.entity.transform.position)),
+                        a.entity.shape.is_some(),
+                        a.entity.parent.as_ref().map(|p| p.0),
+                        a.entity.behaviors.len(),
+                    )
+                }),
+            npc: e.is_some_and(|e| world.get::<crate::character::npc::Npc>(e).is_some()),
+        }
+    }
+
+    fn frame_gone(s: &FrameState) -> bool {
+        s.id.is_none() && s.named == 0 && !s.alive
+    }
+
+    /// Alive once, with a mesh, at x (local), its record there with a shape.
+    fn frame_at(s: &FrameState, x: i32) -> bool {
+        s.alive
+            && s.named == 1
+            && s.mesh
+            && s.local.map(|l| l.0) == Some([x, 0, 0])
+            && s.record.map(|r| (r.0, r.1)) == Some(([x, 0, 0], true))
+    }
+
+    fn frame_count<C: Component>(app: &mut App) -> usize {
+        let mut q = app.world_mut().query_filtered::<Entity, With<C>>();
+        q.iter(app.world()).count()
+    }
+
+    fn frame_npc_state(app: &mut App) -> String {
+        let npcs = frame_count::<crate::character::npc::Npc>(app);
+        let plates = frame_count::<crate::character::npc::NpcNameplate>(app);
+        let world = app.world();
+        let e = world.resource::<NameRegistry>().get_entity("guard");
+        let walk = e
+            .and_then(|e| world.get::<crate::character::npc::NpcBehavior>(e))
+            .map(|b| match b {
+                crate::character::npc::NpcBehavior::Patrol { points, .. } => {
+                    format!(
+                        "patrol {:?}",
+                        points.iter().map(|p| p.x).collect::<Vec<_>>()
+                    )
+                }
+                _ => "other".to_string(),
+            });
+        let says = e
+            .and_then(|e| world.get::<crate::character::DialogueTree>(e))
+            .map(|t| {
+                t.nodes
+                    .get("hi")
+                    .map(|n| n.text.clone())
+                    .unwrap_or_default()
+            });
+        let x = e
+            .and_then(|e| world.get::<Transform>(e))
+            .map(|t| t.translation.x);
+        format!("npcs={npcs} plates={plates} x={x:?} walk={walk:?} says={says:?}")
+    }
+
+    fn frame_undo_count(app: &App) -> usize {
+        app.world().resource::<UndoStack>().history.undo_count()
+    }
+
+    fn frame_prim(v: serde_json::Value) -> GenCommand {
+        GenCommand::SpawnPrimitive(serde_json::from_value(v).unwrap())
+    }
+
+    fn frame_move(name: &str, x: f32) -> GenCommand {
+        let mut c = modify_cmd(name);
+        c.position = Some([x, 0.0, 0.0]);
+        GenCommand::ModifyEntity(c)
+    }
+
+    fn frame_colour(name: &str) -> ModifyEntityCmd {
+        let mut c = modify_cmd(name);
+        c.color = Some([1.0, 0.0, 0.0, 1.0]);
+        c
+    }
+
+    fn frame_bob(entity: &str, amplitude: f32) -> GenCommand {
+        GenCommand::AddBehavior(AddBehaviorCmd {
+            entity: entity.into(),
+            behavior_id: None,
+            behavior: BehaviorDef::Bob {
+                axis: [0.0, 1.0, 0.0],
+                amplitude,
+                frequency: 1.0,
+                phase: 0.0,
+            },
+        })
+    }
+
+    /// The bob amplitudes on the component (x1000), and the record's count.
+    fn frame_behaviors(app: &App, name: &str) -> (Option<Vec<i32>>, Option<usize>) {
+        let world = app.world();
+        let Some(e) = world.resource::<NameRegistry>().get_entity(name) else {
+            return (None, None);
+        };
+        (
+            world.get::<EntityBehaviors>(e).map(|b| {
+                b.behaviors
+                    .iter()
+                    .map(|bi| match &bi.def {
+                        BehaviorDef::Bob { amplitude, .. } => (amplitude * 1000.0).round() as i32,
+                        _ => -1,
+                    })
+                    .collect()
+            }),
+            world
+                .get::<super::super::extras::Authored>(e)
+                .map(|a| a.entity.behaviors.len()),
+        )
+    }
+
+    fn frame_npc_cmd() -> GenCommand {
+        let params: crate::character::SpawnNpcParams = serde_json::from_value(serde_json::json!({
+            "name": "guard", "position": [1.0, 0.0, 0.0], "behavior": "patrol",
+            "patrol_points": [[1.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        }))
+        .unwrap();
+        GenCommand::SpawnNpc(params)
+    }
+
+    /// Send all, run one frame, take one answer each (errors allowed), run one more.
+    fn frame_run(app: &mut App, link: &mut CommandLink, cmds: Vec<GenCommand>) -> Vec<GenResponse> {
+        let n = cmds.len();
+        for c in cmds {
+            link.tx.send(c).unwrap();
+        }
+        app.update();
+        let out: Vec<_> = (0..n)
+            .map(|i| {
+                link.rx
+                    .try_recv()
+                    .unwrap_or_else(|_| panic!("answer {i} in the frame"))
+            })
+            .collect();
+        app.update();
+        out
+    }
+
+    fn frame_no_errors(out: &[GenResponse]) -> bool {
+        out.iter().all(|r| !matches!(r, GenResponse::Error { .. }))
+    }
+
+    /// A spawn and two moves in one frame make three entries, each undone and redone to its own pose with the shape.
+    #[test]
+    fn a_spawn_and_two_edits_in_one_frame_undo_and_redo_in_order() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("frame-p2");
+        let c0 = frame_undo_count(&app);
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![
+                frame_prim(
+                    serde_json::json!({"name": "crate", "shape": "Cuboid", "position": [5.0, 0.0, 0.0]}),
+                ),
+                frame_move("crate", 7.0),
+                frame_move("crate", 9.0),
+            ],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        let s = frame_state(&mut app, "crate");
+        frame_chk!(v, frame_at(&s, 9000), "after the frame: {s:?}");
+        frame_chk!(
+            v,
+            frame_undo_count(&app) == c0 + 3,
+            "history {c0} -> {}",
+            frame_undo_count(&app)
+        );
+        for (cmd, want, what) in [
+            (GenCommand::Undo, Some(7000), "undo 1"),
+            (GenCommand::Undo, Some(5000), "undo 2"),
+            (GenCommand::Undo, None, "undo 3"),
+            (GenCommand::Redo, Some(5000), "redo 1"),
+            (GenCommand::Redo, Some(7000), "redo 2"),
+            (GenCommand::Redo, Some(9000), "redo 3"),
+        ] {
+            step(&mut app, &mut link, cmd);
+            let s = frame_state(&mut app, "crate");
+            match want {
+                Some(x) => frame_chk!(v, frame_at(&s, x), "{what}: want x={x}: {s:?}"),
+                None => frame_chk!(v, frame_gone(&s), "{what}: want gone: {s:?}"),
+            }
+        }
+        frame_done(v);
+    }
+
+    /// A behavior added in the frame of the spawn: the record, the save and the undo keep the spawn's place and shape.
+    #[test]
+    fn a_behavior_added_in_the_frame_of_its_spawn_keeps_the_record() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("frame-p7");
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![
+                frame_prim(
+                    serde_json::json!({"name": "crate", "shape": "Cuboid", "position": [5.0, 0.0, 0.0]}),
+                ),
+                frame_bob("crate", 0.5),
+            ],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        let s = frame_state(&mut app, "crate");
+        let b = frame_behaviors(&app, "crate");
+        frame_chk!(
+            v,
+            s.alive && s.mesh && s.record == Some(([5000, 0, 0], true, None, 1)),
+            "after the frame, the live record (want at 5 with a shape, 1 behavior): {s:?}"
+        );
+        frame_chk!(v, b.0 == Some(vec![500]), "after the frame: {b:?}");
+        let resp = link.send(
+            &mut app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: "frame_p7".into(),
+                description: None,
+                path: None,
+            }),
+        );
+        match resp {
+            GenResponse::WorldSaved { path, .. } => {
+                let text = std::fs::read_to_string(Path::new(&path).join("world.ron")).unwrap();
+                let saved: wt::WorldManifest = ron::from_str(&text).unwrap();
+                let c = saved.entities.iter().find(|e| e.name.as_str() == "crate");
+                let got = c.map(|e| (e.transform.position, e.shape.is_some(), e.behaviors.len()));
+                frame_chk!(
+                    v,
+                    got == Some(([5.0, 0.0, 0.0], true, 1)),
+                    "saved crate (position, shape, behaviors): {got:?}"
+                );
+            }
+            other => v.push(format!("save: {other:?}")),
+        }
+        for (cmd, want, what) in [
+            (GenCommand::Undo, 0usize, "undo the behavior"),
+            (GenCommand::Redo, 1, "redo the behavior"),
+        ] {
+            step(&mut app, &mut link, cmd);
+            let s = frame_state(&mut app, "crate");
+            let b = frame_behaviors(&app, "crate");
+            frame_chk!(
+                v,
+                s.alive
+                    && s.mesh
+                    && s.named == 1
+                    && s.record.map(|r| (r.0, r.1, r.3)) == Some(([5000, 0, 0], true, want))
+                    && b.0.as_ref().map(|c| c.len()).unwrap_or(0) == want,
+                "{what}: {s:?} {b:?}"
+            );
+        }
+        frame_done(v);
+    }
+
+    /// An NPC edited in the frame an undo respawned it takes the edit to its walk, and undoes and redoes as an NPC.
+    #[test]
+    fn an_npc_edited_in_the_frame_an_undo_respawned_it_takes_the_edit() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("frame-p9");
+        step(&mut app, &mut link, frame_npc_cmd());
+        step(&mut app, &mut link, frame_move("guard", 11.0));
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![GenCommand::Undo, frame_move("guard", 21.0)],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        app.update();
+        let n = frame_npc_state(&mut app);
+        frame_chk!(
+            v,
+            n == "npcs=1 plates=1 x=Some(21.0) walk=Some(\"patrol [21.0, 25.0]\") says=None",
+            "after [undo, move to 21]: {n}"
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let n = frame_npc_state(&mut app);
+        frame_chk!(
+            v,
+            n == "npcs=1 plates=1 x=Some(1.0) walk=Some(\"patrol [1.0, 5.0]\") says=None",
+            "the move to 21 undone: {n}"
+        );
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        let n = frame_npc_state(&mut app);
+        frame_chk!(
+            v,
+            n == "npcs=1 plates=1 x=Some(21.0) walk=Some(\"patrol [21.0, 25.0]\") says=None",
+            "the move to 21 redone: {n}"
+        );
+        frame_done(v);
+    }
+
+    fn frame_dock_boat_oar(name: &str) -> (App, CommandLink) {
+        let (mut app, mut link) = turned_dock_and_boat(name);
+        step(&mut app, &mut link, reparent_cmd("boat", Some("dock")));
+        step(
+            &mut app,
+            &mut link,
+            frame_prim(
+                serde_json::json!({"name": "oar", "shape": "Cuboid", "position": [1.0, 0.0, 0.0], "parent": "boat"}),
+            ),
+        );
+        (app, link)
+    }
+
+    /// An undo and a redo of a parent edit in one frame keep its children and grandchildren.
+    #[test]
+    fn an_undo_and_a_redo_of_a_parent_edit_in_one_frame_keep_its_children() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = frame_dock_boat_oar("frame-p13a");
+        let before = [frame_state(&mut app, "boat"), frame_state(&mut app, "oar")];
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ModifyEntity(frame_colour("dock")),
+        );
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![GenCommand::Undo, GenCommand::Redo],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        for (i, n) in ["boat", "oar"].into_iter().enumerate() {
+            let s = frame_state(&mut app, n);
+            frame_chk!(
+                v,
+                s == before[i],
+                "[undo, redo] in one frame: {n}\n      was {:?}\n      now {s:?}",
+                before[i]
+            );
+        }
+        frame_done(v);
+    }
+
+    /// Two undos of a parent's edits in one frame keep its children.
+    #[test]
+    fn two_undos_of_parent_edits_in_one_frame_keep_its_children() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = frame_dock_boat_oar("frame-p13b");
+        let before = [frame_state(&mut app, "boat"), frame_state(&mut app, "oar")];
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ModifyEntity(frame_colour("dock")),
+        );
+        step(&mut app, &mut link, frame_move("dock", 12.0));
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![GenCommand::Undo, GenCommand::Undo],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        for (i, n) in ["boat", "oar"].into_iter().enumerate() {
+            let s = frame_state(&mut app, n);
+            frame_chk!(
+                v,
+                s == before[i],
+                "[undo, undo] of two dock edits in one frame: {n}\n      was {:?}\n      now {s:?}",
+                before[i]
+            );
+        }
+        frame_done(v);
+    }
+
+    /// Undoing a child's edit and then its parent's in one frame keeps the child and its own child.
+    #[test]
+    fn undoing_a_child_edit_then_its_parent_edit_in_one_frame_keeps_both() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = frame_dock_boat_oar("frame-p14");
+        let before = [frame_state(&mut app, "boat"), frame_state(&mut app, "oar")];
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ModifyEntity(frame_colour("dock")),
+        );
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ModifyEntity(frame_colour("boat")),
+        );
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![GenCommand::Undo, GenCommand::Undo],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        for (i, n) in ["boat", "oar"].into_iter().enumerate() {
+            let s = frame_state(&mut app, n);
+            frame_chk!(
+                v,
+                s == before[i],
+                "[undo boat edit, undo dock edit] in one frame: {n}\n      was {:?}\n      now {s:?}",
+                before[i]
+            );
+        }
+        frame_done(v);
+    }
+
+    /// A child taken out from under its parent, then that and the parent's edit undone in one frame, is back under the parent.
+    #[test]
+    fn a_child_moved_away_and_back_by_undo_in_one_frame_is_kept() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = frame_dock_boat_oar("frame-p15b");
+        let before = [frame_state(&mut app, "boat"), frame_state(&mut app, "oar")];
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ModifyEntity(frame_colour("dock")),
+        );
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![
+                reparent_cmd("boat", None),
+                GenCommand::Undo,
+                GenCommand::Undo,
+            ],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        for (i, n) in ["boat", "oar"].into_iter().enumerate() {
+            let s = frame_state(&mut app, n);
+            frame_chk!(
+                v,
+                s == before[i],
+                "[unparent boat, undo, undo] in one frame: {n}\n      was {:?}\n      now {s:?}",
+                before[i]
+            );
+        }
+        frame_done(v);
+    }
+
+    /// A batch edit listing a child before its parent, or after, undoes and redoes with the hierarchy whole.
+    #[test]
+    fn a_batch_that_edits_a_child_before_its_parent_undoes_and_redoes() {
+        let mut v = Vec::new();
+        for (order, what) in [
+            (["boat", "dock"], "child first"),
+            (["dock", "boat"], "parent first"),
+        ] {
+            let (mut app, mut link) = frame_dock_boat_oar(&format!("frame-p16-{}", order[0]));
+            let before = [frame_state(&mut app, "boat"), frame_state(&mut app, "oar")];
+            let r = step(
+                &mut app,
+                &mut link,
+                modify_batch(vec![frame_colour(order[0]), frame_colour(order[1])]),
+            );
+            frame_chk!(
+                v,
+                matches!(r, GenResponse::BatchResult { .. }),
+                "{what}: {r:?}"
+            );
+            for (cmd, when) in [(GenCommand::Undo, "undone"), (GenCommand::Redo, "redone")] {
+                step(&mut app, &mut link, cmd);
+                for (i, n) in ["boat", "oar"].into_iter().enumerate() {
+                    let s = frame_state(&mut app, n);
+                    frame_chk!(
+                        v,
+                        s == before[i],
+                        "batch ({what}) {when}: {n}\n      was {:?}\n      now {s:?}",
+                        before[i]
+                    );
+                }
+            }
+        }
+        frame_done(v);
+    }
+
+    /// Deleting a parent in the frame its child was spawned under it deletes, records and restores the child with it.
+    #[test]
+    fn deleting_a_parent_in_the_frame_its_child_was_spawned_takes_and_restores_both() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("frame-p23");
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![
+                frame_prim(
+                    serde_json::json!({"name": "pier", "shape": "Cuboid", "position": [10.0, 0.0, 0.0]}),
+                ),
+                frame_prim(
+                    serde_json::json!({"name": "crate", "shape": "Cuboid", "position": [1.0, 0.0, 0.0], "parent": "pier"}),
+                ),
+                GenCommand::DeleteEntity {
+                    name: "pier".into(),
+                },
+            ],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        let (p, c) = (
+            frame_state(&mut app, "pier"),
+            frame_state(&mut app, "crate"),
+        );
+        frame_chk!(v, frame_gone(&p), "pier: {p:?}");
+        frame_chk!(
+            v,
+            !(c.id.is_some() && !c.alive),
+            "crate is registered but dead: {c:?}"
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        let (p, c) = (
+            frame_state(&mut app, "pier"),
+            frame_state(&mut app, "crate"),
+        );
+        frame_chk!(v, frame_at(&p, 10000), "delete undone: pier {p:?}");
+        frame_chk!(
+            v,
+            c.alive
+                && c.parent.as_deref() == Some("pier")
+                && c.world.map(|w| w.0) == Some([11000, 0, 0]),
+            "delete undone: crate {c:?}"
+        );
+        frame_done(v);
+    }
+
+    /// An edit or a delete straight after an undo in one frame undoes to the entity with its shape.
+    #[test]
+    fn an_edit_or_delete_straight_after_an_undo_in_one_frame_undoes_to_the_shape() {
+        let mut v = Vec::new();
+        for delete in [false, true] {
+            let (mut app, mut link) = lone_boat(&format!("frame-p25-{delete}"));
+            step(
+                &mut app,
+                &mut link,
+                frame_prim(
+                    serde_json::json!({"name": "crate", "shape": "Cuboid", "position": [5.0, 0.0, 0.0]}),
+                ),
+            );
+            step(&mut app, &mut link, frame_move("crate", 7.0));
+            let second = if delete {
+                GenCommand::DeleteEntity {
+                    name: "crate".into(),
+                }
+            } else {
+                frame_move("crate", 9.0)
+            };
+            let out = frame_run(&mut app, &mut link, vec![GenCommand::Undo, second]);
+            frame_chk!(v, frame_no_errors(&out), "delete={delete}: {out:?}");
+            let s = frame_state(&mut app, "crate");
+            if delete {
+                frame_chk!(v, frame_gone(&s), "[undo, delete]: {s:?}");
+            } else {
+                frame_chk!(v, frame_at(&s, 9000), "[undo, move to 9]: {s:?}");
+            }
+            step(&mut app, &mut link, GenCommand::Undo);
+            let s = frame_state(&mut app, "crate");
+            frame_chk!(
+                v,
+                frame_at(&s, 5000),
+                "delete={delete}: the second command undone, want x=5 with its shape: {s:?}"
+            );
+        }
+        frame_done(v);
+    }
+
+    /// A move and an added behavior in one frame, either order, both reach the record and the save.
+    #[test]
+    fn a_move_and_a_behavior_in_one_frame_both_reach_the_record() {
+        let mut v = Vec::new();
+        for bob_first in [false, true] {
+            let (mut app, mut link) = lone_boat(&format!("frame-p28-{bob_first}"));
+            let cmds = if bob_first {
+                vec![frame_bob("boat", 0.5), frame_move("boat", 7.0)]
+            } else {
+                vec![frame_move("boat", 7.0), frame_bob("boat", 0.5)]
+            };
+            let out = frame_run(&mut app, &mut link, cmds);
+            frame_chk!(v, frame_no_errors(&out), "{out:?}");
+            let s = frame_state(&mut app, "boat");
+            frame_chk!(
+                v,
+                s.record == Some(([7000, 0, 0], true, None, 1)),
+                "bob_first={bob_first}: live record (want at 7, shape, 1 behavior): {:?}",
+                s.record
+            );
+            let resp = link.send(
+                &mut app,
+                GenCommand::SaveWorld(SaveWorldCmd {
+                    name: format!("frame_p28_{bob_first}"),
+                    description: None,
+                    path: None,
+                }),
+            );
+            match resp {
+                GenResponse::WorldSaved { path, .. } => {
+                    let text = std::fs::read_to_string(Path::new(&path).join("world.ron")).unwrap();
+                    let saved: wt::WorldManifest = ron::from_str(&text).unwrap();
+                    let c = saved.entities.iter().find(|e| e.name.as_str() == "boat");
+                    let got =
+                        c.map(|e| (e.transform.position, e.shape.is_some(), e.behaviors.len()));
+                    frame_chk!(
+                        v,
+                        got == Some(([7.0, 0.0, 0.0], true, 1)),
+                        "bob_first={bob_first}: saved boat (position, shape, behaviors): {got:?}"
+                    );
+                }
+                other => v.push(format!("save: {other:?}")),
+            }
+        }
+        frame_done(v);
+    }
+
+    /// After a child-first batch edit is undone, the child answers an edit:
+    /// it is alive under its name, not a dead entity the name still points at.
+    #[test]
+    fn the_child_of_an_undone_child_first_batch_answers_an_edit() {
+        let (mut app, mut link) = frame_dock_boat_oar("child-first-batch-edit");
+        step(
+            &mut app,
+            &mut link,
+            modify_batch(vec![frame_colour("boat"), frame_colour("dock")]),
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        let r = step(&mut app, &mut link, frame_move("boat", 1.0));
+        assert!(matches!(r, GenResponse::Modified { .. }), "{r:?}");
+        let s = frame_state(&mut app, "boat");
+        assert!(s.alive && s.parent.as_deref() == Some("dock"), "{s:?}");
     }
 }
