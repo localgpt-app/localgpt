@@ -495,13 +495,42 @@ fn posed<'a>(
 // Command handlers
 // ---------------------------------------------------------------------------
 
+/// The behaviors of `entity` as this frame has them, for an edit: a
+/// component this frame inserted (in `inserted`, re-inserted after the
+/// edit, since the insert is deferred and the query does not see it), else
+/// the query's. False when it has none.
+pub fn edit_frame_behaviors(
+    entity: Entity,
+    commands: &mut Commands,
+    behaviors_query: &mut Query<&mut EntityBehaviors>,
+    inserted: &mut std::collections::HashMap<Entity, Vec<BehaviorInstance>>,
+    edit: impl FnOnce(&mut Vec<BehaviorInstance>),
+) -> bool {
+    if let Some(list) = inserted.get_mut(&entity) {
+        edit(list);
+        commands.entity(entity).insert(EntityBehaviors {
+            behaviors: list.clone(),
+        });
+        true
+    } else if let Ok(mut behaviors) = behaviors_query.get_mut(entity) {
+        edit(&mut behaviors.behaviors);
+        true
+    } else {
+        false
+    }
+}
+
+/// `gen_add_behavior`. `authored` is the entity's transform as this frame
+/// has it (a spawn or a move earlier in the frame counts), which a first
+/// behavior starts from; a later one starts from the first's.
 pub fn handle_add_behavior(
     cmd: AddBehaviorCmd,
     state: &mut BehaviorState,
     commands: &mut Commands,
     registry: &NameRegistry,
-    transforms: &Query<&Transform>,
+    authored: Transform,
     behaviors_query: &mut Query<&mut EntityBehaviors>,
+    inserted: &mut std::collections::HashMap<Entity, Vec<BehaviorInstance>>,
 ) -> GenResponse {
     let Some(entity) = registry.get_entity(&cmd.entity) else {
         return GenResponse::Error {
@@ -510,27 +539,29 @@ pub fn handle_add_behavior(
     };
 
     let behavior_id = cmd.behavior_id.unwrap_or_else(|| state.next_id());
-
-    // The authored transform: what the entity's behaviors already start from,
-    // if it has any — its transform right now is mid-animation — else where
-    // it stands.
-    let base_transform = transforms.get(entity).copied().unwrap_or_default();
-    let mut instance = BehaviorInstance {
+    let mut instance = Some(BehaviorInstance {
         id: behavior_id.clone(),
         def: cmd.behavior,
-        base_position: base_transform.translation,
-        base_rotation: base_transform.rotation,
-        base_scale: base_transform.scale,
-    };
-
-    if let Ok(mut behaviors) = behaviors_query.get_mut(entity) {
-        if let Some(first) = behaviors.behaviors.first() {
-            instance.base_position = first.base_position;
-            instance.base_rotation = first.base_rotation;
-            instance.base_scale = first.base_scale;
+        base_position: authored.translation,
+        base_rotation: authored.rotation,
+        base_scale: authored.scale,
+    });
+    // The behaviors an entity has share one authored transform: the
+    // first's, since its transform right now is mid-animation.
+    edit_frame_behaviors(entity, commands, behaviors_query, inserted, |list| {
+        if let Some(mut instance) = instance.take() {
+            if let Some(first) = list.first() {
+                instance.base_position = first.base_position;
+                instance.base_rotation = first.base_rotation;
+                instance.base_scale = first.base_scale;
+            }
+            list.push(instance);
         }
-        behaviors.behaviors.push(instance);
-    } else {
+    });
+    if let Some(instance) = instance {
+        // None yet: the component is a deferred insert, which a later
+        // command in the frame finds in `inserted`.
+        inserted.insert(entity, vec![instance.clone()]);
         commands.entity(entity).insert(EntityBehaviors {
             behaviors: vec![instance],
         });
@@ -546,7 +577,9 @@ pub fn handle_remove_behavior(
     entity_name: &str,
     behavior_id: Option<&str>,
     registry: &NameRegistry,
+    commands: &mut Commands,
     behaviors_query: &mut Query<&mut EntityBehaviors>,
+    inserted: &mut std::collections::HashMap<Entity, Vec<BehaviorInstance>>,
 ) -> GenResponse {
     let Some(entity) = registry.get_entity(entity_name) else {
         return GenResponse::Error {
@@ -554,20 +587,16 @@ pub fn handle_remove_behavior(
         };
     };
 
-    let Ok(mut behaviors) = behaviors_query.get_mut(entity) else {
-        return GenResponse::BehaviorRemoved {
-            entity: entity_name.to_string(),
-            count: 0,
-        };
-    };
-
-    let before = behaviors.behaviors.len();
-    if let Some(id) = behavior_id {
-        behaviors.behaviors.retain(|b| b.id != id);
-    } else {
-        behaviors.behaviors.clear();
-    }
-    let removed = before - behaviors.behaviors.len();
+    let mut removed = 0;
+    edit_frame_behaviors(entity, commands, behaviors_query, inserted, |list| {
+        let before = list.len();
+        if let Some(id) = behavior_id {
+            list.retain(|b| b.id != id);
+        } else {
+            list.clear();
+        }
+        removed = before - list.len();
+    });
 
     GenResponse::BehaviorRemoved {
         entity: entity_name.to_string(),

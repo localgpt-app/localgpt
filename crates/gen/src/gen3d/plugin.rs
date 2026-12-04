@@ -147,6 +147,44 @@ pub struct NpcRestore {
     dialogue: Option<crate::character::DialogueTree>,
 }
 
+/// The behaviors of `entity` as this frame has them: a component inserted
+/// this frame (`pending.behavior_inserts`), else the query's.
+fn frame_behavior_defs(
+    entity: Entity,
+    params: &GenCommandParams,
+    pending: &PendingEdits,
+) -> Vec<wt::BehaviorDef> {
+    let ro = params.behaviors_query.as_readonly();
+    let instances = match pending.behavior_inserts.get(&entity) {
+        Some(list) => list.as_slice(),
+        None => ro
+            .get(entity)
+            .map(|eb| eb.behaviors.as_slice())
+            .unwrap_or_default(),
+    };
+    instances
+        .iter()
+        .map(|bi| wt::BehaviorDef::from(&bi.def))
+        .collect()
+}
+
+/// The transform of `entity` as this frame has it: one an edit or a spawn
+/// earlier in the frame set, else the query's.
+fn transform_now(entity: Entity, params: &GenCommandParams, pending: &PendingEdits) -> Transform {
+    pending
+        .transforms
+        .get(&entity)
+        .copied()
+        .or_else(|| {
+            pending
+                .spawns
+                .get(&entity)
+                .map(|we| localgpt_world_bevy::transform(&we.transform))
+        })
+        .or_else(|| params.transforms.get(entity).ok().copied())
+        .unwrap_or_default()
+}
+
 /// What makes `entity` an NPC, for the history to bring back: one helper
 /// for every entry whose undo or redo deletes and respawns an entity.
 fn npc_restore(
@@ -1510,38 +1548,30 @@ fn process_gen_commands(
 
             // Behavior commands
             GenCommand::AddBehavior(cmd) => {
-                let def_for_record = cmd.behavior.clone();
                 // Snapshot before adding behavior for undo
                 let pre_snapshot = params.registry.get_entity(&cmd.entity).and_then(|e| {
                     let id = params.registry.get_id(e)?;
                     Some(snapshot_now(&cmd.entity, e, id, &params, &pending))
                 });
                 let entity_name = cmd.entity.clone();
+                let authored = params
+                    .registry
+                    .get_entity(&cmd.entity)
+                    .map(|e| transform_now(e, &params, &pending))
+                    .unwrap_or_default();
                 let resp = behaviors::handle_add_behavior(
                     cmd,
                     &mut params.behavior_state,
                     &mut commands,
                     &params.registry,
-                    &params.transforms,
+                    authored,
                     &mut params.behaviors_query,
+                    &mut pending.behavior_inserts,
                 );
                 if let GenResponse::BehaviorAdded { .. } = &resp
                     && let Some(e) = params.registry.get_entity(&entity_name)
                 {
-                    // The handler mutates `EntityBehaviors` in place when the
-                    // entity has the component; the insert path is deferred.
-                    let live: Vec<_> = params
-                        .behaviors_query
-                        .as_readonly()
-                        .get(e)
-                        .map(|eb| {
-                            eb.behaviors
-                                .iter()
-                                .map(|bi| wt::BehaviorDef::from(&bi.def))
-                                .collect()
-                        })
-                        .ok()
-                        .unwrap_or_else(|| vec![wt::BehaviorDef::from(&def_for_record)]);
+                    let live = frame_behavior_defs(e, &params, &pending);
                     pending.behaviors.insert(e, live.clone());
                     update_record(&params, &mut pending, &mut commands, e, move |we| {
                         we.behaviors = live
@@ -1581,25 +1611,16 @@ fn process_gen_commands(
                     &entity,
                     behavior_id.as_deref(),
                     &params.registry,
+                    &mut commands,
                     &mut params.behaviors_query,
+                    &mut pending.behavior_inserts,
                 );
                 if let GenResponse::BehaviorRemoved { count, .. } = &resp
                     && *count > 0
                     && let Some(e) = params.registry.get_entity(&entity_name)
                 {
-                    // The handler removed in place; read what's left.
-                    let live: Vec<_> = params
-                        .behaviors_query
-                        .as_readonly()
-                        .get(e)
-                        .map(|eb| {
-                            eb.behaviors
-                                .iter()
-                                .map(|bi| wt::BehaviorDef::from(&bi.def))
-                                .collect()
-                        })
-                        .ok()
-                        .unwrap_or_default();
+                    // What's left, as the frame has it.
+                    let live = frame_behavior_defs(e, &params, &pending);
                     pending.behaviors.insert(e, live.clone());
                     update_record(&params, &mut pending, &mut commands, e, move |we| {
                         we.behaviors = live
@@ -2197,7 +2218,9 @@ fn process_gen_commands(
                     continue;
                 };
                 let entity_name = p.entity_id.clone();
-                let authored = params.transforms.get(entity).copied().unwrap_or_default();
+                // Where the frame put it: a spawn or a move earlier in the
+                // frame counts, as for `gen_add_behavior`.
+                let authored = transform_now(entity, &params, &pending);
                 // Add bob + spin idle animation for collectibles
                 let bob = behaviors::BehaviorInstance {
                     id: format!("collectible_bob_{}", entity_name),
@@ -2223,6 +2246,10 @@ fn process_gen_commands(
                     base_rotation: authored.rotation,
                     base_scale: authored.scale,
                 };
+                // A later command in the frame finds the deferred insert.
+                pending
+                    .behavior_inserts
+                    .insert(entity, vec![bob.clone(), spin.clone()]);
                 commands.entity(entity).insert((
                     crate::interaction::InteractionEntity,
                     crate::interaction::Collectible {
@@ -5909,19 +5936,26 @@ fn modify_entity(
     if let GenResponse::Modified { .. } = &resp
         && let Some((entity, _, _)) = reframe
         && let Some(change) = &change
-        && let Ok(mut behaviors) = params.behaviors_query.get_mut(entity)
     {
-        for bi in &mut behaviors.behaviors {
-            let base = Transform {
-                translation: bi.base_position,
-                rotation: bi.base_rotation,
-                scale: bi.base_scale,
-            };
-            let moved = change.carry(base);
-            bi.base_position = moved.translation;
-            bi.base_rotation = moved.rotation;
-            bi.base_scale = moved.scale;
-        }
+        behaviors::edit_frame_behaviors(
+            entity,
+            commands,
+            &mut params.behaviors_query,
+            &mut pending.behavior_inserts,
+            |list| {
+                for bi in list {
+                    let base = Transform {
+                        translation: bi.base_position,
+                        rotation: bi.base_rotation,
+                        scale: bi.base_scale,
+                    };
+                    let moved = change.carry(base);
+                    bi.base_position = moved.translation;
+                    bi.base_rotation = moved.rotation;
+                    bi.base_scale = moved.scale;
+                }
+            },
+        );
     }
     // And an NPC's wander centre and patrol points, which its walk reads in
     // its parent's frame as it reads its own transform.
@@ -5958,24 +5992,32 @@ fn modify_entity(
         // Update the behaviors' authored transform from the
         // edit itself: the new transform is a deferred insert,
         // so the query still holds the pose the last tick left.
-        if let Ok(mut behaviors) = params.behaviors_query.get_mut(entity) {
-            for bi in &mut behaviors.behaviors {
-                if let Some(p) = cmd.position {
-                    bi.base_position = Vec3::from_array(p);
+        // A component inserted earlier in the frame is in
+        // `pending.behavior_inserts`, where the edit reaches it too.
+        behaviors::edit_frame_behaviors(
+            entity,
+            commands,
+            &mut params.behaviors_query,
+            &mut pending.behavior_inserts,
+            |list| {
+                for bi in list {
+                    if let Some(p) = cmd.position {
+                        bi.base_position = Vec3::from_array(p);
+                    }
+                    if let Some(r) = cmd.rotation_degrees {
+                        bi.base_rotation = Quat::from_euler(
+                            EulerRot::XYZ,
+                            r[0].to_radians(),
+                            r[1].to_radians(),
+                            r[2].to_radians(),
+                        );
+                    }
+                    if let Some(s) = cmd.scale {
+                        bi.base_scale = Vec3::from_array(s);
+                    }
                 }
-                if let Some(r) = cmd.rotation_degrees {
-                    bi.base_rotation = Quat::from_euler(
-                        EulerRot::XYZ,
-                        r[0].to_radians(),
-                        r[1].to_radians(),
-                        r[2].to_radians(),
-                    );
-                }
-                if let Some(s) = cmd.scale {
-                    bi.base_scale = Vec3::from_array(s);
-                }
-            }
-        }
+            },
+        );
         // Update NPC wander center / patrol waypoints, the
         // center from the edit, not the pose the walk left.
         if let Some(new_pos) = cmd.position
@@ -6074,6 +6116,9 @@ pub(crate) struct PendingEdits {
     npcs: std::collections::HashMap<Entity, NpcRestore>,
     /// Behaviors set this frame, whose component may be a deferred insert.
     behaviors: std::collections::HashMap<Entity, Vec<wt::BehaviorDef>>,
+    /// The behavior components `gen_add_behavior` inserted this frame, which
+    /// the query does not hold until the commands apply.
+    behavior_inserts: std::collections::HashMap<Entity, Vec<behaviors::BehaviorInstance>>,
     /// Dialogues set this frame.
     dialogues: std::collections::HashMap<Entity, crate::character::DialogueTree>,
 }
@@ -7179,6 +7224,13 @@ pub(crate) fn spawn_world_entities(
                     base_rotation: transform.rotation,
                     base_scale: transform.scale,
                 });
+            }
+            // A later command in the frame (an add, a remove, a move) finds
+            // the deferred insert here.
+            if let Some(pending) = pending.as_deref_mut() {
+                pending
+                    .behavior_inserts
+                    .insert(bevy_entity, behavior_instances.clone());
             }
             commands
                 .entity(bevy_entity)
@@ -12812,5 +12864,278 @@ mod tests {
         assert!(matches!(r, GenResponse::Modified { .. }), "{r:?}");
         let s = frame_state(&mut app, "boat");
         assert!(s.alive && s.parent.as_deref() == Some("dock"), "{s:?}");
+    }
+
+    /// Two behaviors added in one frame to an entity that had none are both
+    /// on it and in its record; each call's entry holds the behaviors up to
+    /// that call, so the first undoes to none and redoes to the first, and
+    /// the second undoes to the first and redoes to both.
+    #[test]
+    fn two_behaviors_added_in_one_frame_are_both_kept() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("two-behaviors-one-frame");
+        let c0 = frame_undo_count(&app);
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![frame_bob("boat", 0.5), frame_bob("boat", 0.25)],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        let b = frame_behaviors(&app, "boat");
+        frame_chk!(
+            v,
+            b == (Some(vec![500, 250]), Some(2)),
+            "after the frame: {b:?}"
+        );
+        frame_chk!(
+            v,
+            frame_undo_count(&app) == c0 + 2,
+            "history {c0} -> {}",
+            frame_undo_count(&app)
+        );
+        for (cmd, want, what) in [
+            (GenCommand::Undo, (Some(vec![500]), Some(1)), "undo 1"),
+            (GenCommand::Undo, (None, Some(0)), "undo 2"),
+            (GenCommand::Redo, (Some(vec![500]), Some(1)), "redo 1"),
+            (GenCommand::Redo, (Some(vec![500, 250]), Some(2)), "redo 2"),
+        ] {
+            step(&mut app, &mut link, cmd);
+            app.update();
+            let b = frame_behaviors(&app, "boat");
+            frame_chk!(v, b == want, "{what}: {b:?}, want {want:?}");
+        }
+        frame_done(v);
+    }
+
+    /// The x of each behavior's authored base (x1000), in order.
+    fn frame_bases(app: &App, name: &str) -> Vec<i32> {
+        let world = app.world();
+        world
+            .resource::<NameRegistry>()
+            .get_entity(name)
+            .and_then(|e| world.get::<EntityBehaviors>(e))
+            .map(|b| {
+                b.behaviors
+                    .iter()
+                    .map(|bi| (bi.base_position.x * 1000.0).round() as i32)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn frame_remove_all(entity: &str) -> GenCommand {
+        GenCommand::RemoveBehavior {
+            entity: entity.into(),
+            behavior_id: None,
+        }
+    }
+
+    /// A behavior added in the frame an undo or redo brought the entity
+    /// back with behaviors of its own joins them.
+    #[test]
+    fn an_add_after_a_respawn_in_the_frame_keeps_what_came_back() {
+        let mut v = Vec::new();
+        // The add of .5 redone, then .25 added, in one frame.
+        let (mut app, mut link) = lone_boat("add-after-redo");
+        step(&mut app, &mut link, frame_bob("boat", 0.5));
+        step(&mut app, &mut link, GenCommand::Undo);
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![GenCommand::Redo, frame_bob("boat", 0.25)],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        let b = frame_behaviors(&app, "boat");
+        frame_chk!(v, b == (Some(vec![500, 250]), Some(2)), "redo, add: {b:?}");
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let b = frame_behaviors(&app, "boat");
+        frame_chk!(v, b == (Some(vec![500]), Some(1)), "then undo: {b:?}");
+        // The removal of .5 undone, then .25 added, in one frame.
+        let (mut app, mut link) = lone_boat("add-after-undone-removal");
+        step(&mut app, &mut link, frame_bob("boat", 0.5));
+        step(&mut app, &mut link, frame_remove_all("boat"));
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![GenCommand::Undo, frame_bob("boat", 0.25)],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        let b = frame_behaviors(&app, "boat");
+        frame_chk!(
+            v,
+            b == (Some(vec![500, 250]), Some(2)),
+            "undo the removal, add: {b:?}"
+        );
+        frame_done(v);
+    }
+
+    /// `gen_remove_behavior` in the frame of the first add removes what the
+    /// add put on.
+    #[test]
+    fn a_remove_in_the_frame_of_the_first_add_removes_it() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("add-then-remove");
+        let c0 = frame_undo_count(&app);
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![frame_bob("boat", 0.5), frame_remove_all("boat")],
+        );
+        frame_chk!(
+            v,
+            matches!(out[1], GenResponse::BehaviorRemoved { count: 1, .. }),
+            "add, remove: {:?}",
+            out[1]
+        );
+        let b = frame_behaviors(&app, "boat");
+        frame_chk!(v, b == (Some(vec![]), Some(0)), "add, remove: {b:?}");
+        frame_chk!(
+            v,
+            frame_undo_count(&app) == c0 + 2,
+            "history {c0} -> {}",
+            frame_undo_count(&app)
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let b = frame_behaviors(&app, "boat");
+        frame_chk!(v, b == (Some(vec![500]), Some(1)), "remove undone: {b:?}");
+
+        let (mut app, mut link) = lone_boat("add-remove-add");
+        frame_run(
+            &mut app,
+            &mut link,
+            vec![
+                frame_bob("boat", 0.5),
+                frame_remove_all("boat"),
+                frame_bob("boat", 0.25),
+            ],
+        );
+        let b = frame_behaviors(&app, "boat");
+        frame_chk!(
+            v,
+            b == (Some(vec![250]), Some(1)),
+            "add, remove, add: {b:?}"
+        );
+        frame_done(v);
+    }
+
+    /// A behavior added in the frame of a spawn or a move starts from where
+    /// the frame put the entity, not from where the frame found it.
+    #[test]
+    fn an_add_in_the_frame_of_a_spawn_or_a_move_starts_from_the_new_place() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("add-in-spawn-frame");
+        frame_run(
+            &mut app,
+            &mut link,
+            vec![
+                frame_prim(
+                    serde_json::json!({"name": "crate", "shape": "Cuboid", "position": [5.0, 0.0, 0.0]}),
+                ),
+                frame_bob("crate", 0.5),
+                frame_bob("crate", 0.25),
+            ],
+        );
+        let bases = frame_bases(&app, "crate");
+        frame_chk!(v, bases == [5000, 5000], "spawn, add, add: bases {bases:?}");
+        let (mut app, mut link) = lone_boat("add-after-move");
+        frame_run(
+            &mut app,
+            &mut link,
+            vec![
+                frame_move("boat", 7.0),
+                frame_bob("boat", 0.5),
+                frame_bob("boat", 0.25),
+            ],
+        );
+        let bases = frame_bases(&app, "boat");
+        frame_chk!(v, bases == [7000, 7000], "move, add, add: bases {bases:?}");
+        frame_done(v);
+    }
+
+    /// A move in the frame of the first add carries the bases of the
+    /// behaviors that add put on, as it does those of earlier frames.
+    #[test]
+    fn a_move_after_an_add_in_the_frame_carries_its_base() {
+        let mut v = Vec::new();
+        for (mode, cmds) in [
+            (
+                "add, add, move",
+                vec![
+                    frame_bob("boat", 0.5),
+                    frame_bob("boat", 0.25),
+                    frame_move("boat", 7.0),
+                ],
+            ),
+            (
+                "add, move, add",
+                vec![
+                    frame_bob("boat", 0.5),
+                    frame_move("boat", 7.0),
+                    frame_bob("boat", 0.25),
+                ],
+            ),
+        ] {
+            let (mut app, mut link) = lone_boat(&format!("move-after-add-{}", mode.len()));
+            let out = frame_run(&mut app, &mut link, cmds);
+            frame_chk!(v, frame_no_errors(&out), "{mode}: {out:?}");
+            let bases = frame_bases(&app, "boat");
+            frame_chk!(v, bases == [7000, 7000], "{mode}: bases {bases:?}");
+            let s = frame_state(&mut app, "boat");
+            frame_chk!(
+                v,
+                s.record.map(|r| (r.0, r.3)) == Some(([7000, 0, 0], 2)),
+                "{mode}: record {:?}",
+                s.record
+            );
+        }
+        frame_done(v);
+    }
+
+    /// `gen_add_collectible` in the frame of a spawn or a move bobs and
+    /// spins about where the frame put the entity, and a behavior added
+    /// after it in the frame starts there too.
+    #[test]
+    fn a_collectible_in_the_frame_of_a_spawn_or_a_move_starts_from_the_new_place() {
+        let mut v = Vec::new();
+        let collectible = |entity: &str| {
+            GenCommand::AddCollectible(
+                serde_json::from_value(serde_json::json!({ "entity_id": entity })).unwrap(),
+            )
+        };
+        let (mut app, mut link) = lone_boat("collectible-in-spawn-frame");
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![
+                frame_prim(
+                    serde_json::json!({"name": "crate", "shape": "Cuboid", "position": [5.0, 0.0, 0.0]}),
+                ),
+                collectible("crate"),
+                frame_bob("crate", 0.5),
+            ],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        let bases = frame_bases(&app, "crate");
+        frame_chk!(
+            v,
+            bases == [5000, 5000, 5000],
+            "spawn, collectible, add: bases {bases:?}"
+        );
+        let (mut app, mut link) = lone_boat("collectible-after-move");
+        let out = frame_run(
+            &mut app,
+            &mut link,
+            vec![frame_move("boat", 7.0), collectible("boat")],
+        );
+        frame_chk!(v, frame_no_errors(&out), "{out:?}");
+        let bases = frame_bases(&app, "boat");
+        frame_chk!(
+            v,
+            bases == [7000, 7000],
+            "move, collectible: bases {bases:?}"
+        );
+        frame_done(v);
     }
 }
