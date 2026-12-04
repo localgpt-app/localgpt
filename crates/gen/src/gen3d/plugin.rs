@@ -141,6 +141,29 @@ pub struct NpcRestore {
     npc: crate::character::npc::Npc,
     /// The walk from its start.
     behavior: crate::character::npc::NpcBehavior,
+    /// What it says, which every dialogue system reads on an NPC.
+    dialogue: Option<crate::character::DialogueTree>,
+}
+
+/// What makes `entity` an NPC, for the history to bring back: one helper
+/// for every entry whose undo or redo deletes and respawns an entity.
+fn npc_restore(params: &GenCommandParams, entity: Entity) -> Option<NpcRestore> {
+    Some(NpcRestore {
+        npc: params.npcs.get(entity).ok()?.clone(),
+        behavior: params.npc_behaviors.get(entity).ok()?.restarted(),
+        dialogue: params.dialogues.get(entity).ok().cloned(),
+    })
+}
+
+/// [`npc_restore`] for each of `entities` that is an NPC, by id.
+fn npc_restores(
+    params: &GenCommandParams,
+    entities: impl IntoIterator<Item = (wt::EntityId, Entity)>,
+) -> NpcRestores {
+    entities
+        .into_iter()
+        .filter_map(|(id, entity)| Some((id, npc_restore(params, entity)?)))
+        .collect()
 }
 
 type NpcRestores = std::collections::HashMap<wt::EntityId, NpcRestore>;
@@ -628,6 +651,7 @@ struct GenCommandParams<'w, 's> {
     terrain_q: Query<'w, 's, (&'static crate::terrain::Terrain, &'static Transform)>,
     npc_behaviors: Query<'w, 's, &'static mut crate::character::npc::NpcBehavior>,
     npcs: Query<'w, 's, &'static crate::character::npc::Npc>,
+    dialogues: Query<'w, 's, &'static crate::character::DialogueTree>,
     blockout_generated_q: Query<'w, 's, (Entity, &'static crate::worldgen::BlockoutGenerated)>,
     current_blockout: Option<Res<'w, crate::worldgen::CurrentBlockout>>,
     tier_q: Query<'w, 's, &'static crate::worldgen::PlacementTier>,
@@ -837,7 +861,7 @@ fn process_gen_commands(
                     ) {
                         Ok(added) => {
                             let entity_id = added[0].id.0;
-                            record_replace(&mut params, Vec::new(), added);
+                            record_replace(&mut params, Vec::new(), added, NpcRestores::new());
                             GenResponse::Spawned {
                                 name: cmd.name,
                                 entity_id,
@@ -852,8 +876,8 @@ fn process_gen_commands(
                     message: format!("Entity '{}' not found", name),
                 },
                 Some(root) => {
-                    let removed = delete_subtree(root, &mut params, &mut commands);
-                    record_replace(&mut params, removed, Vec::new());
+                    let (removed, npcs) = delete_subtree(root, &mut params, &mut commands);
+                    record_replace(&mut params, removed, Vec::new(), npcs);
                     GenResponse::Deleted { name }
                 }
             },
@@ -1002,16 +1026,19 @@ fn process_gen_commands(
                 }
                 let mut results = Vec::with_capacity(names.len());
                 let mut removed = Vec::new();
+                let mut removed_npcs = NpcRestores::new();
                 for name in names {
                     // Already gone with an entity it was under.
                     let Some(root) = params.registry.get_entity(&name) else {
                         results.push(format!("Deleted: {} (with its parent)", name));
                         continue;
                     };
-                    removed.extend(delete_subtree(root, &mut params, &mut commands));
+                    let (records, npcs) = delete_subtree(root, &mut params, &mut commands);
+                    removed.extend(records);
+                    removed_npcs.extend(npcs);
                     results.push(format!("Deleted: {}", name));
                 }
-                record_replace(&mut params, removed, Vec::new());
+                record_replace(&mut params, removed, Vec::new(), removed_npcs);
 
                 GenResponse::BatchResult {
                     results,
@@ -1506,6 +1533,8 @@ fn process_gen_commands(
                         },
                         None,
                     );
+                    let npcs = npc_restores(&params, [(id, e)]);
+                    params.undo_stack.record_npcs(npcs.clone(), npcs);
                 }
                 resp
             }
@@ -1562,6 +1591,8 @@ fn process_gen_commands(
                         },
                         None,
                     );
+                    let npcs = npc_restores(&params, [(id, e)]);
+                    params.undo_stack.record_npcs(npcs.clone(), npcs);
                 }
                 resp
             }
@@ -1789,6 +1820,7 @@ fn process_gen_commands(
             } => {
                 // Snapshot all entities before clearing for undo
                 let mut pre_snapshots = Vec::new();
+                let mut cleared = Vec::new();
                 let all_names: Vec<(String, bevy::ecs::entity::Entity)> = params
                     .registry
                     .all_names()
@@ -1808,8 +1840,10 @@ fn process_gen_commands(
                             continue;
                         }
                         pre_snapshots.push(snapshot_entity(name, *ent, id, &snap_queries!(params)));
+                        cleared.push((id, *ent));
                     }
                 }
+                let cleared_npcs = npc_restores(&params, cleared);
 
                 let resp = handle_clear_scene(
                     keep_camera,
@@ -1839,6 +1873,9 @@ fn process_gen_commands(
                         wt::EditOp::Batch { ops: inverse_ops },
                         None,
                     );
+                    params
+                        .undo_stack
+                        .record_npcs(cleared_npcs, NpcRestores::new());
                 }
 
                 // Tours are world-level metadata (not individual entities),
@@ -5554,14 +5591,9 @@ fn modify_entity(
     }
     // An NPC's walk before the edit, from its start: an earlier edit this
     // frame changed the component in place, so it holds what that left.
-    let npc_restore = |params: &GenCommandParams| {
-        let entity = params.registry.get_entity(&cmd.name)?;
-        Some(NpcRestore {
-            npc: params.npcs.get(entity).ok()?.clone(),
-            behavior: params.npc_behaviors.get(entity).ok()?.restarted(),
-        })
-    };
-    let npc_before = npc_restore(params);
+    let npc_now =
+        |params: &GenCommandParams| npc_restore(params, params.registry.get_entity(&cmd.name)?);
+    let npc_before = npc_now(params);
     // Snapshot before modify so we can undo, with what an earlier edit
     // this frame set: the scene does not hold it yet.
     let pre_snapshot = params.registry.get_entity(&cmd.name).and_then(|e| {
@@ -5763,7 +5795,7 @@ fn modify_entity(
         _ => None,
     };
     let npc = match (&record, npc_before) {
-        (Some(_), Some(before)) => npc_restore(params).map(|after| (before, after)),
+        (Some(_), Some(before)) => npc_now(params).map(|after| (before, after)),
         _ => None,
     };
     (resp, record, npc)
@@ -6090,6 +6122,7 @@ fn handle_define_creation(
         if params.registry.contains_name(&name) && !members.iter().any(|(n, _, _)| *n == name) {
             return error(format!("An entity named '{name}' already exists"));
         }
+        let removed_npcs = npc_restores(params, members.iter().map(|(_, e, id)| (*id, *e)));
         for (name, _, id) in &members {
             params.registry.remove_by_name(name);
             params.dirty_tracker.mark_dirty(*id);
@@ -6107,7 +6140,7 @@ fn handle_define_creation(
             Err(message) => return error(message),
         };
         // Undo puts the originals back (the creation stays defined).
-        record_replace(params, snapshots, added);
+        record_replace(params, snapshots, added, removed_npcs);
         instance = Some(name);
     }
     GenResponse::CreationDefined {
@@ -6197,18 +6230,19 @@ fn delete_subtree(
     root: Entity,
     params: &mut GenCommandParams,
     commands: &mut Commands,
-) -> Vec<wt::WorldEntity> {
+) -> (Vec<wt::WorldEntity>, NpcRestores) {
     let members = subtree(root, &params.registry, &params.parent_query);
     let records: Vec<wt::WorldEntity> = members
         .iter()
         .map(|(name, e, id)| snapshot_entity(name, *e, *id, &snap_queries!(params)))
         .collect();
+    let npcs = npc_restores(params, members.iter().map(|(_, e, id)| (*id, *e)));
     for (name, _, id) in &members {
         params.registry.remove_by_name(name);
         params.dirty_tracker.mark_dirty(*id);
     }
     commands.entity(root).despawn();
-    records
+    (records, npcs)
 }
 
 /// Update an entity's authored record through `edit`. An entity without a
@@ -6243,11 +6277,13 @@ fn update_record(
 }
 
 /// Record an edit that took `removed` out of the scene and put `added` in
-/// (each parents first): undo takes `added` out and restores `removed`.
+/// (each parents first): undo takes `added` out and restores `removed`,
+/// making the NPCs among them (`removed_npcs`) NPCs again.
 fn record_replace(
     params: &mut GenCommandParams,
     removed: Vec<wt::WorldEntity>,
     added: Vec<wt::WorldEntity>,
+    removed_npcs: NpcRestores,
 ) {
     if removed.is_empty() && added.is_empty() {
         return;
@@ -6273,6 +6309,9 @@ fn record_replace(
         wt::EditOp::Batch { ops: inverse },
         None,
     );
+    params
+        .undo_stack
+        .record_npcs(removed_npcs, NpcRestores::new());
 }
 
 fn handle_set_camera(
@@ -7727,6 +7766,9 @@ fn restore_npcs(
                     restore.behavior.clone(),
                     materials.add(material),
                 );
+                if let Some(dialogue) = &restore.dialogue {
+                    commands.entity(entity).insert(dialogue.clone());
+                }
             }
         }
         _ => {}
@@ -9539,6 +9581,130 @@ mod tests {
             assert_eq!(record_position(&app, guard), start, "{when}");
             let here = app.world().get::<Transform>(guard).unwrap().translation;
             assert_eq!(here, start, "{when}");
+        }
+    }
+
+    /// The guard is an NPC again, once: its marker, its patrol from the
+    /// start, its body and nameplate, at x = 1 where it was placed.
+    fn assert_guard_is_an_npc(app: &mut App, when: &str) {
+        use crate::character::npc::{Npc, NpcBehavior, NpcNameplate};
+        let guard = entity_named(app, "guard");
+        assert!(app.world().get::<Npc>(guard).is_some(), "{when}: Npc");
+        match app.world().get::<NpcBehavior>(guard) {
+            Some(NpcBehavior::Patrol {
+                points,
+                current_index,
+                ..
+            }) => {
+                assert_eq!(
+                    points,
+                    &[Vec3::new(1.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)],
+                    "{when}"
+                );
+                assert_eq!(*current_index, 0, "{when}");
+            }
+            other => panic!("{when}: {other:?}"),
+        }
+        assert!(app.world().get::<Mesh3d>(guard).is_some(), "{when}: a body");
+        let here = app.world().get::<Transform>(guard).unwrap().translation;
+        assert_eq!(here, Vec3::new(1.0, 0.0, 0.0), "{when}");
+        let world = app.world_mut();
+        let nameplates = world
+            .query_filtered::<(), With<NpcNameplate>>()
+            .iter(world)
+            .count();
+        assert_eq!(nameplates, 1, "{when}: one nameplate");
+    }
+
+    fn step(app: &mut App, link: &mut CommandLink, cmd: GenCommand) -> GenResponse {
+        let resp = link.send(app, cmd);
+        assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        app.update();
+        resp
+    }
+
+    /// Undoing and redoing a behavior added to an NPC, and undoing one
+    /// removed, brings back the NPC, not a plain entity.
+    #[test]
+    fn an_undone_or_redone_behavior_change_keeps_the_npc() {
+        let (mut app, mut link, _) = walked_tool_npc("tool-npc-behavior-undo");
+        let bob = AddBehaviorCmd {
+            entity: "guard".into(),
+            behavior_id: None,
+            behavior: BehaviorDef::Bob {
+                axis: [0.0, 1.0, 0.0],
+                amplitude: 0.5,
+                frequency: 1.0,
+                phase: 0.0,
+            },
+        };
+        step(&mut app, &mut link, GenCommand::AddBehavior(bob));
+        step(&mut app, &mut link, GenCommand::Undo);
+        assert_guard_is_an_npc(&mut app, "add undone");
+        step(&mut app, &mut link, GenCommand::Redo);
+        assert_guard_is_an_npc(&mut app, "add redone");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::RemoveBehavior {
+                entity: "guard".into(),
+                behavior_id: None,
+            },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        assert_guard_is_an_npc(&mut app, "remove undone");
+    }
+
+    /// Undoing the deletion of an NPC brings back the NPC.
+    #[test]
+    fn an_undone_delete_brings_back_the_npc() {
+        let (mut app, mut link, _) = walked_tool_npc("tool-npc-delete-undo");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity {
+                name: "guard".into(),
+            },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        assert_guard_is_an_npc(&mut app, "delete undone");
+        // And the delete redone, then undone again.
+        step(&mut app, &mut link, GenCommand::Redo);
+        assert!(
+            app.world()
+                .resource::<NameRegistry>()
+                .get_entity("guard")
+                .is_none()
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        assert_guard_is_an_npc(&mut app, "delete undone again");
+    }
+
+    /// An NPC brought back by undo or redo still has its dialogue: every
+    /// dialogue system reads the tree on an NPC.
+    #[test]
+    fn an_undone_or_redone_npc_edit_keeps_its_dialogue() {
+        use crate::character::DialogueTree;
+        let (mut app, mut link, _) = walked_tool_npc("tool-npc-dialogue-undo");
+        let dialogue: crate::character::SetDialogueParams =
+            serde_json::from_value(serde_json::json!({
+                "npc_id": "guard", "nodes": [{"id": "hi", "text": "Hello"}],
+                "start_node": "hi",
+            }))
+            .unwrap();
+        step(&mut app, &mut link, GenCommand::SetNpcDialogue(dialogue));
+        let mut cmd = modify_cmd("guard");
+        cmd.color = Some([1.0, 0.0, 0.0, 1.0]);
+        step(&mut app, &mut link, GenCommand::ModifyEntity(cmd));
+        for (cmd, when) in [(GenCommand::Undo, "undone"), (GenCommand::Redo, "redone")] {
+            step(&mut app, &mut link, cmd);
+            let guard = entity_named(&app, "guard");
+            let tree = app
+                .world()
+                .get::<DialogueTree>(guard)
+                .unwrap_or_else(|| panic!("{when}: no dialogue"));
+            assert_eq!(tree.start_node, "hi", "{when}");
+            assert!(tree.nodes.contains_key("hi"), "{when}");
         }
     }
 
