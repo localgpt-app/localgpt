@@ -5448,6 +5448,21 @@ fn modify_entity(
     commands: &mut Commands,
     pending: &mut PendingEdits,
 ) -> (GenResponse, Option<(wt::WorldEntity, wt::WorldEntity)>) {
+    // A parent nothing is named: refused before anything is queued, or the
+    // rest of the edit would apply and the reparent silently not.
+    if let Some(Some(parent_name)) = &cmd.parent
+        && !params.registry.contains_name(parent_name)
+    {
+        return (
+            GenResponse::Error {
+                message: format!(
+                    "'{}': parent '{}' not found; nothing was changed",
+                    cmd.name, parent_name
+                ),
+            },
+            None,
+        );
+    }
     // Under one of its own descendants, counting the parents earlier edits
     // this frame gave: refused before anything is queued.
     if let Some(Some(parent_name)) = &cmd.parent
@@ -9627,6 +9642,40 @@ mod tests {
         app.update();
         refused_unchanged(&app, dock);
         assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), dock);
+    }
+
+    /// A parent that does not exist is an error naming it, through either
+    /// tool, and nothing of the edit applies: not its move, not its record.
+    #[test]
+    fn an_unknown_parent_is_refused() {
+        let (mut app, mut link) = dock_and_bobbing_boat("unknown-parent", [1.0, 1.0, 1.0]);
+        let boat = entity_named(&app, "boat");
+        let revision = app.world().resource::<UndoStack>().revision();
+        let mut cmd = modify_cmd("boat");
+        cmd.parent = Some(Some("nowhere".into()));
+        cmd.position = Some([5.0, 0.0, 0.0]);
+        for batch in [false, true] {
+            let sent = if batch {
+                modify_batch(vec![cmd.clone()])
+            } else {
+                GenCommand::ModifyEntity(cmd.clone())
+            };
+            match link.send(&mut app, sent) {
+                GenResponse::Error { message } => {
+                    assert!(message.contains("'nowhere'"), "batch {batch}: {message}")
+                }
+                other => panic!("batch {batch}: {other:?}"),
+            }
+            app.update();
+            assert!(app.world().get::<ChildOf>(boat).is_none());
+            assert_eq!(record_position(&app, boat), Vec3::new(2.0, 0.0, 0.0));
+            assert_eq!(behavior_base(&app, boat).0, Vec3::new(2.0, 0.0, 0.0));
+            assert_eq!(
+                app.world().resource::<UndoStack>().revision(),
+                revision,
+                "batch {batch}: nothing recorded"
+            );
+        }
     }
 
     /// A parent edit that keeps the parent it had (none, or the same one)
