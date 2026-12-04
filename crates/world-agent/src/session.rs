@@ -311,6 +311,8 @@ pub fn read_package(dir: &Path, at: Option<u64>) -> Result<SessionPackage, Packa
 // ---------------------------------------------------------------------------
 
 /// Zip a session directory into the transport form: one `.world` file.
+/// The package's `.live/`, and any `.git` or `.DS_Store`, stay behind
+/// (see `collect_files`).
 ///
 /// Entries are stored (uncompressed): the assets are already compressed
 /// media (GLB, PNG, MP3), and the log stays readable inside the archive.
@@ -418,13 +420,26 @@ pub fn extract_zip(zip_path: &Path) -> Result<TempSessionDir, PackageError> {
     Ok(TempSessionDir(dir))
 }
 
-/// Every file under `dir`, recursively.
+/// Every file under `dir`, recursively, except what is never transported:
+/// the package's own `.live/` (an open app's API token, screenshots,
+/// refused batches), at the top; and at any depth a `.git` folder or file
+/// (a checkout's config can name a remote with a credential in it) and a
+/// Finder's `.DS_Store`. Every other file travels, a hidden one included.
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    collect_under(dir, dir, out)
+}
+
+fn collect_under(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        let name = entry.file_name();
+        let live = dir == root && name == crate::live::LIVE;
+        if live || name == ".git" || name == ".DS_Store" {
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
-            collect_files(&path, out)?;
+            collect_under(root, &path, out)?;
         } else {
             out.push(path);
         }
@@ -701,6 +716,134 @@ mod tests {
         let pkg = read_package(&dir.0, None).unwrap();
         assert_eq!(pkg.skipped_lines, 1);
         assert_eq!(pkg.doc.len(), 1);
+    }
+
+    /// The names in an exported archive, sorted.
+    fn exported(dir: &Path) -> Vec<String> {
+        let out = TempDir::new();
+        let zip_path = out.0.join("test.world");
+        export_zip(dir, &zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let mut names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn write(dir: &Path, rel: &str) {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn export_zip_leaves_an_open_apps_files_behind() {
+        let dir = TempDir::new();
+        write_base(&dir.0, &manifest_with(2), "gen", None, 0).unwrap();
+        append_entry(&dir.0, &entry(1, "added")).unwrap();
+        for rel in [
+            ".live/endpoint.json",
+            ".live/rejected.jsonl",
+            ".live/shot-1.png",
+            ".live/replay/0.png",
+        ] {
+            write(&dir.0, rel);
+        }
+        let names = exported(&dir.0);
+        assert!(names.contains(&"ops.jsonl".to_string()), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name.starts_with(".live")),
+            "the export carries .live/: {names:?}"
+        );
+    }
+
+    #[test]
+    fn export_zip_leaves_git_behind() {
+        let dir = TempDir::new();
+        write_base(&dir.0, &manifest_with(2), "gen", None, 0).unwrap();
+        write(&dir.0, ".git/HEAD");
+        write(&dir.0, ".git/objects/ab/cdef");
+        let names = exported(&dir.0);
+        assert!(
+            !names.iter().any(|name| name.starts_with(".git/")),
+            "the export carries .git/: {names:?}"
+        );
+    }
+
+    #[test]
+    fn export_zip_leaves_a_nested_checkouts_git_behind() {
+        // An asset pack cloned into the package: its files travel, its git
+        // config (which can hold a remote with a credential) does not.
+        let dir = TempDir::new();
+        write_base(&dir.0, &manifest_with(2), "gen", None, 0).unwrap();
+        write(&dir.0, "assets/sub/.git/config");
+        write(&dir.0, "assets/sub/a.png");
+        let names = exported(&dir.0);
+        assert!(names.contains(&"assets/sub/a.png".to_string()), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name.contains(".git")),
+            "the export carries a nested .git: {names:?}"
+        );
+    }
+
+    #[test]
+    fn export_zip_leaves_ds_store_behind_at_any_depth() {
+        let dir = TempDir::new();
+        write_base(&dir.0, &manifest_with(2), "gen", None, 0).unwrap();
+        write(&dir.0, ".DS_Store");
+        write(&dir.0, "assets/.DS_Store");
+        write(&dir.0, "assets/meshes/.DS_Store");
+        let names = exported(&dir.0);
+        assert!(
+            !names.iter().any(|name| name.ends_with(".DS_Store")),
+            "the export carries a .DS_Store: {names:?}"
+        );
+    }
+
+    #[test]
+    fn export_zip_keeps_every_other_hidden_file() {
+        let dir = TempDir::new();
+        write_base(&dir.0, &manifest_with(2), "gen", None, 0).unwrap();
+        let kept = [
+            ".gitignore",
+            ".gitattributes",
+            "assets/.take.wav",
+            "assets/.live/note.txt",
+        ];
+        for rel in kept {
+            write(&dir.0, rel);
+        }
+        let names = exported(&dir.0);
+        for rel in kept {
+            assert!(
+                names.contains(&rel.to_string()),
+                "{rel} was left out: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exporting_a_live_package_leaves_its_endpoint_behind() {
+        // What `--export-session <folder>` does with a package an app holds.
+        let dir = TempDir::new();
+        crate::headless::run(&dir.0, crate::headless::Command::Init { git: false }).unwrap();
+        let live = dir.0.join(crate::live::LIVE);
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("endpoint.json"), br#"{"token":"secret"}"#).unwrap();
+
+        let out = TempDir::new();
+        let dest = out.0.join("held.world");
+        let (_, written) = export(&out.0, &dir.0.to_string_lossy(), Some(&dest)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&written).unwrap()).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"manifest.json".to_string()), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name.starts_with(".live")),
+            "the export carries .live/: {names:?}"
+        );
     }
 
     #[test]
