@@ -9911,12 +9911,9 @@ mod tests {
         resp
     }
 
-    /// Undoing and redoing a behavior added to an NPC, and undoing one
-    /// removed, brings back the NPC, not a plain entity.
-    #[test]
-    fn an_undone_or_redone_behavior_change_keeps_the_npc() {
-        let (mut app, mut link, _) = walked_tool_npc("tool-npc-behavior-undo");
-        let bob = AddBehaviorCmd {
+    /// A bob for the guard.
+    fn bob_the_guard() -> GenCommand {
+        GenCommand::AddBehavior(AddBehaviorCmd {
             entity: "guard".into(),
             behavior_id: None,
             behavior: BehaviorDef::Bob {
@@ -9925,19 +9922,41 @@ mod tests {
                 frequency: 1.0,
                 phase: 0.0,
             },
-        };
-        step(&mut app, &mut link, GenCommand::AddBehavior(bob));
+        })
+    }
+
+    /// Undoing and redoing a behavior added to an NPC, and undoing one
+    /// removed, brings back the NPC, not a plain entity.
+    #[test]
+    fn an_undone_or_redone_behavior_change_keeps_the_npc() {
+        let (mut app, mut link, _) = walked_tool_npc("tool-npc-behavior-undo");
+        step(&mut app, &mut link, bob_the_guard());
         step(&mut app, &mut link, GenCommand::Undo);
         assert_guard_is_an_npc(&mut app, "add undone");
         step(&mut app, &mut link, GenCommand::Redo);
         assert_guard_is_an_npc(&mut app, "add redone");
-        step(
+
+        // The removal straight after the add, so it has a behavior to
+        // remove and makes an entry of its own.
+        let (mut app, mut link, _) = walked_tool_npc("tool-npc-behavior-remove-undo");
+        step(&mut app, &mut link, bob_the_guard());
+        let undo_count = app.world().resource::<UndoStack>().history.undo_count();
+        let resp = step(
             &mut app,
             &mut link,
             GenCommand::RemoveBehavior {
                 entity: "guard".into(),
                 behavior_id: None,
             },
+        );
+        assert!(
+            matches!(resp, GenResponse::BehaviorRemoved { count: 1, .. }),
+            "{resp:?}"
+        );
+        assert_eq!(
+            app.world().resource::<UndoStack>().history.undo_count(),
+            undo_count + 1,
+            "the removal is an entry"
         );
         step(&mut app, &mut link, GenCommand::Undo);
         assert_guard_is_an_npc(&mut app, "remove undone");
