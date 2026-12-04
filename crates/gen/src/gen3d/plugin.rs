@@ -555,7 +555,6 @@ struct GenCommandParams<'w, 's> {
     asset_server: Res<'w, AssetServer>,
     workspace: Res<'w, GenWorkspace>,
     transforms: Query<'w, 's, &'static Transform>,
-    globals: Query<'w, 's, &'static GlobalTransform>,
     gen_entities: Query<'w, 's, &'static GenEntity>,
     names_query: Query<'w, 's, &'static Name>,
     children_query: Query<'w, 's, &'static Children>,
@@ -727,6 +726,7 @@ fn process_gen_commands(
                 &mut params.materials,
                 &mut params.registry,
                 &mut params.next_entity_id,
+                &mut pending,
             ),
             GenCommand::ModifyEntity(cmd) => {
                 let (resp, record) = modify_entity(&cmd, &mut params, &mut commands, &mut pending);
@@ -827,6 +827,7 @@ fn process_gen_commands(
                         &mut params.materials,
                         &mut params.registry,
                         &mut params.next_entity_id,
+                        &mut pending,
                     );
 
                     match &resp {
@@ -1112,6 +1113,7 @@ fn process_gen_commands(
                 &mut params.materials,
                 &mut params.registry,
                 &mut params.next_entity_id,
+                &mut pending,
             ),
             GenCommand::ExportScreenshot {
                 path,
@@ -1873,6 +1875,11 @@ fn process_gen_commands(
                     &p,
                 );
                 params.registry.insert_with_id(name.clone(), entity, wid);
+                pending.spawned(
+                    entity,
+                    Transform::from_translation(Vec3::from_array(p.position)),
+                    None,
+                );
                 // Where it was placed, as a spawned primitive records it:
                 // its walk moves the scene's transform, not this.
                 let mut record = wt::WorldEntity::new(wid.0, &name);
@@ -5172,6 +5179,7 @@ fn handle_spawn_primitive(
     materials: &mut ResMut<Assets<StandardMaterial>>,
     registry: &mut ResMut<NameRegistry>,
     next_id: &mut ResMut<NextEntityId>,
+    pending: &mut PendingEdits,
 ) -> GenResponse {
     if registry.contains_name(&cmd.name) {
         return GenResponse::Error {
@@ -5264,11 +5272,11 @@ fn handle_spawn_primitive(
         .id();
 
     // Handle parenting
-    if let Some(ref parent_name) = cmd.parent
-        && let Some(parent_entity) = registry.get_entity(parent_name)
-    {
+    let parent = cmd.parent.as_deref().and_then(|p| registry.get_entity(p));
+    if let Some(parent_entity) = parent {
         attach_to_parent(commands, entity, parent_entity);
     }
+    pending.spawned(entity, transform, parent);
 
     registry.insert_with_id(cmd.name.clone(), entity, wid);
 
@@ -5516,7 +5524,7 @@ fn modify_entity(
         .map(|(_, old, new)| {
             let frame = |parent: Option<Entity>| {
                 parent
-                    .and_then(|e| params.globals.get(e).ok().copied())
+                    .map(|e| world_now(e, pending, &params.transforms, &params.parent_query))
                     .unwrap_or(GlobalTransform::IDENTITY)
             };
             ParentChange {
@@ -5685,6 +5693,47 @@ struct PendingEdits {
     parents: std::collections::HashMap<Entity, Option<Entity>>,
     transforms: std::collections::HashMap<Entity, Transform>,
     records: std::collections::HashMap<Entity, super::extras::Authored>,
+}
+
+impl PendingEdits {
+    /// An entity spawned this frame: the transform and parent its spawn
+    /// gave it, which the queries do not hold until the commands apply.
+    fn spawned(&mut self, entity: Entity, transform: Transform, parent: Option<Entity>) {
+        self.transforms.insert(entity, transform);
+        self.parents.insert(entity, parent);
+    }
+}
+
+/// Where an entity is in the world as of the edits and spawns this frame:
+/// its transform composed up its chain of parents, each read from the
+/// pending map first. The global transforms are the last propagation's,
+/// identity for an entity spawned this frame.
+fn world_now(
+    entity: Entity,
+    pending: &PendingEdits,
+    transforms: &Query<&Transform>,
+    parent_query: &Query<&ChildOf>,
+) -> GlobalTransform {
+    let mut chain = vec![entity];
+    while let Some(parent) = parent_now(chain[chain.len() - 1], pending, parent_query) {
+        // A loop already in the scene: stop rather than spin.
+        if chain.len() > 100_000 || chain.contains(&parent) {
+            break;
+        }
+        chain.push(parent);
+    }
+    chain
+        .iter()
+        .rev()
+        .fold(GlobalTransform::IDENTITY, |world, e| {
+            let local = pending
+                .transforms
+                .get(e)
+                .copied()
+                .or_else(|| transforms.get(*e).ok().copied())
+                .unwrap_or_default();
+            world.mul_transform(local)
+        })
 }
 
 /// A parent edit that changes the parent: the old and the new parent's
@@ -6292,6 +6341,7 @@ fn handle_spawn_mesh(
     materials: &mut ResMut<Assets<StandardMaterial>>,
     registry: &mut ResMut<NameRegistry>,
     next_id: &mut ResMut<NextEntityId>,
+    pending: &mut PendingEdits,
 ) -> GenResponse {
     if registry.contains_name(&cmd.name) {
         return GenResponse::Error {
@@ -6349,22 +6399,23 @@ fn handle_spawn_mesh(
         std_mat.reflectance = r;
     }
     let material = materials.add(std_mat);
+    let transform = Transform {
+        translation: Vec3::from_array(cmd.position),
+        rotation: Quat::from_euler(
+            EulerRot::XYZ,
+            cmd.rotation_degrees[0].to_radians(),
+            cmd.rotation_degrees[1].to_radians(),
+            cmd.rotation_degrees[2].to_radians(),
+        ),
+        scale: Vec3::from_array(cmd.scale),
+    };
 
     let wid = next_id.alloc();
     let entity = commands
         .spawn((
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(material),
-            Transform {
-                translation: Vec3::from_array(cmd.position),
-                rotation: Quat::from_euler(
-                    EulerRot::XYZ,
-                    cmd.rotation_degrees[0].to_radians(),
-                    cmd.rotation_degrees[1].to_radians(),
-                    cmd.rotation_degrees[2].to_radians(),
-                ),
-                scale: Vec3::from_array(cmd.scale),
-            },
+            transform,
             Name::new(cmd.name.clone()),
             GenEntity {
                 entity_type: GenEntityType::Mesh,
@@ -6376,11 +6427,11 @@ fn handle_spawn_mesh(
     registry.insert_with_id(cmd.name.clone(), entity, wid);
 
     // Parent
-    if let Some(ref parent_name) = cmd.parent
-        && let Some(parent_entity) = registry.get_entity(parent_name)
-    {
+    let parent = cmd.parent.as_deref().and_then(|p| registry.get_entity(p));
+    if let Some(parent_entity) = parent {
         attach_to_parent(commands, entity, parent_entity);
     }
+    pending.spawned(entity, transform, parent);
 
     GenResponse::Spawned {
         name: cmd.name,
@@ -9674,6 +9725,83 @@ mod tests {
                 app.world().resource::<UndoStack>().revision(),
                 revision,
                 "batch {batch}: nothing recorded"
+            );
+        }
+    }
+
+    /// A parent spawned in the same frame is where its spawn put it, not at
+    /// the origin: its global transform is not propagated yet. A boat moved
+    /// under a turned, scaled dock spawned that frame keeps its world pose,
+    /// through either tool.
+    #[test]
+    fn a_reparent_under_a_parent_spawned_that_frame_keeps_the_world_pose() {
+        for batch in [false, true] {
+            let workspace = std::env::temp_dir()
+                .join(format!("gen-spawned-parent-{batch}-{}", std::process::id()));
+            let (mut app, mut link) = command_app(&workspace);
+            app.add_plugins(bevy::transform::TransformPlugin);
+            let boat_spawn = serde_json::json!({
+                "name": "boat", "shape": "Cuboid", "position": [2.0, 0.0, 0.0],
+            });
+            let resp = link.send(
+                &mut app,
+                GenCommand::SpawnPrimitive(serde_json::from_value(boat_spawn).unwrap()),
+            );
+            assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+            app.update();
+            let boat = entity_named(&app, "boat");
+
+            let dock_spawn = serde_json::json!({
+                "name": "dock", "shape": "Cuboid", "position": [10.0, 0.0, 0.0],
+                "rotation_degrees": [0.0, 90.0, 0.0], "scale": [2.0, 2.0, 2.0],
+            });
+            link.tx
+                .send(GenCommand::SpawnPrimitive(
+                    serde_json::from_value(dock_spawn).unwrap(),
+                ))
+                .unwrap();
+            let mut cmd = modify_cmd("boat");
+            cmd.parent = Some(Some("dock".into()));
+            link.tx
+                .send(if batch {
+                    modify_batch(vec![cmd])
+                } else {
+                    GenCommand::ModifyEntity(cmd)
+                })
+                .unwrap();
+            app.update();
+            for _ in 0..2 {
+                let resp = link.rx.try_recv().expect("both answered in the frame");
+                assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+            }
+            app.update();
+            let dock = entity_named(&app, "dock");
+            assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), dock);
+            let world = app
+                .world()
+                .get::<GlobalTransform>(boat)
+                .unwrap()
+                .compute_transform();
+            assert!(
+                world
+                    .translation
+                    .abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-4),
+                "batch {batch}: {world:?}"
+            );
+            assert!(
+                world.rotation.abs_diff_eq(Quat::IDENTITY, 1e-4),
+                "batch {batch}: {world:?}"
+            );
+            assert!(
+                world.scale.abs_diff_eq(Vec3::ONE, 1e-4),
+                "batch {batch}: {world:?}"
+            );
+            // The record, local to the dock, says the same.
+            let local = *app.world().get::<Transform>(boat).unwrap();
+            assert!(
+                record_position(&app, boat).abs_diff_eq(local.translation, 1e-4),
+                "batch {batch}: record {} vs {local:?}",
+                record_position(&app, boat)
             );
         }
     }
