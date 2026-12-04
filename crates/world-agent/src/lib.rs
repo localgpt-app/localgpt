@@ -9,6 +9,8 @@
 //!   in it is probably a mistake — arithmetic over the document, no renderer.
 //! - [`find`]: which entities a phrase like "the red chair on the left"
 //!   means, resolved by rule against a view.
+//! - [`shots`]: the dialogue arithmetic — five-shot coverage of two people
+//!   and the reverse of a shot — as a proposed batch of ordinary ops.
 //! - [`presentation`]: a world at a second — each entity's track, then its
 //!   behaviors — the one evaluator the timed lint and Gen's canvas share.
 //! - [`session`]: `.world` packages on disk and in their transport form.
@@ -37,6 +39,7 @@ pub mod mcp;
 pub mod paths;
 pub mod presentation;
 pub mod session;
+pub mod shots;
 pub mod starter;
 
 pub use paths::world_pack_dir;
