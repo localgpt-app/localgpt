@@ -5432,6 +5432,16 @@ fn handle_spawn_primitive(
             message: format!("Entity '{}' already exists", cmd.name),
         };
     }
+    if let Some(parent) = &cmd.parent
+        && !registry.contains_name(parent)
+    {
+        return GenResponse::Error {
+            message: format!(
+                "'{}': parent '{}' not found; nothing was spawned",
+                cmd.name, parent
+            ),
+        };
+    }
 
     // One mesh mapping for every app (localgpt-world-bevy).
     let shape = compat::shape_from_primitive(cmd.shape, &cmd.dimensions);
@@ -6666,6 +6676,16 @@ fn handle_spawn_mesh(
     if registry.contains_name(&cmd.name) {
         return GenResponse::Error {
             message: format!("Entity '{}' already exists", cmd.name),
+        };
+    }
+    if let Some(parent) = &cmd.parent
+        && !registry.contains_name(parent)
+    {
+        return GenResponse::Error {
+            message: format!(
+                "'{}': parent '{}' not found; nothing was spawned",
+                cmd.name, parent
+            ),
         };
     }
 
@@ -10475,6 +10495,51 @@ mod tests {
                 app.world().resource::<UndoStack>().revision(),
                 revision,
                 "batch {batch}: nothing recorded"
+            );
+        }
+    }
+
+    /// `gen_spawn_primitive` and `gen_spawn_mesh` refuse a parent that does
+    /// not exist, as `gen_spawn_batch` does, and spawn nothing.
+    #[test]
+    fn a_spawn_under_an_unknown_parent_is_refused() {
+        let (mut app, mut link) = lone_boat("spawn-unknown-parent");
+        let revision = app.world().resource::<UndoStack>().revision();
+        let primitive = serde_json::json!({
+            "name": "crate", "shape": "Cuboid", "parent": "nowhere",
+        });
+        let mesh = serde_json::json!({
+            "name": "crate", "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "indices": [0, 1, 2], "parent": "nowhere",
+        });
+        for (tool, cmd) in [
+            (
+                "primitive",
+                GenCommand::SpawnPrimitive(serde_json::from_value(primitive).unwrap()),
+            ),
+            (
+                "mesh",
+                GenCommand::SpawnMesh(serde_json::from_value(mesh).unwrap()),
+            ),
+        ] {
+            match link.send(&mut app, cmd) {
+                GenResponse::Error { message } => {
+                    assert!(message.contains("'nowhere'"), "{tool}: {message}")
+                }
+                other => panic!("{tool}: {other:?}"),
+            }
+            app.update();
+            assert!(
+                app.world()
+                    .resource::<NameRegistry>()
+                    .get_entity("crate")
+                    .is_none(),
+                "{tool}: nothing spawned"
+            );
+            assert_eq!(
+                app.world().resource::<UndoStack>().revision(),
+                revision,
+                "{tool}: nothing recorded"
             );
         }
     }

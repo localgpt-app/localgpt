@@ -385,7 +385,7 @@ impl Tool for GenSpawnPrimitiveTool {
                     },
                     "parent": {
                         "type": "string",
-                        "description": "Name of parent entity for hierarchy; position, rotation and scale are then relative to the parent. Omit for root-level."
+                        "description": "Name of parent entity for hierarchy; position, rotation and scale are then relative to the parent. Omit for root-level. A parent that does not exist is refused, and nothing is spawned."
                     }
                 },
                 "required": ["name", "shape"]
@@ -1491,7 +1491,7 @@ impl Tool for GenSpawnMeshTool {
                     },
                     "parent": {
                         "type": "string",
-                        "description": "Name of parent entity for hierarchy; position, rotation and scale are then relative to the parent. Omit for root-level."
+                        "description": "Name of parent entity for hierarchy; position, rotation and scale are then relative to the parent. Omit for root-level. A parent that does not exist is refused, and nothing is spawned."
                     },
                     "emissive": {
                         "type": "array",

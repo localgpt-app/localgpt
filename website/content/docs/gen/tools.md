@@ -45,6 +45,9 @@ out keeps its place in the world. An entity cannot go under itself or one of
 its own descendants: the edit is refused, naming both. A parent nothing is
 named is refused too, naming it; in either case nothing of the edit applies.
 
+`gen_spawn_primitive`, `gen_spawn_mesh` and `gen_spawn_batch` refuse a
+`parent` that does not exist in the same way, and spawn nothing.
+
 ## Reusable Creations
 
 | Tool | Description |
