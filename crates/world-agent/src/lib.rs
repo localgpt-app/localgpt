@@ -11,6 +11,8 @@
 //!   means, resolved by rule against a view.
 //! - [`inventory`]: what is in a world, grouped by what the package says
 //!   each thing is, counted, with each group's own size.
+//! - [`shots`]: the dialogue arithmetic — five-shot coverage of two people
+//!   and the reverse of a shot — as a proposed batch of ordinary ops.
 //! - [`presentation`]: a world at a second — each entity's track, then its
 //!   behaviors — the one evaluator the timed lint and Gen's canvas share.
 //! - [`session`]: `.world` packages on disk and in their transport form.
@@ -40,6 +42,7 @@ pub mod mcp;
 pub mod paths;
 pub mod presentation;
 pub mod session;
+pub mod shots;
 pub mod starter;
 
 pub use paths::world_pack_dir;
