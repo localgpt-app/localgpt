@@ -1106,6 +1106,7 @@ pub(crate) fn web_projection_sync(
         gltf_sources: &gltf_sources,
         material_textures: None,
         authored: None,
+        npc_behaviors: None,
         registry: &registry,
     };
 

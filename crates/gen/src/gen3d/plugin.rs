@@ -623,6 +623,7 @@ macro_rules! snap_queries {
             gltf_sources: &$params.gltf_sources,
             material_textures: Some(&$params.material_textures),
             authored: Some(&$params.authored),
+            npc_behaviors: Some($params.npc_behaviors.as_readonly()),
             registry: &$params.registry,
         }
     };
@@ -1870,6 +1871,13 @@ fn process_gen_commands(
                     &p,
                 );
                 params.registry.insert_with_id(name.clone(), entity, wid);
+                // Where it was placed, as a spawned primitive records it:
+                // its walk moves the scene's transform, not this.
+                let mut record = wt::WorldEntity::new(wid.0, &name);
+                record.transform.position = p.position;
+                commands
+                    .entity(entity)
+                    .insert(super::extras::Authored::new(record));
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -6731,6 +6739,9 @@ pub(crate) struct SnapshotQueries<'a, 'w, 's> {
     /// Authored records (`None` rebuilds entities from the scene alone: the
     /// multiplayer host sends guests plain, expanded entities).
     pub(crate) authored: Option<&'a Query<'w, 's, &'static super::extras::Authored>>,
+    /// NPCs, whose walk moves them at run time: like behaviors, their
+    /// transform in the scene is not an edit (`None`: none are told apart).
+    pub(crate) npc_behaviors: Option<Query<'w, 's, &'static crate::character::npc::NpcBehavior>>,
     pub(crate) registry: &'a NameRegistry,
 }
 
@@ -6892,7 +6903,11 @@ pub(crate) fn snapshot_entity(
         we.modulations = authored.entity.modulations.clone();
         let animated = !we.behaviors.is_empty()
             || !we.modulations.is_empty()
-            || !authored.entity.triggers.is_empty();
+            || !authored.entity.triggers.is_empty()
+            || sq
+                .npc_behaviors
+                .as_ref()
+                .is_some_and(|q| q.contains(entity));
         let (mut out, drifted) = super::extras::reconcile(&authored.entity, &we, animated);
         if !drifted.is_empty() {
             tracing::debug!(
@@ -8080,6 +8095,7 @@ mod tests {
                     gltf_sources: gs,
                     material_textures: Some(mt),
                     authored: Some(au),
+                    npc_behaviors: None,
                     registry: reg,
                 };
                 reg.all_names()
@@ -9087,6 +9103,93 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A patrolling NPC made by `gen_add_npc`, at x = 1, walked to x = 3.
+    fn walked_tool_npc(name: &str) -> (App, CommandLink, Entity) {
+        let workspace = std::env::temp_dir().join(format!("gen-{name}-{}", std::process::id()));
+        let (mut app, mut link) = command_app(&workspace);
+        let params: crate::character::SpawnNpcParams = serde_json::from_value(serde_json::json!({
+            "name": "guard", "position": [1.0, 0.0, 0.0], "behavior": "patrol",
+            "patrol_points": [[1.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        }))
+        .unwrap();
+        let resp = link.send(&mut app, GenCommand::SpawnNpc(params));
+        assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+        app.update();
+        let guard = entity_named(&app, "guard");
+        *app.world_mut().get_mut::<Transform>(guard).unwrap() = Transform::from_xyz(3.0, 0.0, 0.0);
+        (app, link, guard)
+    }
+
+    /// An NPC `gen_add_npc` made, moved mid-walk, shifts its patrol by
+    /// the move from where it was placed.
+    #[test]
+    fn moving_a_tool_made_npc_shifts_its_patrol_from_where_it_was_placed() {
+        use crate::character::npc::NpcBehavior;
+        let (mut app, mut link, guard) = walked_tool_npc("tool-npc-move");
+        let mut cmd = modify_cmd("guard");
+        cmd.position = Some([11.0, 0.0, 0.0]);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        match app.world().get::<NpcBehavior>(guard).unwrap() {
+            NpcBehavior::Patrol { points, .. } => assert_eq!(
+                points,
+                &[Vec3::new(11.0, 0.0, 0.0), Vec3::new(15.0, 0.0, 0.0)]
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Undoing and redoing an edit of a walking NPC that left its position
+    /// alone puts it back where it was placed, not where its walk was.
+    #[test]
+    fn an_undone_or_redone_npc_edit_keeps_where_it_was_placed() {
+        let (mut app, mut link, _) = walked_tool_npc("tool-npc-undo");
+        let mut cmd = modify_cmd("guard");
+        cmd.color = Some([1.0, 0.0, 0.0, 1.0]);
+        let resp = link.send(&mut app, GenCommand::ModifyEntity(cmd));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        for (cmd, when) in [(GenCommand::Undo, "undone"), (GenCommand::Redo, "redone")] {
+            let resp = link.send(&mut app, cmd);
+            assert!(
+                matches!(
+                    resp,
+                    GenResponse::Undone { .. } | GenResponse::Redone { .. }
+                ),
+                "{resp:?}"
+            );
+            app.update();
+            let guard = entity_named(&app, "guard");
+            let at = app.world().get::<Transform>(guard).unwrap().translation;
+            assert_eq!(at, Vec3::new(1.0, 0.0, 0.0), "{when}");
+        }
+    }
+
+    /// A behavior added to a walking NPC records where it was placed, not
+    /// where its walk was.
+    #[test]
+    fn a_behavior_added_to_a_walking_npc_keeps_where_it_was_placed() {
+        let (mut app, mut link, guard) = walked_tool_npc("tool-npc-behavior");
+        let resp = link.send(
+            &mut app,
+            GenCommand::AddBehavior(AddBehaviorCmd {
+                entity: "guard".into(),
+                behavior_id: None,
+                behavior: serde_json::from_value(
+                    serde_json::json!({"type": "spin", "speed": 30.0}),
+                )
+                .unwrap(),
+            }),
+        );
+        assert!(
+            matches!(resp, GenResponse::BehaviorAdded { .. }),
+            "{resp:?}"
+        );
+        app.update();
+        assert_eq!(record_position(&app, guard), Vec3::new(1.0, 0.0, 0.0));
     }
 
     /// Moving an animated entity under another parent, and changing nothing
