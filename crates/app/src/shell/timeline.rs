@@ -353,6 +353,12 @@ impl Timeline {
         self.flash = Some((track, std::time::Instant::now()));
     }
 
+    /// The last press went into the timeline: its keys are live while no
+    /// widget holds egui's focus.
+    pub fn has_keys(&self) -> bool {
+        self.focused
+    }
+
     /// The timeline's keys, as the page's are: Space plays and pauses; ←
     /// and → move a beat (a second with no beat grid), and with Shift go to
     /// the cut before or after; Home and End go to the start and the end;
