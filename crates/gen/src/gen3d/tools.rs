@@ -519,7 +519,7 @@ impl Tool for GenModifyEntityTool {
                     },
                     "parent": {
                         "type": "string",
-                        "description": "Reparent to named entity, or null to unparent"
+                        "description": "Reparent to named entity, or null to unparent. With a new parent, position, rotation_degrees and scale given in the same edit are relative to the new parent; what the edit leaves out keeps its place in the world."
                     }
                 },
                 "required": ["name"]
@@ -847,7 +847,10 @@ impl Tool for GenModifyBatchTool {
                                 "double_sided": {"type": "boolean"},
                                 "reflectance": {"type": "number"},
                                 "visible": {"type": "boolean"},
-                                "parent": {"type": "string"}
+                                "parent": {
+                                    "type": "string",
+                                    "description": "Reparent to named entity, or null to unparent. With a new parent, position, rotation_degrees and scale given in the same edit are relative to the new parent; what the edit leaves out keeps its place in the world."
+                                }
                             },
                             "required": ["name"]
                         },

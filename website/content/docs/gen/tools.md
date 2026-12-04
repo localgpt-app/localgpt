@@ -38,6 +38,11 @@ duplicate name rejects the whole batch. `gen_scene_info` reports the scene
 redo, load and clear. Pass it as `expected_revision` to a batch tool and the
 batch is refused if the scene changed after you read it.
 
+Both edit tools take `parent`: a name to move the entity under, or null to
+make it a root. With a new parent, `position`, `rotation_degrees` and `scale`
+given in the same edit are relative to the new parent; what the edit leaves
+out keeps its place in the world.
+
 ## Reusable Creations
 
 | Tool | Description |
