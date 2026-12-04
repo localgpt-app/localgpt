@@ -24,9 +24,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use async_trait::async_trait;
 use localgpt_world_agent::agent_env::Endpoint;
-use localgpt_world_agent::lint;
 use localgpt_world_agent::mcp::Tool;
 use localgpt_world_agent::mcp::{ToolOutput, ToolSchema, run_mcp_stdio_server};
+use localgpt_world_agent::{lint, shots};
 use serde_json::{Value, json};
 
 use super::world_api::Api;
@@ -68,6 +68,7 @@ fn tools(api: Api) -> Vec<Box<dyn Tool>> {
         Box::new(ScreenshotTool(api.clone())),
         Box::new(SelectionTool(api.clone())),
         Box::new(FindTool(api.clone())),
+        Box::new(ShotsTool(api.clone())),
         Box::new(LinkTool(api)),
     ]
 }
@@ -347,6 +348,126 @@ impl Tool for FindTool {
     }
 }
 
+/// The arguments of each `kind` of `world_shots`, and the ones both take.
+const COVERAGE_ARGS: [&str; 7] = ["a", "b", "scene", "in_s", "out_s", "side", "time_s"];
+const REVERSE_ARGS: [&str; 2] = ["camera", "partner"];
+
+struct ShotsTool(Api);
+
+impl ShotsTool {
+    /// The ask the arguments make, or the reason they make none: an
+    /// argument of the other kind is refused by name, never ignored.
+    fn ask(args: &Value) -> Result<shots::Ask> {
+        let kind = args["kind"].as_str().unwrap_or_default();
+        let (other, other_kind) = match kind {
+            "coverage" => (&REVERSE_ARGS[..], "reverse"),
+            "reverse" => (&COVERAGE_ARGS[..], "coverage"),
+            _ => anyhow::bail!("`kind` is `coverage` or `reverse`"),
+        };
+        let given = |key: &str| args.get(key).is_some_and(|value| !value.is_null());
+        if let Some(key) = other.iter().find(|key| given(key)) {
+            anyhow::bail!("`{key}` is an argument of kind {other_kind}");
+        }
+        let string = |key: &str| -> Result<Option<String>> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) => Ok(Some(text.clone())),
+                Some(_) => anyhow::bail!("`{key}` is a string"),
+            }
+        };
+        let number = |key: &str| -> Result<Option<f64>> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_f64()
+                    .map(Some)
+                    .ok_or_else(|| anyhow::anyhow!("`{key}` is a number of seconds")),
+            }
+        };
+        let needed = |key: &str, value: Option<String>| {
+            value.ok_or_else(|| anyhow::anyhow!("kind {kind} needs `{key}`"))
+        };
+        Ok(if kind == "coverage" {
+            shots::Ask::Coverage(shots::Coverage {
+                a: needed("a", string("a")?)?,
+                b: needed("b", string("b")?)?,
+                scene: needed("scene", string("scene")?)?,
+                in_s: number("in_s")?
+                    .ok_or_else(|| anyhow::anyhow!("kind coverage needs `in_s`"))?,
+                out_s: number("out_s")?
+                    .ok_or_else(|| anyhow::anyhow!("kind coverage needs `out_s`"))?,
+                side: string("side")?,
+                time_s: number("time_s")?,
+            })
+        } else {
+            shots::Ask::Reverse(shots::Reverse {
+                camera: needed("camera", string("camera")?)?,
+                partner: string("partner")?,
+            })
+        })
+    }
+}
+
+#[async_trait]
+impl Tool for ShotsTool {
+    fn name(&self) -> &str {
+        "world_shots"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "world_shots".to_string(),
+            description: "Dialogue shots worked out from where two people stand, so the side                  of the line, the mirror and the lens distances are arithmetic, not guesses.                  `coverage`: five cameras on two subjects — a 24 mm master (WS), an                  over-the-shoulder on each (OTS, 50 mm), a single on each (MCU, 50 mm) — named                  with the five letters after the scene's highest in use. `reverse`: one shot                  mirrored across the line onto its partner, on the same side. A subject with a                  child `<name>.head` is aimed at by its head. Every camera stands on one side of                  the line: `side`'s, else the scene's first shot on either figure's. Returns the                  batch of ordinary SpawnEntity ops (`message`, `ops`) for world_submit; with                  `submit`, commits it and returns the receipt. A refusal is one line naming                  what to change."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["coverage", "reverse"], "description": "`coverage` (five shots of two people) or `reverse` (the reverse of one shot)."},
+                    "a": {"type": "string", "description": "coverage: the first subject, a name or `#id`."},
+                    "b": {"type": "string", "description": "coverage: the second subject, a name or `#id`."},
+                    "scene": {"type": "string", "description": "coverage: the scene, letters and digits (`[0-9A-Za-z]+`), as a string: the shots are named `<scene>A`, `<scene>B`, …"},
+                    "in_s": {"type": "number", "minimum": 0, "description": "coverage: when the shots start, in seconds."},
+                    "out_s": {"type": "number", "minimum": 0, "description": "coverage: when they end, in seconds."},
+                    "side": {"type": "string", "description": "coverage: stand on this camera's side of the line."},
+                    "time_s": {"type": "number", "minimum": 0, "description": "coverage: read where the subjects stand at this second instead of at `in_s`."},
+                    "camera": {"type": "string", "description": "reverse: the shot to reverse, a name or `#id`. It must aim at an entity and carry a shot, with no parent and no track."},
+                    "partner": {"type": "string", "description": "reverse: whom the reverse looks at; else the one subject of another figure the scene's other shots aim at."},
+                    "submit": {"type": "boolean", "description": "Commit the batch, as world_submit does, and return the receipt. Default false: the batch is returned and nothing is written."},
+                    "at": {"type": "string", "description": format!("{AT} Leave it out for the head. With `submit`, the batch is committed at that entry, as world_submit's `at` does.")}
+                },
+                "required": ["kind"]
+            }),
+        }
+    }
+
+    async fn execute(&self, arguments: &str) -> Result<String> {
+        let args = self::arguments(arguments)?;
+        let ask = Self::ask(&args)?;
+        let submit = match args.get("submit") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(submit)) => *submit,
+            Some(_) => anyhow::bail!("`submit` is true or false"),
+        };
+        let at = match args.get("at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(at)) => Some(at.as_str()),
+            Some(_) => anyhow::bail!("`at` is an entry id, `current`, `head` or `base`"),
+        };
+        let proposal = super::world::proposed(self.0.dir(), &ask, at)
+            .await?
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+        if !submit {
+            // The command's stdout, byte for byte.
+            return Ok(proposal.batch().to_string());
+        }
+        let mut body = proposal.batch();
+        if let Some(at) = at {
+            body["at"] = json!(at);
+        }
+        self.0.call(reqwest::Method::POST, "/ops", Some(body)).await
+    }
+}
+
 struct LinkTool(Api);
 
 #[async_trait]
@@ -568,6 +689,7 @@ mod tests {
                 "world_log",
                 "world_screenshot",
                 "world_selection",
+                "world_shots",
                 "world_submit",
                 "world_tips",
                 "world_undo",
@@ -882,6 +1004,154 @@ mod tests {
         assert!(
             description.contains("/worlds/harbour.world/AGENTS.md"),
             "{description}"
+        );
+    }
+
+    /// `world_shots` declares every argument of both kinds, and refuses an
+    /// argument of the other kind by name before anything is read.
+    #[tokio::test]
+    async fn world_shots_declares_both_kinds_and_refuses_the_others_arguments_by_name() {
+        use localgpt_world_agent::mcp::tool_result;
+
+        let tool = ShotsTool(api());
+        let schema = tool.schema().parameters;
+        let mut declared: Vec<&str> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        declared.sort_unstable();
+        let mut expected: Vec<&str> = COVERAGE_ARGS
+            .iter()
+            .chain(REVERSE_ARGS.iter())
+            .copied()
+            .chain(["kind", "submit", "at"])
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(declared, expected);
+        assert_eq!(schema["required"], json!(["kind"]));
+        assert_eq!(
+            schema["properties"]["kind"]["enum"],
+            json!(["coverage", "reverse"])
+        );
+        assert_eq!(schema["properties"]["scene"]["type"], "string");
+
+        for (args, said) in [
+            (
+                json!({"kind": "coverage", "camera": "4A", "a": "MAYA", "b": "KAI", "scene": "9", "in_s": 0, "out_s": 6}),
+                "Error: `camera` is an argument of kind reverse",
+            ),
+            (
+                json!({"kind": "reverse", "camera": "4B", "scene": "9"}),
+                "Error: `scene` is an argument of kind coverage",
+            ),
+            (
+                json!({"kind": "reverse", "camera": "4B", "time_s": 1}),
+                "Error: `time_s` is an argument of kind coverage",
+            ),
+            (
+                json!({"kind": "wide"}),
+                "Error: `kind` is `coverage` or `reverse`",
+            ),
+            (
+                json!({"kind": "coverage", "a": "MAYA", "b": "KAI", "scene": 9, "in_s": 0, "out_s": 6}),
+                "Error: `scene` is a string",
+            ),
+            (
+                json!({"kind": "reverse"}),
+                "Error: kind reverse needs `camera`",
+            ),
+        ] {
+            let refused = tool_result(&tool, &args).await;
+            assert_eq!(refused["isError"], true, "{args}: {refused}");
+            assert_eq!(refused["content"][0]["text"], said, "{args}");
+        }
+        // A client that fills every field sends null for the other kind's.
+        let nulls =
+            ShotsTool::ask(&json!({"kind": "reverse", "camera": "4B", "a": null, "scene": null}));
+        assert!(nulls.is_ok(), "{nulls:?}");
+    }
+
+    /// The tool's batch is the command's stdout, byte for byte, read from
+    /// the same package; a refusal is the helpers' one line.
+    #[tokio::test]
+    async fn world_shots_returns_the_commands_batch() {
+        use localgpt_world_agent::headless::{self, Command};
+        use localgpt_world_agent::mcp::tool_result;
+
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path().join("talk.world");
+        std::fs::create_dir_all(&world).unwrap();
+        headless::run(&world, Command::Init { git: false }).unwrap();
+        headless::run(
+            &world,
+            Command::Submit {
+                batch: json!({"ops": [
+                    {"SpawnEntity": {"entity": {"name": "MAYA", "transform": {"position": [-0.7, 0, 0]}}}},
+                    {"SpawnEntity": {"entity": {"name": "MAYA.head", "parent": "MAYA", "transform": {"position": [0, 1.6, 0]}}}},
+                    {"SpawnEntity": {"entity": {"name": "KAI", "transform": {"position": [0.7, 0, 0]}}}},
+                    {"SpawnEntity": {"entity": {"name": "KAI.head", "parent": "KAI", "transform": {"position": [0, 1.6, 0]}}}}
+                ]}),
+                author: "test".into(),
+                message: None,
+                at: None,
+            },
+        )
+        .unwrap();
+        let tool = ShotsTool(Api::new(
+            Endpoint {
+                url: "http://127.0.0.1:9/".into(),
+                token: "t".into(),
+                pid: None,
+            },
+            world.clone(),
+        ));
+        let said = tool_result(
+            &tool,
+            &json!({"kind": "coverage", "a": "MAYA", "b": "KAI", "scene": "9", "in_s": 0, "out_s": 6}),
+        )
+        .await;
+        assert_eq!(said.get("isError"), None, "{said}");
+        let text = said["content"][0]["text"].as_str().unwrap();
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(world.join(localgpt_world_agent::live::MANIFEST)).unwrap(),
+        )
+        .unwrap();
+        let ask = shots::Ask::Coverage(shots::Coverage {
+            a: "MAYA".into(),
+            b: "KAI".into(),
+            scene: "9".into(),
+            in_s: 0.0,
+            out_s: 6.0,
+            side: None,
+            time_s: None,
+        });
+        let expected = shots::propose_json(&manifest, &ask)
+            .unwrap()
+            .batch()
+            .to_string();
+        assert_eq!(text, expected);
+        let batch: Value = serde_json::from_str(text).unwrap();
+        let names: Vec<&str> = batch["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|op| op["SpawnEntity"]["entity"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["9A", "9B", "9C", "9D", "9E"]);
+
+        let refused = tool_result(
+            &tool,
+            &json!({"kind": "coverage", "a": "MAYA", "b": "MAYA.head", "scene": "9", "in_s": 0, "out_s": 6}),
+        )
+        .await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(
+            refused["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("one figure")
         );
     }
 }
