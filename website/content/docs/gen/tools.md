@@ -41,7 +41,8 @@ batch is refused if the scene changed after you read it.
 Both edit tools take `parent`: a name to move the entity under, or null to
 make it a root. With a new parent, `position`, `rotation_degrees` and `scale`
 given in the same edit are relative to the new parent; what the edit leaves
-out keeps its place in the world.
+out keeps its place in the world. An entity cannot go under itself or one of
+its own descendants: the edit is refused, naming both.
 
 ## Reusable Creations
 

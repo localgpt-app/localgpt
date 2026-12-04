@@ -882,7 +882,9 @@ fn process_gen_commands(
                 if let Err(message) = check_batch(
                     params.undo_stack.revision(),
                     expected_revision,
-                    validate_modify_batch(&entities, &params.registry),
+                    validate_modify_batch(&entities, &params.registry, |e| {
+                        parent_now(e, &pending, &params.parent_query)
+                    }),
                 ) {
                     break 'batch GenResponse::Error { message };
                 }
@@ -5326,10 +5328,34 @@ fn validate_spawn_batch(entities: &[SpawnPrimitiveCmd], registry: &NameRegistry)
     problems
 }
 
-fn validate_modify_batch(entities: &[ModifyEntityCmd], registry: &NameRegistry) -> Vec<String> {
+/// `parent_of` is each entity's parent as of the edits made so far this
+/// frame; the batch's own parent changes count on top of it.
+fn validate_modify_batch(
+    entities: &[ModifyEntityCmd],
+    registry: &NameRegistry,
+    parent_of: impl Fn(Entity) -> Option<Entity>,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut batch_parents = std::collections::HashMap::new();
     for cmd in entities {
+        if let Some(parent) = &cmd.parent
+            && let Some(entity) = registry.get_entity(&cmd.name)
+        {
+            let new = parent.as_deref().and_then(|p| registry.get_entity(p));
+            if let Some(new) = new
+                && let Some(problem) = parent_cycle(entity, new, registry, |e| {
+                    batch_parents
+                        .get(&e)
+                        .copied()
+                        .unwrap_or_else(|| parent_of(e))
+                })
+            {
+                problems.push(problem);
+            } else if new.is_some() || parent.is_none() {
+                batch_parents.insert(entity, new);
+            }
+        }
         if !registry.contains_name(&cmd.name) {
             problems.push(format!("'{}': entity not found", cmd.name));
         }
@@ -5350,6 +5376,52 @@ fn validate_modify_batch(entities: &[ModifyEntityCmd], registry: &NameRegistry) 
         }
     }
     problems
+}
+
+/// The parent an entity has as of the edits made so far this frame: one an
+/// earlier edit gave it, else the scene's.
+fn parent_now(
+    entity: Entity,
+    pending: &PendingEdits,
+    parent_query: &Query<&ChildOf>,
+) -> Option<Entity> {
+    match pending.parents.get(&entity) {
+        Some(&parent) => parent,
+        None => parent_query.get(entity).ok().map(|c| c.parent()),
+    }
+}
+
+/// Why `entity` cannot go under `parent`, if `parent` is inside it: the
+/// hierarchy would loop. `parent_of` gives each entity's parent. An entity
+/// made its own parent is refused before this, with its own message.
+fn parent_cycle(
+    entity: Entity,
+    parent: Entity,
+    registry: &NameRegistry,
+    parent_of: impl Fn(Entity) -> Option<Entity>,
+) -> Option<String> {
+    if entity == parent {
+        return None;
+    }
+    let mut cursor = Some(parent);
+    let mut steps = 0usize;
+    while let Some(e) = cursor {
+        if e == entity {
+            let name = |e| registry.get_name(e).unwrap_or("?").to_string();
+            return Some(format!(
+                "'{}': cannot go under '{}', which is inside it; nothing was changed",
+                name(entity),
+                name(parent)
+            ));
+        }
+        // A loop already in the scene: stop rather than spin.
+        steps += 1;
+        if steps > 100_000 {
+            return None;
+        }
+        cursor = parent_of(e);
+    }
+    None
 }
 
 fn validate_delete_batch(names: &[String], registry: &NameRegistry) -> Vec<String> {
@@ -5376,6 +5448,17 @@ fn modify_entity(
     commands: &mut Commands,
     pending: &mut PendingEdits,
 ) -> (GenResponse, Option<(wt::WorldEntity, wt::WorldEntity)>) {
+    // Under one of its own descendants, counting the parents earlier edits
+    // this frame gave: refused before anything is queued.
+    if let Some(Some(parent_name)) = &cmd.parent
+        && let Some(entity) = params.registry.get_entity(&cmd.name)
+        && let Some(parent) = params.registry.get_entity(parent_name)
+        && let Some(message) = parent_cycle(entity, parent, &params.registry, |e| {
+            parent_now(e, pending, &params.parent_query)
+        })
+    {
+        return (GenResponse::Error { message }, None);
+    }
     // Snapshot before modify so we can undo, with what an earlier edit
     // this frame set: the scene does not hold it yet.
     let pre_snapshot = params.registry.get_entity(&cmd.name).and_then(|e| {
@@ -8768,7 +8851,7 @@ mod tests {
         assert!(check_batch(0, None, problems).is_err());
 
         let modify = vec![modify_cmd("tower"), modify_cmd("missing")];
-        assert_eq!(validate_modify_batch(&modify, &registry).len(), 1);
+        assert_eq!(validate_modify_batch(&modify, &registry, |_| None).len(), 1);
 
         let delete = vec!["tower".to_string(), "missing".to_string()];
         assert_eq!(validate_delete_batch(&delete, &registry).len(), 1);
@@ -8787,7 +8870,7 @@ mod tests {
     fn a_batch_rejects_duplicate_names() {
         let registry = registry_with(&["tower"]);
         let modify = vec![modify_cmd("tower"), modify_cmd("tower")];
-        assert_eq!(validate_modify_batch(&modify, &registry).len(), 1);
+        assert_eq!(validate_modify_batch(&modify, &registry, |_| None).len(), 1);
         let spawn = vec![spawn_cmd("a", None), spawn_cmd("a", None)];
         assert_eq!(validate_spawn_batch(&spawn, &registry).len(), 1);
     }
@@ -9462,6 +9545,88 @@ mod tests {
         app.update();
         assert!(app.world().get::<ChildOf>(boat).is_none());
         assert_eq!(behavior_base(&app, boat).0, Vec3::new(2.0, 0.0, 0.0));
+    }
+
+    /// An entity cannot go under one of its own descendants: through either
+    /// tool, counting a parent an earlier edit gave in the same batch or
+    /// frame, the edit is refused, names both entities and changes nothing.
+    #[test]
+    fn an_entity_moved_under_its_own_descendant_is_refused() {
+        fn names_both(message: &str) {
+            assert!(
+                message.contains("'dock'") && message.contains("'boat'"),
+                "{message}"
+            );
+        }
+        let refused_unchanged = |app: &App, dock: Entity| {
+            assert!(
+                app.world().get::<ChildOf>(dock).is_none(),
+                "dock stays a root"
+            );
+            let local = *app.world().get::<Transform>(dock).unwrap();
+            assert_eq!(local.translation, Vec3::new(10.0, 0.0, 0.0));
+        };
+
+        // The boat already under the dock: the single tool and a batch.
+        let (mut app, mut link) = dock_and_bobbing_boat("cycle", [1.0, 1.0, 1.0]);
+        let dock = entity_named(&app, "dock");
+        let resp = link.send(&mut app, reparent_cmd("boat", Some("dock")));
+        assert!(matches!(resp, GenResponse::Modified { .. }), "{resp:?}");
+        app.update();
+        let revision = app.world().resource::<UndoStack>().revision();
+        match link.send(&mut app, reparent_cmd("dock", Some("boat"))) {
+            GenResponse::Error { message } => names_both(&message),
+            other => panic!("{other:?}"),
+        }
+        app.update();
+        refused_unchanged(&app, dock);
+        let mut cmd = modify_cmd("dock");
+        cmd.parent = Some(Some("boat".into()));
+        match link.send(&mut app, modify_batch(vec![cmd])) {
+            GenResponse::Error { message } => names_both(&message),
+            other => panic!("{other:?}"),
+        }
+        app.update();
+        refused_unchanged(&app, dock);
+        assert_eq!(
+            app.world().resource::<UndoStack>().revision(),
+            revision,
+            "nothing recorded"
+        );
+
+        // The boat put under the dock earlier in the same batch.
+        let (mut app, mut link) = dock_and_bobbing_boat("cycle-batch", [1.0, 1.0, 1.0]);
+        let (dock, boat) = (entity_named(&app, "dock"), entity_named(&app, "boat"));
+        let mut first = modify_cmd("boat");
+        first.parent = Some(Some("dock".into()));
+        let mut second = modify_cmd("dock");
+        second.parent = Some(Some("boat".into()));
+        match link.send(&mut app, modify_batch(vec![first, second])) {
+            GenResponse::Error { message } => names_both(&message),
+            other => panic!("{other:?}"),
+        }
+        app.update();
+        refused_unchanged(&app, dock);
+        assert!(
+            app.world().get::<ChildOf>(boat).is_none(),
+            "the batch is whole"
+        );
+
+        // And earlier in the same frame, by another edit.
+        let (mut app, mut link) = dock_and_bobbing_boat("cycle-frame", [1.0, 1.0, 1.0]);
+        let (dock, boat) = (entity_named(&app, "dock"), entity_named(&app, "boat"));
+        link.tx.send(reparent_cmd("boat", Some("dock"))).unwrap();
+        link.tx.send(reparent_cmd("dock", Some("boat"))).unwrap();
+        app.update();
+        let first = link.rx.try_recv().expect("the first edit answered");
+        assert!(matches!(first, GenResponse::Modified { .. }), "{first:?}");
+        match link.rx.try_recv().expect("the second edit answered") {
+            GenResponse::Error { message } => names_both(&message),
+            other => panic!("{other:?}"),
+        }
+        app.update();
+        refused_unchanged(&app, dock);
+        assert_eq!(app.world().get::<ChildOf>(boat).unwrap().parent(), dock);
     }
 
     /// A parent edit that keeps the parent it had (none, or the same one)
