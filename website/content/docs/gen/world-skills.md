@@ -180,9 +180,12 @@ with a side over 400 m is wider than the format lets a shape be, and is a mesh
 file instead, which the placing tool's answer names.
 
 A node of a glTF scene that is saved by its source comes back with the scene
-and is not warned about. What the save leaves out altogether is warned about
-too, as not in the saved world: an NPC, a glTF loaded with `gen_load_gltf`,
-the player and a spawn point.
+and is not warned about, unless a material edit of the scene wrote it a new
+file: that file is named by its digest, as the files Gen generates are, and
+the save takes it for one of those and warns about the nodes, though they come
+back with it. What the save leaves out altogether is warned about too, as not
+in the saved world: an NPC, a glTF loaded with `gen_load_gltf`, the player and
+a spawn point.
 
 ## Loading Worlds
 

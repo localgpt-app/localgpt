@@ -117,10 +117,10 @@ Every tool below is Gen's, except the audio models' at the end; the names are wh
 | Tool | Description | Required Params | Optional Params |
 |------|-------------|-----------------|-----------------|
 | `gen_spawn_primitive` | Spawn a 3D primitive shape (Cuboid, Sphere, Cylinder, Cone, Capsule, Torus, Plane, Pyramid, Tetrahedron, Icosahedron, Wedge) | `name`, `shape` | `dimensions`, `position`, `rotation_degrees`, `scale`, `color`, `metallic`, `roughness`, `emissive`, `alpha_mode`, `unlit`, `parent` |
-| `gen_modify_entity` | Modify properties of an existing entity (partial update) | `name` | `position`, `rotation_degrees`, `scale`, `color`, `metallic`, `roughness`, `emissive`, `alpha_mode`, `unlit`, `double_sided`, `reflectance`, `visible`, `parent` |
+| `gen_modify_entity` | Modify properties of an existing entity (partial update); on a mesh file's entity a colour is a node override and other material fields write a new file | `name` | `position`, `rotation_degrees`, `scale`, `color`, `metallic`, `roughness`, `emissive`, `alpha_mode`, `unlit`, `double_sided`, `reflectance`, `visible`, `parent` |
 | `gen_delete_entity` | Delete an entity and all its children | `name` | -- |
 | `gen_spawn_batch` | Spawn multiple primitives in a single call | `entities` (array) | `expected_revision` |
-| `gen_modify_batch` | Modify multiple entities in a single call | `entities` (array) | `expected_revision` |
+| `gen_modify_batch` | Modify multiple entities in a single call; all or nothing, but for a mesh file that cannot be written | `entities` (array) | `expected_revision` |
 | `gen_delete_batch` | Delete multiple entities in a single call | `names` (array) | `expected_revision` |
 | `gen_spawn_mesh` | Create custom geometry from raw vertex data, stored as a mesh file | `name`, `vertices`, `indices` | `normals`, `uvs`, `color`, `metallic`, `roughness`, `position`, `rotation_degrees`, `scale`, `parent`, `emissive`, `alpha_mode`, `unlit`, `double_sided`, `reflectance` |
 | `gen_load_gltf` | Load a glTF/GLB file into the scene | `path` | `segment` (split into editable parts) |
@@ -229,7 +229,7 @@ Every tool below is Gen's, except the audio models' at the end; the names are wh
 | `gen_populate_region` | Fill a blockout region with 3D content | `region_id` | `style_hint`, `replace_existing` |
 | `gen_set_tier` | Set entity placement tier (hero, medium, decorative) | `entity`, `tier` | -- |
 | `gen_set_role` | Set entity semantic role (ground, structure, prop, vegetation, etc.) | `entity`, `role` | -- |
-| `gen_bulk_modify` | Modify all entities matching a role (scale, recolor, remove, hide, show) | `role`, `action` | `region_id` |
+| `gen_bulk_modify` | Modify all entities matching a role (scale, recolor, remove, hide, show); a recolour is one undoable edit and names each entity whose recolour was refused | `role`, `action` | `region_id` |
 | `gen_modify_blockout` | Add, remove, resize, or move blockout regions; a region box over 400 m a side is a mesh file | `action` | `auto_regenerate` |
 | `gen_evaluate_scene` | Capture a screenshot and scene metadata for quality evaluation; the agent's own vision judges it | -- | `focus_entity`, `reference_prompt` |
 | `gen_auto_refine` | Iteratively evaluate and refine the scene | -- | `max_iterations`, `target_score`, `reference_prompt` |
