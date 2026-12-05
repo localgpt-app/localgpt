@@ -1887,6 +1887,7 @@ fn process_gen_commands(
                     &params.authored,
                     &params.creation_library,
                     &params.save_marks,
+                    &params.pending_gltf,
                 );
                 // Its mesh files are found there from now on.
                 if let GenResponse::WorldSaved { path, .. } = &saved {
@@ -17023,5 +17024,220 @@ mod tests {
             "instance '{instance}': {:?}",
             queued_loads(&app)
         );
+    }
+
+    // A save carries the mesh files its world and its history name.
+
+    /// Every mesh reference an edit names, op and inverse, through batches.
+    fn op_mesh_refs(op: &wt::EditOp, out: &mut Vec<wt::MeshAssetRef>) {
+        match op {
+            wt::EditOp::SpawnEntity { entity } => out.extend(entity.mesh_asset.clone()),
+            wt::EditOp::ModifyEntity { patch, .. } => {
+                if let Some(Some(mesh)) = &patch.mesh_asset {
+                    out.push(mesh.clone());
+                }
+            }
+            wt::EditOp::ModifyWorld { patch } => out.extend(
+                patch
+                    .creations
+                    .iter()
+                    .flatten()
+                    .flat_map(|c| &c.parts)
+                    .filter_map(|p| p.mesh_asset.clone()),
+            ),
+            wt::EditOp::Batch { ops } => ops.iter().for_each(|o| op_mesh_refs(o, out)),
+            _ => {}
+        }
+    }
+
+    /// The mesh references of a saved world: its entities and creations'
+    /// parts (`true`, which must record a digest), then every op and inverse
+    /// in its history (`false`).
+    fn saved_mesh_refs(world: &Path) -> Vec<(wt::MeshAssetRef, bool)> {
+        let text = std::fs::read_to_string(world.join("world.ron")).unwrap();
+        let manifest: wt::WorldManifest = ron::from_str(&text).unwrap();
+        let mut refs: Vec<(wt::MeshAssetRef, bool)> = manifest
+            .entities
+            .iter()
+            .chain(manifest.creations.iter().flat_map(|c| &c.parts))
+            .filter_map(|e| e.mesh_asset.clone())
+            .map(|m| (m, true))
+            .collect();
+        let history = std::fs::read_to_string(world.join("history.jsonl")).unwrap_or_default();
+        for line in history.lines().filter(|l| !l.starts_with("{\"_cursor\"")) {
+            let edit: wt::WorldEdit = serde_json::from_str(line).unwrap();
+            let mut found = Vec::new();
+            op_mesh_refs(&edit.op, &mut found);
+            op_mesh_refs(&edit.inverse, &mut found);
+            refs.extend(found.into_iter().map(|m| (m, false)));
+        }
+        refs
+    }
+
+    /// Every mesh reference a saved world and its history hold is a flat,
+    /// hash-named file in its `assets/`, whose bytes have the digest its
+    /// name and its record say; and nothing went under `assets/meshes/`.
+    fn assert_assets_conform(world: &Path) {
+        use super::super::mesh_file;
+        for (mesh, in_world) in saved_mesh_refs(world) {
+            let r = mesh.path.as_str();
+            assert!(!r.is_empty(), "an empty reference");
+            assert!(
+                !r.starts_with('/') && !r.contains('\\') && !r.contains(':'),
+                "'{r}' is not a relative path"
+            );
+            assert!(
+                r.split('/').all(|s| !s.is_empty() && s != "." && s != ".."),
+                "'{r}' has an empty, '.' or '..' segment"
+            );
+            assert!(!r.starts_with("assets/"), "'{r}' names the assets folder");
+            assert!(
+                mesh_file::is_hash_named(r) && !r.contains('/'),
+                "'{r}' is not hash-named and flat"
+            );
+            let bytes = std::fs::read(world.join("assets").join(r))
+                .unwrap_or_else(|e| panic!("'{r}' is not in the world's assets/: {e}"));
+            let digest = mesh_file::sha256_hex(&bytes);
+            assert_eq!(
+                mesh_file::digest_of(r),
+                Some(digest.as_str()),
+                "'{r}': its bytes"
+            );
+            match &mesh.sha256 {
+                Some(s) => assert_eq!(*s, digest, "'{r}': its recorded digest"),
+                None => assert!(!in_world, "'{r}' saved with no digest"),
+            }
+        }
+        let meshes = world.join("assets").join("meshes");
+        let copied: Vec<_> = std::fs::read_dir(&meshes)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(copied.is_empty(), "copied under assets/meshes/: {copied:?}");
+    }
+
+    /// A save copies into the world every mesh file its entities and its
+    /// history name, an undone placement's too, under its own name; the
+    /// world loads and undoes from those copies with the store gone.
+    #[test]
+    fn a_saved_world_carries_its_mesh_files() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("carry-files");
+        let mut names = Vec::new();
+        for kind in ["terrain", "path", "foliage"] {
+            names.push(answer_name(&step(&mut app, &mut link, place(kind, 10.0))).unwrap());
+        }
+        // A path placed and undone: only the history's redo names its file.
+        let undone = answer_name(&step(&mut app, &mut link, place("path", 30.0))).unwrap();
+        let undone_file = record_named(&app, &undone).mesh_asset.unwrap().path;
+        step(&mut app, &mut link, GenCommand::Undo);
+        let files: Vec<String> = names
+            .iter()
+            .map(|n| record_named(&app, n).mesh_asset.unwrap().path)
+            .collect();
+
+        let resp = link.send(
+            &mut app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: "carry_files".into(),
+                description: None,
+                path: None,
+            }),
+        );
+        let GenResponse::WorldSaved { path, warnings, .. } = resp else {
+            panic!("save: {resp:?}");
+        };
+        let world = PathBuf::from(path);
+        frame_chk!(v, warnings.is_empty(), "{warnings:?}");
+        assert_assets_conform(&world);
+        for file in files.iter().chain([&undone_file]) {
+            frame_chk!(
+                v,
+                world.join("assets").join(file).is_file(),
+                "{file} not carried"
+            );
+        }
+        let text = std::fs::read_to_string(world.join("world.ron")).unwrap();
+        for file in &files {
+            frame_chk!(
+                v,
+                text.contains(&format!("\"{file}\"")),
+                "world.ron does not name {file}"
+            );
+        }
+
+        // With the store gone, the world draws from its own copies.
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        std::fs::remove_dir_all(mesh_store_dir(&workspace)).unwrap();
+        link.send(
+            &mut app,
+            GenCommand::ClearScene {
+                keep_camera: true,
+                keep_lights: true,
+            },
+        );
+        let resp = link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        frame_chk!(
+            v,
+            matches!(resp, GenResponse::WorldLoaded { .. }),
+            "{resp:?}"
+        );
+        app.update();
+        for (name, file) in names.iter().zip(&files) {
+            let e = live_named(&app, name).unwrap();
+            frame_chk!(
+                v,
+                loads_from(&app, e, &world.join("assets").join(file)),
+                "'{name}' on load: {:?}",
+                queued_loads(&app)
+            );
+        }
+        // The history came back with it: a redo respawns the undone path
+        // from the world's copy.
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        let e = live_named(&app, &undone).expect("the undone path, redone");
+        frame_chk!(
+            v,
+            loads_from(&app, e, &world.join("assets").join(&undone_file)),
+            "the redo: {:?}",
+            queued_loads(&app)
+        );
+        frame_done(v);
+    }
+
+    /// A redo tail a new edit cut is not carried by the next save.
+    #[test]
+    fn a_cut_redo_tail_is_not_carried() {
+        let (mut app, mut link) = lone_boat("carry-cut");
+        let cut = answer_name(&step(&mut app, &mut link, place("path", 30.0))).unwrap();
+        let cut_file = record_named(&app, &cut).mesh_asset.unwrap().path;
+        step(&mut app, &mut link, GenCommand::Undo);
+        let kept = answer_name(&step(&mut app, &mut link, place("terrain", 0.0))).unwrap();
+        let kept_file = record_named(&app, &kept).mesh_asset.unwrap().path;
+        let world = save_clear_load(&mut app, &mut link, "carry_cut");
+        assert_assets_conform(&world);
+        assert!(world.join("assets").join(&kept_file).is_file());
+        assert!(
+            !world.join("assets").join(&cut_file).exists(),
+            "the cut path's file was carried"
+        );
+    }
+
+    /// A mesh file the save cannot find anywhere is named in a warning.
+    #[test]
+    fn a_save_warns_of_a_mesh_file_it_cannot_find() {
+        let (mut app, mut link) = lone_boat("carry-missing");
+        let name = answer_name(&step(&mut app, &mut link, place("terrain", 0.0))).unwrap();
+        let file = record_named(&app, &name).mesh_asset.unwrap().path;
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        std::fs::remove_file(mesh_store_dir(&workspace).join(&file)).unwrap();
+        let warnings = save_warnings(&mut app, &mut link, "carry_missing");
+        assert!(warnings.iter().any(|w| w.contains(&file)), "{warnings:?}");
     }
 }
