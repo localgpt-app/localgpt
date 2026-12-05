@@ -321,6 +321,12 @@ impl UndoStack {
     }
 }
 
+/// A file's digest, and the length and time it was read at.
+struct FileDigest {
+    stamp: (u64, Option<std::time::SystemTime>),
+    digest: String,
+}
+
 /// A glTF scene that is currently being loaded.
 struct PendingGltfLoad {
     handle: Handle<WorldAsset>,
@@ -336,12 +342,92 @@ struct PendingGltfLoad {
 }
 
 /// Queue of pending glTF loads waiting for asset server to finish loading.
+///
+/// It also knows where a hash-named mesh file can be: the workspace's store
+/// of files placed but not yet saved, then the `assets/` of every world
+/// loaded or saved this session, the latest first. Only a hash-named
+/// reference is looked for there, since only its name promises its bytes.
 #[derive(Resource, Default)]
 pub(crate) struct PendingGltfLoads {
     queue: Vec<PendingGltfLoad>,
+    /// `<workspace>/cache/assets`, once the app has started.
+    store: Option<PathBuf>,
+    /// `<world>/assets` of each world loaded or saved, the latest first.
+    worlds: Vec<PathBuf>,
+    /// Each file's digest as last read this process, with the length and
+    /// time it had then: read again only when either has changed.
+    digests: std::sync::Mutex<std::collections::HashMap<PathBuf, FileDigest>>,
 }
 
 impl PendingGltfLoads {
+    /// The workspace's store of mesh files.
+    pub(crate) fn set_store(&mut self, store: PathBuf) {
+        self.store = Some(store);
+    }
+
+    /// A world loaded or saved this session: its `assets/` is searched for
+    /// hash-named files before the worlds before it.
+    pub(crate) fn add_world(&mut self, world_dir: &Path) {
+        let assets = world_dir.join("assets");
+        self.worlds.retain(|w| *w != assets);
+        self.worlds.insert(0, assets);
+    }
+
+    /// Where a mesh reference is on disk: as [`resolve_mesh_asset_path`]
+    /// has it; for a hash-named reference, the first of that, the store
+    /// and the worlds' `assets/` whose bytes are what the name promises,
+    /// else the first that exists, so the load says what is wrong.
+    pub(crate) fn resolve(&self, world_dir: Option<&Path>, reference: &str) -> PathBuf {
+        let direct = resolve_mesh_asset_path(world_dir, reference);
+        let Some(digest) = super::mesh_file::digest_of(reference) else {
+            return direct;
+        };
+        let found: Vec<PathBuf> = std::iter::once(direct.clone())
+            .chain(
+                self.store
+                    .iter()
+                    .chain(&self.worlds)
+                    .map(|dir| dir.join(reference)),
+            )
+            .filter(|p| p.is_file())
+            .collect();
+        found
+            .iter()
+            .find(|p| self.file_digest(p).as_deref() == Some(digest))
+            .or(found.first())
+            .cloned()
+            .unwrap_or(direct)
+    }
+
+    /// The digest of the file at `path`, read once while its length and
+    /// time stay the same, right or wrong.
+    fn file_digest(&self, path: &Path) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        let stamp = (meta.len(), meta.modified().ok());
+        let mut digests = self.digests.lock().ok()?;
+        if let Some(d) = digests.get(path)
+            && d.stamp == stamp
+        {
+            return Some(d.digest.clone());
+        }
+        let digest = super::extras::file_sha256(path)?;
+        digests.insert(
+            path.to_path_buf(),
+            FileDigest {
+                stamp,
+                digest: digest.clone(),
+            },
+        );
+        Some(digest)
+    }
+
+    /// Whether the file at `path` is not the one `mesh` promises, as its
+    /// digest is read once while the file stays the same.
+    fn digest_differs(&mut self, path: &Path, mesh: &wt::MeshAssetRef) -> Option<String> {
+        mesh.sha256.as_ref()?;
+        let digest = self.file_digest(path)?;
+        (!mesh.matches_digest(&digest)).then_some(digest)
+    }
     /// Fill an entity already in the scene with a glTF scene once the
     /// asset server has it — a world entity whose mesh file changed.
     pub(crate) fn fill(
@@ -360,6 +446,16 @@ impl PendingGltfLoads {
             target: Some(target),
         });
     }
+}
+
+/// Where the workspace keeps mesh files placed but not yet saved.
+pub(crate) fn mesh_store_dir(workspace: &Path) -> PathBuf {
+    workspace.join("cache").join("assets")
+}
+
+/// Point the glTF loads at the workspace's store of mesh files.
+fn init_mesh_store(workspace: Res<GenWorkspace>, mut pending: ResMut<PendingGltfLoads>) {
+    pending.set_store(mesh_store_dir(&workspace.path));
 }
 
 /// Deferred world setup — applied after a world's glTF scene finishes spawning.
@@ -514,6 +610,7 @@ pub fn setup_gen_app(
         .add_systems(
             Startup,
             (
+                init_mesh_store.before(load_initial_scene),
                 setup_default_scene,
                 load_initial_scene,
                 audio::init_audio_engine,
@@ -1744,7 +1841,7 @@ fn process_gen_commands(
                         [srgba.red, srgba.green, srgba.blue, srgba.alpha]
                     }),
                 };
-                super::world::handle_save_world(
+                let saved = super::world::handle_save_world(
                     cmd,
                     &params.workspace,
                     &params.registry,
@@ -1774,7 +1871,12 @@ fn process_gen_commands(
                     &params.authored,
                     &params.creation_library,
                     &params.save_marks,
-                )
+                );
+                // Its mesh files are found there from now on.
+                if let GenResponse::WorldSaved { path, .. } = &saved {
+                    params.pending_gltf.add_world(Path::new(path));
+                }
+                saved
             }
             GenCommand::ExportWorld { format } => handle_export_world(
                 format.as_deref(),
@@ -1851,6 +1953,11 @@ fn process_gen_commands(
                                 ..Default::default()
                             };
                         }
+                        // Its mesh files are found there from now on, by
+                        // an undo or a session as well as by this load.
+                        params
+                            .pending_gltf
+                            .add_world(Path::new(&world_load.world_path));
                         // Its sound files, like its song, are in its
                         // `assets/` folder.
                         params.audio_engine.set_assets_dir(Some(
@@ -5125,7 +5232,7 @@ fn process_pending_gltf_loads(
     mut pending: ResMut<PendingGltfLoads>,
     mut commands: Commands,
     mut registry: ResMut<NameRegistry>,
-    placeholders: Query<(), With<GenEntity>>,
+    placeholders: Query<Has<GltfSource>, With<GenEntity>>,
 ) {
     let mut completed = Vec::new();
 
@@ -5147,15 +5254,19 @@ fn process_pending_gltf_loads(
         let _segment = load.segment;
         let scene = (
             WorldAssetRoot(load.handle.clone()),
-            GltfSource {
-                path: load.path.clone(),
-            },
+            GltfSource::new(load.path.clone()),
         );
         match load.target {
             // A world load: fill the placeholder, already registered under
             // its name and id.
             Some(target) if placeholders.contains(target) => {
-                commands.entity(target).insert(scene);
+                // A world entity has its source, the record's, from its
+                // spawn: only the scene goes in.
+                if placeholders.get(target).unwrap_or(false) {
+                    commands.entity(target).insert(scene.0);
+                } else {
+                    commands.entity(target).insert(scene);
+                }
             }
             // Its placeholder is gone — the scene was cleared or the world
             // rebuilt while the asset loaded. Nothing to put it in.
@@ -7270,27 +7381,29 @@ pub(crate) fn spawn_world_entities(
                     name
                 );
             }
-            let mesh_path = resolve_mesh_asset_path(world_dir, &mesh_ref.path);
+            let mesh_path = pending_gltf.resolve(world_dir, &mesh_ref.path);
 
             // The entity itself, with everything the manifest gives it; the
             // glTF scene is filled into it once the asset server has it, so
             // it keeps its transform, id and components. (It used to land on
             // a fresh root at the origin, unscaled, with this left empty.)
+            // Its source is there from the start, so a snapshot or a save
+            // before the file loads keeps the mesh.
             let placeholder = commands
                 .spawn((
                     transform,
+                    Visibility::default(),
                     Name::new(name.clone()),
                     GenEntity {
                         entity_type: GenEntityType::Mesh,
                         world_id,
                     },
+                    GltfSource::of(mesh_ref),
                 ))
                 .id();
             let p = mesh_path.as_path();
             if p.exists()
-                && mesh_ref.sha256.is_some()
-                && let Some(digest) = super::extras::file_sha256(p)
-                && !mesh_ref.matches_digest(&digest)
+                && let Some(digest) = pending_gltf.digest_differs(p, mesh_ref)
             {
                 tracing::warn!(
                     "Mesh asset '{}' for entity '{}' is not the file the world was made with \
@@ -7719,7 +7832,7 @@ pub(crate) fn snapshot_entity(
 
     // Mesh asset (imported glTF)
     if let Ok(gltf_src) = sq.gltf_sources.get(entity) {
-        we.mesh_asset = Some(wt::MeshAssetRef::new(gltf_src.path.clone()));
+        we.mesh_asset = Some(gltf_src.mesh_asset());
     }
 
     // Light
@@ -9507,7 +9620,7 @@ mod tests {
         .init_resource::<ReferenceBoard>()
         .init_resource::<crate::gen3d::extras::CreationLibrary>()
         .init_resource::<localgpt_world_bevy::modulation::Soundtrack>()
-        .add_systems(Startup, audio::init_audio_engine)
+        .add_systems(Startup, (init_mesh_store, audio::init_audio_engine))
         .add_systems(Update, process_gen_commands);
         app.update(); // Startup: the audio engine, if any.
         (
@@ -9855,7 +9968,7 @@ mod tests {
                                 entity_type: GenEntityType::Mesh,
                                 world_id: id,
                             },
-                            GltfSource { path: rock.clone() },
+                            GltfSource::new(rock.clone()),
                         ))
                         .id();
                     registry.insert_with_id("rock".into(), entity, id);
@@ -14388,9 +14501,7 @@ mod tests {
             .spawn((
                 Name::new("ship"),
                 Transform::default(),
-                GltfSource {
-                    path: "ship.glb".into(),
-                },
+                GltfSource::new("ship.glb"),
             ))
             .id();
         world
@@ -14420,9 +14531,7 @@ mod tests {
             .spawn((
                 Name::new("harbour"),
                 Transform::default(),
-                GltfSource {
-                    path: "harbour.glb".into(),
-                },
+                GltfSource::new("harbour.glb"),
                 GenEntity {
                     entity_type: GenEntityType::Mesh,
                     world_id: root_id,
@@ -14882,5 +14991,298 @@ mod tests {
         let we = record_named(&app, &region);
         assert_eq!(we.transform.position, [10.0, 5.0, 0.0]);
         assert!(matches!(we.shape, Some(wt::Shape::Cuboid { .. })));
+    }
+
+    // A hash-named mesh file resolves through the workspace's store.
+
+    /// A file in the workspace's store, named by its digest: its name and
+    /// path.
+    fn stored_file(app: &App, bytes: &[u8]) -> (String, PathBuf) {
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let store = workspace.join("cache").join("assets");
+        std::fs::create_dir_all(&store).unwrap();
+        let digest = super::super::mesh_file::sha256_hex(bytes);
+        let name = super::super::mesh_file::stored_name(&digest);
+        std::fs::write(store.join(&name), bytes).unwrap();
+        (
+            name,
+            store.join(super::super::mesh_file::stored_name(&digest)),
+        )
+    }
+
+    /// A world folder holding one entity, `ground`, drawn by the mesh file
+    /// `name`, recoloured; the file itself is not in the folder.
+    fn world_naming(case: &str, name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gen-store-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ground = wt::WorldEntity::new(50, "ground");
+        ground.transform.position = [1.0, 0.0, 2.0];
+        ground.mesh_asset = Some(wt::MeshAssetRef {
+            path: name.to_string(),
+            node: None,
+            sha256: super::super::mesh_file::digest_of(name).map(str::to_string),
+            node_overrides: vec![wt::NodeOverride {
+                node: "mesh".into(),
+                visible: None,
+                color: Some([1.0, 0.0, 0.0, 1.0]),
+            }],
+        });
+        let mut manifest = wt::WorldManifest::new(case);
+        manifest.entities = vec![ground];
+        manifest.next_entity_id = 51;
+        let text =
+            ron::ser::to_string_pretty(&manifest, ron::ser::PrettyConfig::default()).unwrap();
+        std::fs::write(dir.join("world.ron"), text).unwrap();
+        dir
+    }
+
+    /// The files the queued glTF loads read, by the entity each fills.
+    fn queued_loads(app: &App) -> Vec<(Option<Entity>, String)> {
+        app.world()
+            .resource::<PendingGltfLoads>()
+            .queue
+            .iter()
+            .map(|l| {
+                let path = l
+                    .handle
+                    .path()
+                    .map(|p| p.path().to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (l.target, path)
+            })
+            .collect()
+    }
+
+    /// Whether a queued load fills `target` from the file at `file`.
+    fn loads_from(app: &App, target: Entity, file: &Path) -> bool {
+        let want = file.to_string_lossy().trim_start_matches('/').to_string();
+        queued_loads(app)
+            .iter()
+            .any(|(t, p)| *t == Some(target) && p.trim_start_matches('/') == want)
+    }
+
+    /// A world that names a stored file draws it from the store; so do an
+    /// undo of its deletion and a move's undo, which pass no world folder;
+    /// and its record keeps the file's digest and recolour throughout.
+    #[test]
+    fn a_hash_named_mesh_resolves_through_the_store() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("store-resolve");
+        let (name, file) = stored_file(&app, b"a stored mesh file");
+        let world = world_naming("resolve", &name);
+        let resp = link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        assert!(matches!(resp, GenResponse::WorldLoaded { .. }), "{resp:?}");
+        let e = live_named(&app, "ground").unwrap();
+        frame_chk!(
+            v,
+            loads_from(&app, e, &file),
+            "the load: {:?}",
+            queued_loads(&app)
+        );
+        let gltf = app.world().get::<GltfSource>(e);
+        frame_chk!(
+            v,
+            gltf.is_some_and(|g| g.path == name && g.sha256.is_some()),
+            "no source at spawn: {gltf:?}"
+        );
+        frame_chk!(
+            v,
+            app.world().get::<Visibility>(e).is_some(),
+            "no visibility at spawn"
+        );
+
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity {
+                name: "ground".into(),
+            },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let e = live_named(&app, "ground").unwrap();
+        frame_chk!(
+            v,
+            loads_from(&app, e, &file),
+            "the undo's load: {:?}",
+            queued_loads(&app)
+        );
+
+        // A move before the file has loaded keeps the mesh in the record.
+        let modify: ModifyEntityCmd = serde_json::from_value(serde_json::json!({
+            "name": "ground", "position": [4.0, 0.0, 4.0],
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::ModifyEntity(modify));
+        app.update();
+        let mesh = record_named(&app, "ground").mesh_asset;
+        frame_chk!(
+            v,
+            mesh.as_ref().is_some_and(|m| m.path == name
+                && m.sha256.as_deref() == super::super::mesh_file::digest_of(&name)
+                && m.node_overrides.len() == 1),
+            "after the move: {mesh:?}"
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let e = live_named(&app, "ground").unwrap();
+        let mesh = record_named(&app, "ground").mesh_asset;
+        frame_chk!(
+            v,
+            mesh.is_some_and(|m| m.path == name && m.node_overrides.len() == 1),
+            "after the move's undo"
+        );
+        frame_chk!(
+            v,
+            loads_from(&app, e, &file),
+            "the move's undo: {:?}",
+            queued_loads(&app)
+        );
+        frame_done(v);
+    }
+
+    /// A readable name is not looked for in the store.
+    #[test]
+    fn a_readable_mesh_name_is_not_looked_for_in_the_store() {
+        let (mut app, mut link) = lone_boat("store-readable");
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let store = workspace.join("cache").join("assets");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("rock.glb"), b"rock").unwrap();
+        let world = world_naming("readable", "rock.glb");
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        assert!(queued_loads(&app).is_empty(), "{:?}", queued_loads(&app));
+    }
+
+    /// A store copy whose bytes are not what its name promises loses to a
+    /// good copy in a world's `assets/`, and a world copy that is wrong
+    /// loses to a good store copy.
+    #[test]
+    fn a_wrong_copy_loses_to_a_right_one() {
+        let (mut app, mut link) = lone_boat("store-corrupt");
+        let good = b"the mesh file's own bytes";
+        let (name, file) = stored_file(&app, good);
+        std::fs::write(&file, b"truncated").unwrap();
+        let world = world_naming("corrupt", &name);
+        std::fs::create_dir_all(world.join("assets")).unwrap();
+        let world_copy = world.join("assets").join(&name);
+        std::fs::write(&world_copy, good).unwrap();
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        // An undo of a deletion passes no world folder: the store is first.
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity {
+                name: "ground".into(),
+            },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        let e = live_named(&app, "ground").unwrap();
+        assert!(
+            loads_from(&app, e, &world_copy),
+            "the bad store copy was chosen: {:?}",
+            queued_loads(&app)
+        );
+        // The other way round: a good store copy beats a bad world copy.
+        std::fs::write(&file, good).unwrap();
+        std::fs::write(&world_copy, b"truncated").unwrap();
+        let pending = app.world().resource::<PendingGltfLoads>();
+        assert_eq!(pending.resolve(Some(&world), &name), file);
+    }
+
+    /// The web projection snapshots without records: the source alone
+    /// gives the mesh's digest and recolour.
+    #[test]
+    fn a_snapshot_without_a_record_keeps_the_mesh_digest_and_recolour() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, _link) = lone_boat("store-snapshot");
+        let digest = super::super::mesh_file::sha256_hex(b"x");
+        let overrides = vec![wt::NodeOverride {
+            node: "mesh".into(),
+            visible: Some(false),
+            color: None,
+        }];
+        let world = app.world_mut();
+        let id = world.resource_mut::<NextEntityId>().alloc();
+        let e = world
+            .spawn((
+                Name::new("hill"),
+                Transform::default(),
+                GltfSource {
+                    path: super::super::mesh_file::stored_name(&digest),
+                    sha256: Some(digest.clone()),
+                    node_overrides: overrides.clone(),
+                },
+                GenEntity {
+                    entity_type: GenEntityType::Mesh,
+                    world_id: id,
+                },
+            ))
+            .id();
+        world
+            .resource_mut::<NameRegistry>()
+            .insert_with_id("hill".into(), e, id);
+        type Scene<'w, 's> = (
+            Query<'w, 's, &'static Transform>,
+            Query<'w, 's, &'static ParametricShape>,
+            Query<'w, 's, &'static MeshMaterial3d<StandardMaterial>>,
+            Res<'w, Assets<StandardMaterial>>,
+            Query<'w, 's, &'static Visibility>,
+            Query<'w, 's, &'static DirectionalLight>,
+            Query<'w, 's, &'static PointLight>,
+            Query<'w, 's, &'static SpotLight>,
+            Query<'w, 's, &'static behaviors::EntityBehaviors>,
+            Query<'w, 's, &'static audio::AudioEmitter>,
+            Query<'w, 's, &'static ChildOf>,
+            Query<'w, 's, &'static GltfSource>,
+            Res<'w, NameRegistry>,
+        );
+        let we = app
+            .world_mut()
+            .run_system_once(move |scene: Scene| {
+                let (tr, ps, mh, mats, vis, dl, pl, sl, bq, ae, pq, gs, reg) = &scene;
+                let sq = SnapshotQueries {
+                    transforms: tr,
+                    parametric_shapes: ps,
+                    material_handles: mh,
+                    materials: mats,
+                    visibility_query: vis,
+                    directional_lights: dl,
+                    point_lights: pl,
+                    spot_lights: sl,
+                    behaviors_query: bq.as_readonly(),
+                    audio_emitters: ae,
+                    parent_query: pq,
+                    gltf_sources: gs,
+                    material_textures: None,
+                    authored: None,
+                    npc_behaviors: None,
+                    registry: reg,
+                };
+                snapshot_entity("hill", e, id, &sq)
+            })
+            .unwrap();
+        let mesh = we.mesh_asset.unwrap();
+        assert_eq!(mesh.sha256, Some(digest));
+        assert_eq!(mesh.node_overrides, overrides);
     }
 }
