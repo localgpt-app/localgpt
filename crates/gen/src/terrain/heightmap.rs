@@ -32,13 +32,18 @@ pub enum TerrainMaterial {
     Custom,
 }
 
+/// The most cells per side a terrain is placed with (513 vertices): its
+/// mesh file is then about 15 MB. A larger resolution is placed at this
+/// one, and 0 at 1.
+pub const MAX_RESOLUTION: u32 = 512;
+
 /// Parameters for terrain generation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerrainParams {
     /// Size of the terrain in meters (X, Z).
     #[serde(default = "default_size")]
     pub size: Vec2,
-    /// Vertices per side.
+    /// Cells per side (one more vertex per side).
     #[serde(default = "default_resolution")]
     pub resolution: u32,
     /// Maximum height in meters.
@@ -117,7 +122,7 @@ impl TerrainParams {
 pub struct Terrain {
     /// Size of the terrain.
     pub size: Vec2,
-    /// Resolution (vertices per side).
+    /// Resolution (cells per side; one more vertex per side).
     pub resolution: u32,
     /// Height scale.
     pub height_scale: f32,

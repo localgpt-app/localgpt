@@ -122,7 +122,7 @@ Every tool below is Gen's, except the audio models' at the end; the names are wh
 | `gen_spawn_batch` | Spawn multiple primitives in a single call | `entities` (array) | `expected_revision` |
 | `gen_modify_batch` | Modify multiple entities in a single call | `entities` (array) | `expected_revision` |
 | `gen_delete_batch` | Delete multiple entities in a single call | `names` (array) | `expected_revision` |
-| `gen_spawn_mesh` | Create custom geometry from raw vertex data | `name`, `vertices`, `indices` | `normals`, `uvs`, `color`, `metallic`, `roughness`, `position`, `rotation_degrees`, `scale`, `parent`, `emissive`, `alpha_mode`, `unlit`, `double_sided`, `reflectance` |
+| `gen_spawn_mesh` | Create custom geometry from raw vertex data, stored as a mesh file | `name`, `vertices`, `indices` | `normals`, `uvs`, `color`, `metallic`, `roughness`, `position`, `rotation_degrees`, `scale`, `parent`, `emissive`, `alpha_mode`, `unlit`, `double_sided`, `reflectance` |
 | `gen_load_gltf` | Load a glTF/GLB file into the scene | `path` | `segment` (split into editable parts) |
 | `gen_define_creation` | Make a reusable creation (a tree, a lamp post, a house) from entities you built | `name`, `entities` | `category`, `replace`, `instance_name` |
 | `gen_spawn_instance` | Place a copy of a creation made with `gen_define_creation` | `creation`, `name` | `position`, `rotation_degrees`, `scale`, `overrides` |
@@ -193,10 +193,10 @@ Every tool below is Gen's, except the audio models' at the end; the names are wh
 
 | Tool | Description | Required Params | Optional Params |
 |------|-------------|-----------------|-----------------|
-| `gen_add_terrain` | Generate procedural terrain from noise with collision mesh | -- | `size`, `resolution`, `height_scale`, `noise_type`, `noise_octaves`, `noise_frequency`, `seed`, `material`, `position` |
-| `gen_add_water` | Create a transparent water plane whose waves are two bob behaviors | -- | `height`, `size`, `color`, `opacity`, `wave_speed`, `wave_height`, `position` |
-| `gen_add_path` | Create walkable path between waypoints | `points` | `width`, `material`, `curved`, `raised`, `border` |
-| `gen_add_foliage` | Scatter vegetation via Poisson disk sampling (trees, bushes, grass, flowers, rocks) | `foliage_type` | `center`, `radius`, `density`, `scale_range`, `seed`, `avoid_paths`, `avoid_water`, `max_slope` |
+| `gen_add_terrain` | Generate procedural terrain from noise with collision mesh; heights are a mesh file (a flat one over 400 m a side too), resolution 1 to 512 cells per side | -- | `size`, `resolution`, `height_scale`, `noise_type`, `noise_octaves`, `noise_frequency`, `seed`, `material`, `position` |
+| `gen_add_water` | Create a transparent water plane whose waves are two bob behaviors; over 400 m a side, a mesh file | -- | `height`, `size`, `color`, `opacity`, `wave_speed`, `wave_height`, `position` |
+| `gen_add_path` | Create walkable path between waypoints, stored as a mesh file | `points` | `width`, `material`, `curved`, `raised`, `border` |
+| `gen_add_foliage` | Scatter vegetation via Poisson disk sampling (trees, bushes, grass, flowers, rocks), one mesh file per patch | `foliage_type` | `center`, `radius`, `density`, `scale_range`, `seed`, `avoid_paths`, `avoid_water`, `max_slope` |
 | `gen_set_sky` | Configure sky, sun direction, ambient light, and fog | -- | `preset`, `sun_altitude`, `sun_azimuth`, `sun_intensity`, `ambient_color`, `ambient_intensity`, `fog_enabled`, `fog_color`, `fog_start`, `fog_end` |
 | `gen_query_terrain_height` | Query terrain Y height at (x, z) coordinates | -- | `x`, `z`, `points` (several at once) |
 
@@ -225,12 +225,12 @@ Every tool below is Gen's, except the audio models' at the end; the names are wh
 | Tool | Description | Required Params | Optional Params |
 |------|-------------|-----------------|-----------------|
 | `gen_plan_layout` | Generate a world layout plan (BlockoutSpec) from text description | `prompt` | `size`, `seed` |
-| `gen_apply_blockout` | Generate 3D blockout scene from a BlockoutSpec | `spec` | `show_debug_volumes`, `generate_terrain`, `generate_paths` |
+| `gen_apply_blockout` | Generate 3D blockout scene from a BlockoutSpec; a box or flat terrain over 400 m a side is a mesh file | `spec` | `show_debug_volumes`, `generate_terrain`, `generate_paths` |
 | `gen_populate_region` | Fill a blockout region with 3D content | `region_id` | `style_hint`, `replace_existing` |
 | `gen_set_tier` | Set entity placement tier (hero, medium, decorative) | `entity`, `tier` | -- |
 | `gen_set_role` | Set entity semantic role (ground, structure, prop, vegetation, etc.) | `entity`, `role` | -- |
 | `gen_bulk_modify` | Modify all entities matching a role (scale, recolor, remove, hide, show) | `role`, `action` | `region_id` |
-| `gen_modify_blockout` | Add, remove, resize, or move blockout regions | `action` | `auto_regenerate` |
+| `gen_modify_blockout` | Add, remove, resize, or move blockout regions; a region box over 400 m a side is a mesh file | `action` | `auto_regenerate` |
 | `gen_evaluate_scene` | Capture a screenshot and scene metadata for quality evaluation; the agent's own vision judges it | -- | `focus_entity`, `reference_prompt` |
 | `gen_auto_refine` | Iteratively evaluate and refine the scene | -- | `max_iterations`, `target_score`, `reference_prompt` |
 | `gen_build_navmesh` | Generate navigation mesh from scene geometry | -- | `agent_radius`, `agent_height`, `max_slope`, `step_height`, `cell_size` |
