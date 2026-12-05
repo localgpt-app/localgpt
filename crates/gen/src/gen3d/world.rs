@@ -391,7 +391,7 @@ pub fn handle_save_world(
 
         // Mesh asset (imported glTF source path; localized below)
         if let Ok(gltf_src) = gltf_sources.get(bevy_entity) {
-            we.mesh_asset = Some(wt::MeshAssetRef::new(gltf_src.path.clone()));
+            we.mesh_asset = Some(gltf_src.mesh_asset());
         }
 
         // Material

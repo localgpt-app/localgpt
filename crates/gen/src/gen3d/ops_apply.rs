@@ -446,7 +446,12 @@ impl OpsApplier<'_, '_> {
                 super::registry::GltfSource,
             )>();
             if let Some(mesh) = mesh {
-                let path = super::plugin::resolve_mesh_asset_path(None, &mesh.path);
+                // The new source at once, so a snapshot before the file
+                // loads keeps it.
+                self.commands
+                    .entity(bevy_entity)
+                    .insert(super::registry::GltfSource::of(mesh));
+                let path = self.pending_gltf.resolve(None, &mesh.path);
                 if path.exists() {
                     let asset_path = path.to_string_lossy().trim_start_matches('/').to_string();
                     let handle = self
