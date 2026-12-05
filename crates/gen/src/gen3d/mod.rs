@@ -21,6 +21,7 @@ pub mod gltf_export;
 pub mod headless;
 pub mod live;
 pub mod mcp_relay;
+pub mod mesh_file;
 pub mod offscreen;
 pub mod ops_apply;
 pub mod pending_writes;
