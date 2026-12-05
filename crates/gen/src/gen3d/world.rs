@@ -224,6 +224,7 @@ fn carry_mesh_file(
         return Err("no folder this session knows holds it".into());
     }
     let from = if from.is_file() { from } else { to.clone() };
+    pending_gltf.used(&from);
     super::mesh_file::copy_verified(&from, &to, digest).map_err(|e| e.to_string())
 }
 
