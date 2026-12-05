@@ -2631,15 +2631,14 @@ fn process_gen_commands(
                     transform,
                     None,
                 );
-                let _ = channel_res
-                    .channels
-                    .resp_tx
-                    .send(GenResponse::FoliageSpawned {
-                        name,
-                        entity_id: wid.0,
-                        instances: count,
-                    });
-                continue;
+                // A history entry like any spawn's: its undo removes the
+                // patch and the instances under it. The record holds no
+                // instances, so a redo brings back the group alone.
+                GenResponse::FoliageSpawned {
+                    name,
+                    entity_id: wid.0,
+                    instances: count,
+                }
             }
             GenCommand::SetSky(p) => {
                 let config = crate::terrain::SkyConfig::from_preset(p.preset).with_overrides(&p);
@@ -4842,7 +4841,7 @@ fn process_gen_commands(
 
         // Mark entities dirty and record undo history.
         match &response {
-            GenResponse::Spawned { name, .. } => {
+            GenResponse::Spawned { name, .. } | GenResponse::FoliageSpawned { name, .. } => {
                 if let Some(bevy_ent) = params.registry.get_entity(name)
                     && let Some(id) = params.registry.get_id(bevy_ent)
                 {
@@ -13881,7 +13880,7 @@ mod tests {
             }
             other => v.push(format!("save: {other:?}")),
         }
-        let undoable: Vec<_> = names.iter().filter(|(k, _)| *k != "foliage").collect();
+        let undoable: Vec<_> = names.iter().collect();
         for _ in &undoable {
             step(&mut app, &mut link, GenCommand::Undo);
         }
@@ -14098,5 +14097,72 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The entities with a mesh: the boat and what a foliage patch
+    /// scattered.
+    fn meshes_drawn(app: &mut App) -> usize {
+        let world = app.world_mut();
+        world.query::<&Mesh3d>().iter(world).count()
+    }
+
+    /// An undo straight after `gen_add_foliage` removes the patch and its
+    /// instances and leaves the edit before it alone; the redo brings the
+    /// group back, empty, since its record holds no instances.
+    #[test]
+    fn foliage_is_undone_by_the_undo_after_it() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("foliage-undo");
+        let r = step(&mut app, &mut link, place("foliage", 10.0));
+        let (name, instances) = match &r {
+            GenResponse::FoliageSpawned {
+                name, instances, ..
+            } => (name.clone(), *instances),
+            other => panic!("{other:?}"),
+        };
+        frame_chk!(v, instances > 0, "no instances: {r:?}");
+        frame_chk!(
+            v,
+            meshes_drawn(&mut app) == 1 + instances,
+            "before the undo"
+        );
+        match link.send(&mut app, GenCommand::Undo) {
+            GenResponse::Undone { description } => frame_chk!(
+                v,
+                description == format!("deleted '{name}'"),
+                "the undo: {description}"
+            ),
+            other => v.push(format!("the undo: {other:?}")),
+        }
+        app.update();
+        frame_chk!(
+            v,
+            live_named(&app, &name).is_none(),
+            "'{name}' left by its undo"
+        );
+        frame_chk!(v, live_named(&app, "boat").is_some(), "the boat went");
+        let left = meshes_drawn(&mut app);
+        frame_chk!(
+            v,
+            left == 1,
+            "{left} meshes after the undo, want the boat's"
+        );
+        match link.send(&mut app, GenCommand::Redo) {
+            GenResponse::Redone { description } => frame_chk!(
+                v,
+                description == format!("re-spawned '{name}'"),
+                "the redo: {description}"
+            ),
+            other => v.push(format!("the redo: {other:?}")),
+        }
+        app.update();
+        frame_chk!(v, live_named(&app, &name).is_some(), "'{name}' not redone");
+        let left = meshes_drawn(&mut app);
+        frame_chk!(
+            v,
+            left == 1,
+            "{left} meshes after the redo, want the boat's"
+        );
+        frame_done(v);
     }
 }

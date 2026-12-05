@@ -400,7 +400,7 @@ impl Tool for GenAddFoliageTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_add_foliage".to_string(),
-            description: "Scatter vegetation (trees, bushes, grass, flowers, rocks) across terrain using Poisson disk sampling.".to_string(),
+            description: "Scatter vegetation (trees, bushes, grass, flowers, rocks) across terrain using Poisson disk sampling. gen_undo removes the patch and its instances; gen_redo brings the group back without its instances, for now.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
