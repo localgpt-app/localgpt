@@ -118,8 +118,8 @@ pub(crate) fn dropped_notes(dropped: &[Dropped]) -> Vec<String> {
 
 /// Spawn under `root` what `drawn` draws, as the file's scene has it: a
 /// child named `mesh` at the root's origin that draws the mesh, or whose
-/// children each draw it at their translation.
-pub(crate) fn spawn_drawn(commands: &mut Commands, root: Entity, drawn: &Drawn) {
+/// children each draw it at their translation. Returns the `mesh` node.
+pub(crate) fn spawn_drawn(commands: &mut Commands, root: Entity, drawn: &Drawn) -> Entity {
     let node = commands
         .spawn((
             Name::new(mesh_file::NODE),
@@ -147,4 +147,5 @@ pub(crate) fn spawn_drawn(commands: &mut Commands, root: Entity, drawn: &Drawn) 
             }
         }
     }
+    node
 }

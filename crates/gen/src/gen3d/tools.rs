@@ -459,7 +459,7 @@ impl Tool for GenModifyEntityTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_modify_entity".into(),
-            description: "Modify properties of an existing entity. Only specified fields are changed; others remain unchanged.".into(),
+            description: "Modify properties of an existing entity. Only specified fields are changed; others remain unchanged. On an entity drawn by a mesh file (a terrain, path, foliage patch, raw mesh or import), a colour alone recolours the file's nodes, and is refused when they have no names; any other material field writes a new mesh file with only those fields changed (its textures and the rest of its material kept), which undo takes back, and the answer names what the file keeps otherwise of the fields it sets (alpha mode add or multiply as blend, a reflectance above 0.5 as 0.5, a value outside 0 to 1 at the nearest end); on a file with more than one material, one that reads an image or buffer from beside itself, or a text .gltf (only a binary glTF can be rewritten), only the colour can change.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -562,6 +562,11 @@ impl Tool for GenModifyEntityTool {
 
         match self.bridge.send(GenCommand::ModifyEntity(cmd)).await? {
             GenResponse::Modified { name } => Ok(format!("Modified '{}'", name)),
+            GenResponse::MeshModified { name, notes } => Ok(format!(
+                "Modified '{}'; its new mesh file keeps some of it otherwise: {}",
+                name,
+                notes.join("; ")
+            )),
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             other => Err(anyhow::anyhow!("Unexpected response: {:?}", other)),
         }
@@ -802,7 +807,7 @@ impl Tool for GenModifyBatchTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_modify_batch".into(),
-            description: "Modify multiple entities in a single call. All-or-nothing: if any entity is missing or listed twice, nothing is modified.".into(),
+            description: "Modify multiple entities in a single call. All-or-nothing: if any entity is missing or listed twice, or a mesh file's material edit would be refused (as gen_modify_entity refuses it), nothing is modified. Only a new mesh file that cannot be written fails its own item alone.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
