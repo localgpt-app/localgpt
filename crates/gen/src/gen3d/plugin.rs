@@ -2092,9 +2092,13 @@ fn process_gen_commands(
                 }
             }
             GenCommand::SetSpawnPoint(p) => {
-                let name = p.name.clone().unwrap_or_else(|| "SpawnPoint".to_string());
-                let wid = params.next_entity_id.alloc();
-                let entity = crate::character::spawn_spawn_point(&mut commands, &p);
+                // Unnamed, its kind and id name it, as the placing tools'
+                // do: nothing finds a spawn point by its name.
+                let (wid, name) = match &p.name {
+                    Some(name) => (params.next_entity_id.alloc(), name.clone()),
+                    None => placed_id("SpawnPoint", &params.registry, &mut params.next_entity_id),
+                };
+                let entity = crate::character::spawn_spawn_point(&mut commands, &p, &name);
                 register_spawned(
                     &mut params.registry,
                     &mut pending,
@@ -2231,8 +2235,21 @@ fn process_gen_commands(
                 continue;
             }
             GenCommand::AddTeleporter(p) => {
-                let name = p.label.clone().unwrap_or_else(|| "Teleporter".to_string());
-                let wid = params.next_entity_id.alloc();
+                // A label the caller gives is its name, refused when taken
+                // as `gen_spawn_primitive` refuses one; without one, the id
+                // names it.
+                if let Some(label) = &p.label
+                    && params.registry.contains_name(label)
+                {
+                    let _ = channel_res.channels.resp_tx.send(GenResponse::Error {
+                        message: format!("Entity '{label}' already exists"),
+                    });
+                    continue;
+                }
+                let (wid, name) = match &p.label {
+                    Some(label) => (params.next_entity_id.alloc(), label.clone()),
+                    None => placed_id("Teleporter", &params.registry, &mut params.next_entity_id),
+                };
                 let position = Vec3::from_array(p.position);
                 let destination = Vec3::from_array(p.destination);
                 let radius = p.size[0].max(p.size[2]) * 0.5;
@@ -2415,8 +2432,8 @@ fn process_gen_commands(
 
             // Tier 12: Terrain & Landscape (P3)
             GenCommand::AddTerrain(p) => {
-                let name = "Terrain".to_string();
-                let wid = params.next_entity_id.alloc();
+                let (wid, name) =
+                    placed_id("Terrain", &params.registry, &mut params.next_entity_id);
                 let mesh = params.meshes.add(crate::terrain::generate_terrain_mesh(&p));
                 let color = match p.material {
                     crate::terrain::TerrainMaterial::Grass => Color::srgb(0.3, 0.6, 0.2),
@@ -2468,8 +2485,7 @@ fn process_gen_commands(
                 }
             }
             GenCommand::AddWater(p) => {
-                let name = "Water".to_string();
-                let wid = params.next_entity_id.alloc();
+                let (wid, name) = placed_id("Water", &params.registry, &mut params.next_entity_id);
                 let mesh = params.meshes.add(crate::terrain::generate_water_mesh(&p));
                 let hex = p.color.trim_start_matches('#');
                 let (r, g, b) = if hex.len() == 6 {
@@ -2522,8 +2538,7 @@ fn process_gen_commands(
                 }
             }
             GenCommand::AddPath(p) => {
-                let name = "Path".to_string();
-                let wid = params.next_entity_id.alloc();
+                let (wid, name) = placed_id("Path", &params.registry, &mut params.next_entity_id);
                 let path_width = p.width;
                 // Mesh is in local space relative to first waypoint
                 let origin = crate::terrain::path_origin(&p);
@@ -2580,8 +2595,8 @@ fn process_gen_commands(
                 });
                 let count = points.len();
                 // Spawn parent group
-                let name = "Foliage".to_string();
-                let wid = params.next_entity_id.alloc();
+                let (wid, name) =
+                    placed_id("Foliage", &params.registry, &mut params.next_entity_id);
                 let transform = Transform::from_translation(p.area.center);
                 let parent_entity = commands
                     .spawn((
@@ -2616,10 +2631,14 @@ fn process_gen_commands(
                     transform,
                     None,
                 );
-                let _ = channel_res.channels.resp_tx.send(GenResponse::Spawned {
-                    name: format!("Foliage ({} instances)", count),
-                    entity_id: wid.0,
-                });
+                let _ = channel_res
+                    .channels
+                    .resp_tx
+                    .send(GenResponse::FoliageSpawned {
+                        name,
+                        entity_id: wid.0,
+                        instances: count,
+                    });
                 continue;
             }
             GenCommand::SetSky(p) => {
@@ -2629,21 +2648,30 @@ fn process_gen_commands(
                 GenResponse::EnvironmentSet
             }
             GenCommand::QueryTerrainHeight { points } => {
-                // Find terrain entity
-                let terrain_entity = params
+                // Every named terrain, the latest (by id) first: each point
+                // samples the latest whose area holds it, else the latest.
+                let mut terrains: Vec<(u64, &crate::terrain::Terrain, &Transform)> = params
                     .registry
                     .all_names()
-                    .find(|(_, e)| params.terrain_q.get(*e).is_ok())
-                    .map(|(_, e)| e);
-
-                if let Some(entity) = terrain_entity
-                    && let Ok((terrain, terrain_transform)) = params.terrain_q.get(entity)
-                {
+                    .filter_map(|(_, e)| {
+                        let (terrain, transform) = params.terrain_q.get(e).ok()?;
+                        Some((params.registry.get_id(e)?.0, terrain, transform))
+                    })
+                    .collect();
+                terrains.sort_by_key(|(id, ..)| std::cmp::Reverse(*id));
+                if !terrains.is_empty() {
                     let heights: Vec<[f32; 3]> = points
                         .iter()
                         .map(|[x, z]| {
-                            let y =
-                                terrain.sample_height(Vec3::new(*x, 0.0, *z), terrain_transform);
+                            let holds =
+                                |(_, t, at): &&(u64, &crate::terrain::Terrain, &Transform)| {
+                                    let half = t.size / 2.0;
+                                    (x - at.translation.x).abs() <= half.x
+                                        && (z - at.translation.z).abs() <= half.y
+                                };
+                            let (_, terrain, transform) =
+                                terrains.iter().find(holds).unwrap_or(&terrains[0]);
+                            let y = terrain.sample_height(Vec3::new(*x, 0.0, *z), transform);
                             [*x, y, *z]
                         })
                         .collect();
@@ -2657,8 +2685,7 @@ fn process_gen_commands(
 
             // Tier 13: In-World Text & UI (P4)
             GenCommand::AddSign(p) => {
-                let name = format!("Sign_{}", p.text.chars().take(10).collect::<String>());
-                let wid = params.next_entity_id.alloc();
+                let (wid, name) = placed_id("Sign", &params.registry, &mut params.next_entity_id);
                 let text_color = crate::ui::parse_sign_color(&p.color).unwrap_or(Color::WHITE);
                 // Scale based on font_size (24 is default → 0.02 scale)
                 let scale = p.font_size / 1200.0;
@@ -2733,16 +2760,22 @@ fn process_gen_commands(
                 }
             }
             GenCommand::AddHud(p) => {
-                let name =
-                    p.id.clone()
-                        .unwrap_or_else(|| format!("HUD_{:?}", p.element_type));
+                // Unnamed, the type and the id name it: nothing finds a HUD
+                // element by its name.
+                let (wid, name) = match &p.id {
+                    Some(id) => (params.next_entity_id.alloc(), id.clone()),
+                    None => placed_id(
+                        &format!("HUD_{:?}", p.element_type),
+                        &params.registry,
+                        &mut params.next_entity_id,
+                    ),
+                };
                 let text_color = crate::ui::parse_sign_color(&p.color).unwrap_or(Color::WHITE);
                 let display_text = if let Some(ref label) = p.label {
                     format!("{}: {}", label, p.initial_value)
                 } else {
                     p.initial_value.clone()
                 };
-                let wid = params.next_entity_id.alloc();
                 let entity = commands
                     .spawn((
                         Name::new(name.clone()),
@@ -2938,8 +2971,13 @@ fn process_gen_commands(
                     });
                     continue;
                 };
-                let name = format!("Joint_{}_{}", p.entity_a, p.entity_b);
-                let wid = params.next_entity_id.alloc();
+                // Its two ends and its id name it, so two joints between
+                // one pair have names of their own.
+                let (wid, name) = placed_id(
+                    &format!("Joint_{}_{}", p.entity_a, p.entity_b),
+                    &params.registry,
+                    &mut params.next_entity_id,
+                );
                 let entity = commands
                     .spawn((
                         Name::new(name.clone()),
@@ -2967,8 +3005,8 @@ fn process_gen_commands(
                 }
             }
             GenCommand::AddForce(p) => {
-                let name = "ForceField".to_string();
-                let wid = params.next_entity_id.alloc();
+                let (wid, name) =
+                    placed_id("ForceField", &params.registry, &mut params.next_entity_id);
                 let transform = Transform::from_translation(p.position);
                 let entity = commands
                     .spawn((
@@ -3008,8 +3046,8 @@ fn process_gen_commands(
                 if let Some(zone_pos) = p.zone_position {
                     // Spawn a gravity zone entity
                     let radius = p.zone_radius.unwrap_or(10.0);
-                    let name = "GravityZone".to_string();
-                    let wid = params.next_entity_id.alloc();
+                    let (wid, name) =
+                        placed_id("GravityZone", &params.registry, &mut params.next_entity_id);
                     let transform = Transform::from_translation(zone_pos);
                     let entity = commands
                         .spawn((
@@ -3153,8 +3191,11 @@ fn process_gen_commands(
                         perceptual_roughness: 0.9,
                         ..default()
                     });
-                    let wid = params.next_entity_id.alloc();
-                    let name = format!("blockout_terrain_{}", wid.0);
+                    let (wid, name) = placed_id(
+                        "blockout_terrain",
+                        &params.registry,
+                        &mut params.next_entity_id,
+                    );
                     let transform = Transform::from_translation(tp.position);
                     let entity = commands
                         .spawn((
@@ -3221,8 +3262,11 @@ fn process_gen_commands(
                             ..default()
                         });
 
-                        let wid = params.next_entity_id.alloc();
-                        let name = format!("blockout_region_{}_{}", region.id, wid.0);
+                        let (wid, name) = placed_id(
+                            &format!("blockout_region_{}", region.id),
+                            &params.registry,
+                            &mut params.next_entity_id,
+                        );
                         let transform = Transform::from_xyz(cx, height / 2.0, cz);
                         let entity = commands
                             .spawn((
@@ -3268,8 +3312,11 @@ fn process_gen_commands(
                                 unlit: true,
                                 ..default()
                             });
-                            let slot_wid = params.next_entity_id.alloc();
-                            let slot_name = format!("blockout_hero_{}_{}", region.id, slot_wid.0);
+                            let (slot_wid, slot_name) = placed_id(
+                                &format!("blockout_hero_{}", region.id),
+                                &params.registry,
+                                &mut params.next_entity_id,
+                            );
                             let transform = Transform::from_xyz(
                                 slot.position[0],
                                 slot.position[1] + slot.size[1] / 2.0,
@@ -3369,10 +3416,10 @@ fn process_gen_commands(
                                 ..default()
                             });
 
-                            let wid = params.next_entity_id.alloc();
-                            let name = format!(
-                                "blockout_path_{}_to_{}_{}",
-                                path_conn.from, path_conn.to, wid.0
+                            let (wid, name) = placed_id(
+                                &format!("blockout_path_{}_to_{}", path_conn.from, path_conn.to),
+                                &params.registry,
+                                &mut params.next_entity_id,
                             );
                             let transform = Transform::from_translation(origin);
                             let entity = commands
@@ -3486,9 +3533,11 @@ fn process_gen_commands(
                                             base_color: foliage_color,
                                             ..default()
                                         });
-                                        let wid = params.next_entity_id.alloc();
-                                        let name =
-                                            format!("blockout_foliage_{}_{}", region_id, wid.0);
+                                        let (wid, name) = placed_id(
+                                            &format!("blockout_foliage_{}", region_id),
+                                            &params.registry,
+                                            &mut params.next_entity_id,
+                                        );
                                         let transform = Transform::from_translation(*pos);
                                         let entity = commands
                                             .spawn((
@@ -3676,8 +3725,11 @@ fn process_gen_commands(
                                     unlit: true,
                                     ..default()
                                 });
-                                let wid = params.next_entity_id.alloc();
-                                let name = format!("blockout_region_{}_{}", region.id, wid.0);
+                                let (wid, name) = placed_id(
+                                    &format!("blockout_region_{}", region.id),
+                                    &params.registry,
+                                    &mut params.next_entity_id,
+                                );
                                 let transform = Transform::from_xyz(cx, height / 2.0, cz);
                                 let entity = commands
                                     .spawn((
@@ -6202,6 +6254,24 @@ impl PendingEdits {
     fn spawned(&mut self, entity: Entity, transform: Transform, parent: Option<Entity>) {
         self.transforms.insert(entity, transform);
         self.parents.insert(entity, parent);
+    }
+}
+
+/// A new id and the name a tool gives what it places when the caller
+/// names nothing: its kind and the id, so two placed entities never share
+/// a name. An id whose name another entity already holds (one a caller
+/// chose in the same form) is passed over, never taken.
+fn placed_id(
+    kind: &str,
+    registry: &NameRegistry,
+    next_id: &mut NextEntityId,
+) -> (wt::EntityId, String) {
+    loop {
+        let id = next_id.alloc();
+        let name = format!("{kind}_{}", id.0);
+        if !registry.contains_name(&name) {
+            return (id, name);
+        }
     }
 }
 
@@ -13679,5 +13749,354 @@ mod tests {
             frame_chk!(v, got == want, "{what}: {got:?}, want {want:?}");
         }
         frame_done(v);
+    }
+
+    // The placing tools: each names what it places by its id.
+
+    /// Every placing tool that names its entity itself.
+    const PLACED_KINDS: [&str; 8] = [
+        "terrain",
+        "water",
+        "path",
+        "foliage",
+        "sign",
+        "teleporter",
+        "force",
+        "gravity",
+    ];
+
+    /// One more of `kind`, placed at `x`.
+    fn place(kind: &str, x: f32) -> GenCommand {
+        use serde_json::json;
+        fn de<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
+            serde_json::from_value(v).unwrap()
+        }
+        match kind {
+            "terrain" => GenCommand::AddTerrain(de(json!({
+                "size": [4.0, 4.0], "resolution": 4, "seed": 3, "position": [x, 0.0, 0.0],
+            }))),
+            "water" => GenCommand::AddWater(de(json!({
+                "size": [4.0, 4.0], "position": [x, 0.0, 0.0],
+            }))),
+            "path" => GenCommand::AddPath(de(json!({
+                "points": [[x, 0.0, 0.0], [x, 0.0, 4.0]],
+            }))),
+            "foliage" => GenCommand::AddFoliage(de(json!({
+                "foliage_type": "rock", "area": {"center": [x, 0.0, 0.0], "radius": 3.0},
+                "density": 0.5, "seed": 7,
+            }))),
+            "sign" => GenCommand::AddSign(de(json!({
+                "position": [x, 1.0, 0.0], "text": "Welcome to the harbour",
+            }))),
+            "teleporter" => GenCommand::AddTeleporter(de(json!({
+                "position": [x, 0.0, 0.0], "destination": [0.0, 0.0, 9.0],
+            }))),
+            "force" => GenCommand::AddForce(de(json!({"position": [x, 0.0, 0.0]}))),
+            "gravity" => GenCommand::SetGravity(de(json!({"zone_position": [x, 0.0, 0.0]}))),
+            other => panic!("no placing tool '{other}'"),
+        }
+    }
+
+    /// The name an answer to a placing tool reports.
+    fn answer_name(r: &GenResponse) -> Option<String> {
+        match r {
+            GenResponse::Spawned { name, .. } | GenResponse::FoliageSpawned { name, .. } => {
+                Some(name.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The live entity `name` resolves to, if any.
+    fn live_named(app: &App, name: &str) -> Option<Entity> {
+        app.world()
+            .resource::<NameRegistry>()
+            .get_entity(name)
+            .filter(|e| app.world().get_entity(*e).is_ok())
+    }
+
+    /// Place two of every kind, and the name each answer reported.
+    fn place_two_of_each(app: &mut App, link: &mut CommandLink) -> Vec<(&'static str, String)> {
+        let mut names = Vec::new();
+        for kind in PLACED_KINDS {
+            for x in [10.0, 20.0] {
+                let r = step(app, link, place(kind, x));
+                let name = answer_name(&r).unwrap_or_else(|| panic!("{kind}: {r:?}"));
+                names.push((kind, name));
+            }
+        }
+        names
+    }
+
+    /// Two of each placed kind have names of their own, both reachable by
+    /// name and both saved, and both come back by an undo and a redo.
+    #[test]
+    fn two_of_each_placed_kind_have_names_of_their_own() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("placed-names");
+        let names = place_two_of_each(&mut app, &mut link);
+        let distinct: std::collections::HashSet<&String> = names.iter().map(|(_, n)| n).collect();
+        frame_chk!(v, distinct.len() == names.len(), "names repeat: {names:?}");
+        let mut entities = std::collections::HashSet::new();
+        for (kind, name) in &names {
+            match live_named(&app, name) {
+                Some(e) => {
+                    entities.insert(e);
+                    let wid = app.world().get::<GenEntity>(e).map(|g| g.world_id.0);
+                    frame_chk!(
+                        v,
+                        wid.is_some_and(|id| name.ends_with(&format!("_{id}"))),
+                        "{kind} '{name}' is not named by its id {wid:?}"
+                    );
+                }
+                None => v.push(format!("{kind} '{name}' is not reachable by name")),
+            }
+        }
+        frame_chk!(
+            v,
+            entities.len() == names.len(),
+            "{} entities",
+            entities.len()
+        );
+        let resp = link.send(
+            &mut app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: "placed_names".into(),
+                description: None,
+                path: None,
+            }),
+        );
+        match resp {
+            GenResponse::WorldSaved { path, .. } => {
+                let text = std::fs::read_to_string(Path::new(&path).join("world.ron")).unwrap();
+                let saved: wt::WorldManifest = ron::from_str(&text).unwrap();
+                for (kind, name) in &names {
+                    let n = saved
+                        .entities
+                        .iter()
+                        .filter(|e| e.name.as_str() == name)
+                        .count();
+                    frame_chk!(v, n == 1, "{kind} '{name}' saved {n} times");
+                }
+            }
+            other => v.push(format!("save: {other:?}")),
+        }
+        let undoable: Vec<_> = names.iter().filter(|(k, _)| *k != "foliage").collect();
+        for _ in &undoable {
+            step(&mut app, &mut link, GenCommand::Undo);
+        }
+        for (kind, name) in &undoable {
+            frame_chk!(
+                v,
+                live_named(&app, name).is_none(),
+                "{kind} '{name}' left by its undo"
+            );
+        }
+        frame_chk!(v, live_named(&app, "boat").is_some(), "the boat went too");
+        for _ in &undoable {
+            step(&mut app, &mut link, GenCommand::Redo);
+        }
+        for (kind, name) in &undoable {
+            frame_chk!(
+                v,
+                live_named(&app, name).is_some(),
+                "{kind} '{name}' not redone"
+            );
+        }
+        frame_done(v);
+    }
+
+    /// A teleporter keeps the label it is given as its name while the name
+    /// is free, and is refused, placing nothing, when it is taken.
+    #[test]
+    fn a_teleporter_keeps_a_free_label_and_refuses_a_taken_one() {
+        let (mut app, mut link) = lone_boat("teleporter-label");
+        let gate = |label: &str| {
+            GenCommand::AddTeleporter(
+                serde_json::from_value(serde_json::json!({
+                    "label": label, "position": [4.0, 0.0, 0.0], "destination": [0.0, 0.0, 9.0],
+                }))
+                .unwrap(),
+            )
+        };
+        let r = step(&mut app, &mut link, gate("gate"));
+        assert_eq!(answer_name(&r).as_deref(), Some("gate"), "{r:?}");
+        for taken in ["gate", "boat"] {
+            match link.send(&mut app, gate(taken)) {
+                GenResponse::Error { message } => {
+                    assert!(message.contains(&format!("'{taken}'")), "{message}")
+                }
+                other => panic!("a second '{taken}': {other:?}"),
+            }
+            app.update();
+            let world = app.world_mut();
+            let held = world
+                .query::<&Name>()
+                .iter(world)
+                .filter(|n| n.as_str() == taken)
+                .count();
+            assert_eq!(held, 1, "'{taken}' held by {held} entities");
+        }
+    }
+
+    /// How many entities, live or not yet despawned, carry `name`.
+    fn named_count(app: &mut App, name: &str) -> usize {
+        let world = app.world_mut();
+        world
+            .query::<&Name>()
+            .iter(world)
+            .filter(|n| n.as_str() == name)
+            .count()
+    }
+
+    /// A placed name is never one another entity holds: a name of the same
+    /// form a caller gave first is passed over, not taken.
+    #[test]
+    fn a_placed_name_passes_over_a_name_already_taken() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("placed-name-taken");
+        app.world_mut()
+            .resource_mut::<NextEntityId>()
+            .ensure_at_least(1000);
+        step(
+            &mut app,
+            &mut link,
+            frame_prim(serde_json::json!({
+                "name": "Path_1001", "shape": "Cuboid", "position": [6.0, 0.0, 0.0],
+            })),
+        );
+        let user = entity_named(&app, "Path_1001");
+        let r = step(&mut app, &mut link, place("path", 10.0));
+        let path = answer_name(&r).unwrap();
+        frame_chk!(
+            v,
+            path != "Path_1001",
+            "the path took the caller's name: {r:?}"
+        );
+        let held = named_count(&mut app, "Path_1001");
+        frame_chk!(v, held == 1, "{held} entities named 'Path_1001'");
+        frame_chk!(
+            v,
+            live_named(&app, "Path_1001") == Some(user),
+            "'Path_1001' is no longer the caller's"
+        );
+        frame_chk!(
+            v,
+            live_named(&app, &path).is_some(),
+            "'{path}' not reachable"
+        );
+        let resp = link.send(
+            &mut app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: "placed_name_taken".into(),
+                description: None,
+                path: None,
+            }),
+        );
+        match resp {
+            GenResponse::WorldSaved { path: dir, .. } => {
+                let text = std::fs::read_to_string(Path::new(&dir).join("world.ron")).unwrap();
+                let saved: wt::WorldManifest = ron::from_str(&text).unwrap();
+                for name in ["Path_1001", path.as_str()] {
+                    let n = saved
+                        .entities
+                        .iter()
+                        .filter(|e| e.name.as_str() == name)
+                        .count();
+                    frame_chk!(v, n == 1, "'{name}' saved {n} times");
+                }
+            }
+            other => v.push(format!("save: {other:?}")),
+        }
+        step(&mut app, &mut link, GenCommand::Undo);
+        frame_chk!(
+            v,
+            live_named(&app, "Path_1001") == Some(user),
+            "the path's undo took the caller's entity off its name"
+        );
+        frame_done(v);
+    }
+
+    /// Two unnamed spawn points, two HUD elements of one type and two
+    /// joints between the same pair have names of their own, and all six
+    /// come back by an undo and a redo.
+    #[test]
+    fn unnamed_spawn_points_huds_and_joints_have_names_of_their_own() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("unnamed-kinds");
+        step(
+            &mut app,
+            &mut link,
+            frame_prim(serde_json::json!({
+                "name": "dock", "shape": "Cuboid", "position": [6.0, 0.0, 0.0],
+            })),
+        );
+        let mut names = Vec::new();
+        for x in [1.0, 5.0] {
+            let spawn: crate::character::SpawnPointParams =
+                serde_json::from_value(serde_json::json!({"position": [x, 0.0, 0.0]})).unwrap();
+            let hud: crate::ui::HudParams =
+                serde_json::from_value(serde_json::json!({"element_type": "score"})).unwrap();
+            let joint: crate::physics::JointParams =
+                serde_json::from_value(serde_json::json!({"entity_a": "boat", "entity_b": "dock"}))
+                    .unwrap();
+            for cmd in [
+                GenCommand::SetSpawnPoint(spawn),
+                GenCommand::AddHud(hud),
+                GenCommand::AddJoint(joint),
+            ] {
+                let r = step(&mut app, &mut link, cmd);
+                names.push(answer_name(&r).unwrap_or_else(|| panic!("{r:?}")));
+            }
+        }
+        for name in &names {
+            let n = named_count(&mut app, name);
+            frame_chk!(v, n == 1, "{n} entities named '{name}': {names:?}");
+        }
+        for _ in &names {
+            step(&mut app, &mut link, GenCommand::Undo);
+        }
+        for _ in &names {
+            step(&mut app, &mut link, GenCommand::Redo);
+        }
+        for name in &names {
+            let n = named_count(&mut app, name);
+            frame_chk!(
+                v,
+                n == 1 && live_named(&app, name).is_some(),
+                "after the undo and redo, {n} entities named '{name}'"
+            );
+        }
+        frame_done(v);
+    }
+
+    /// With two terrains, the height query samples the one under each
+    /// point, and the latest where none is.
+    #[test]
+    fn the_terrain_height_query_samples_the_terrain_under_the_point() {
+        let (mut app, mut link) = lone_boat("two-terrains");
+        for (x, y) in [(0.0, 1.0), (100.0, 5.0)] {
+            let terrain = GenCommand::AddTerrain(
+                serde_json::from_value(serde_json::json!({
+                    "size": [10.0, 10.0], "resolution": 2, "noise_type": "flat",
+                    "position": [x, y, 0.0],
+                }))
+                .unwrap(),
+            );
+            step(&mut app, &mut link, terrain);
+        }
+        let r = link.send(
+            &mut app,
+            GenCommand::QueryTerrainHeight {
+                points: vec![[0.0, 0.0], [100.0, 0.0], [-50.0, 0.0]],
+            },
+        );
+        match r {
+            GenResponse::TerrainHeights { heights } => {
+                let ys: Vec<f32> = heights.iter().map(|h| h[1]).collect();
+                assert_eq!(ys, vec![1.0, 5.0, 5.0], "{heights:?}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -506,7 +506,11 @@ impl Tool for GenAddFoliageTool {
         let cmd = GenCommand::AddFoliage(params);
         let response = self.bridge.send(cmd).await?;
         match response {
-            GenResponse::Spawned { name, .. } => Ok(format!("Foliage '{}' created", name)),
+            GenResponse::FoliageSpawned {
+                name, instances, ..
+            } => Ok(format!(
+                "Foliage '{name}' created with {instances} instances"
+            )),
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Foliage scattered successfully".to_string()),
         }
@@ -650,7 +654,7 @@ impl Tool for GenQueryTerrainHeightTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_query_terrain_height".to_string(),
-            description: "Query terrain height at one or more (x, z) coordinates. Returns the world Y height for each point, enabling accurate entity placement on terrain.".to_string(),
+            description: "Query terrain height at one or more (x, z) coordinates. Returns the world Y height for each point, enabling accurate entity placement on terrain. With several terrains, a point samples the latest one whose area holds it, else the latest.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

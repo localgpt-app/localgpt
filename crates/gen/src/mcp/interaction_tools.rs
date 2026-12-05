@@ -213,7 +213,7 @@ impl Tool for GenAddTeleporterTool {
                     },
                     "label": {
                         "type": "string",
-                        "description": "Optional label text above portal"
+                        "description": "Name of the teleporter (default Teleporter_<id>); refused when another entity has it"
                     }
                 },
                 "required": ["position", "destination"]
