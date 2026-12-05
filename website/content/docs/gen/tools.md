@@ -20,7 +20,7 @@ Gen serves 88 tools over [MCP](/docs/gen/mcp-server), the same set over stdio, t
 |------|-------------|
 | `gen_spawn_primitive` | Spawn a parametric shape: cuboid, sphere, cylinder, cone, capsule, torus, plane, pyramid, tetrahedron, icosahedron or wedge |
 | `gen_spawn_batch` | Spawn multiple primitives in one call; all or nothing |
-| `gen_spawn_mesh` | Spawn custom mesh geometry from raw vertex data |
+| `gen_spawn_mesh` | Spawn custom mesh geometry from raw vertex data, stored as a mesh file |
 | `gen_load_gltf` | Load entities from a glTF/GLB file |
 
 ## Entity Modification

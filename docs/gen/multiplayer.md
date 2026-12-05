@@ -153,12 +153,15 @@ the invite token. Local LAN guests and relay guests share the same room.
   projected, so they do not reach guests.
 - Guests sync the whole document (no per-chunk interest management yet) —
   fine at room scale.
-- Terrain that is not flat, foliage, sky, in-world UI (signs/HUD/labels) and
-  NPCs are not in the world format, so not synced. `gen_save_world` saves
-  such terrain, foliage and signs without the parts that draw them and
-  leaves NPCs out, warning about each; sky, HUD elements and labels it does
-  not keep. Water and flat terrain are the format's planes, so they sync and
-  save whole.
+- Terrain with heights, paths, foliage, raw meshes, and water, flat terrain
+  and blockout boxes with a side over 400 m are mesh files their records
+  name: they sync as references, but guests cannot fetch the files yet (a
+  browser guest sees a wireframe box, another Gen nothing), and
+  `gen_save_world` keeps them whole. Water and flat terrain up to 400 m a
+  side are the format's planes and sync whole. Not in the world format, so
+  not synced: sky, in-world UI (signs/HUD/labels), NPCs. `gen_save_world`
+  saves signs without the parts that draw them and leaves NPCs out, warning
+  about each; sky, HUD elements and labels it does not keep.
 - The PIN is six digits. After five wrong ones the session stops taking it
   (the invite link still works; a new session gets a new PIN), so it can't
   be guessed, but anyone on the network reads it as a guest sends it. Don't

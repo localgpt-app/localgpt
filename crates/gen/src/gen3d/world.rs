@@ -130,9 +130,10 @@ pub type SaveMarks = (
 /// save's answer, or none when it comes back whole. An entity drawn by a
 /// mesh warns when it is saved with neither a shape nor a mesh asset, unless
 /// it is a node of a glTF scene saved by its source (`in_gltf`), which
-/// comes back with that scene. Foliage, a sign and the force and gravity
-/// areas are drawn by parts that are not a mesh on the entity, so their
-/// markers warn whatever is saved.
+/// comes back with that scene. A foliage patch is drawn by its mesh file's
+/// nodes, so it warns only when saved without a mesh asset. A sign and the
+/// force and gravity areas are drawn by parts that are not a mesh on the
+/// entity, so their markers warn whatever is saved.
 pub fn loads_empty(
     name: &str,
     marks: (bool, bool, bool, bool, bool, bool, bool, bool),
@@ -141,7 +142,7 @@ pub fn loads_empty(
 ) -> Option<String> {
     let (mesh, terrain, path, teleporter, foliage, sign, force, gravity) = marks;
     let drawn_bare = mesh && saved.shape.is_none() && saved.mesh_asset.is_none() && !in_gltf;
-    let missing = if foliage {
+    let missing = if foliage && saved.mesh_asset.is_none() {
         "its foliage instances"
     } else if sign {
         "its text and background"
@@ -183,7 +184,9 @@ pub fn left_out(name: &str, marks: (bool, bool, bool, bool)) -> String {
     format!("'{name}' will not be in the saved world: it is {what}, which the save does not keep")
 }
 
-/// Whether an ancestor of `entity` is a glTF scene saved by its source.
+/// Whether an ancestor of `entity` is a glTF scene saved by its source. A
+/// mesh file named by its digest (one Gen wrote) holds no entity of the
+/// world: what is parented under it is saved as its own record.
 fn in_saved_gltf(
     entity: Entity,
     parents: &Query<&ChildOf>,
@@ -192,7 +195,10 @@ fn in_saved_gltf(
     let mut at = entity;
     while let Ok(child_of) = parents.get(at) {
         at = child_of.parent();
-        if gltf_sources.get(at).is_ok() {
+        if gltf_sources
+            .get(at)
+            .is_ok_and(|g| !super::mesh_file::is_hash_named(&g.path))
+        {
             return true;
         }
     }

@@ -16,6 +16,7 @@ pub mod commands;
 pub mod compat;
 pub mod extras;
 pub mod gallery;
+pub(crate) mod generated;
 pub mod generation_log;
 pub mod gltf_export;
 pub mod headless;

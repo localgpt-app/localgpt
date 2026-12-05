@@ -154,14 +154,28 @@ something else is saved without the parts that draw it, and the answer warns
 about each such entity, naming it and what it will load without:
 
 - anything drawn by a mesh that is neither a parametric shape nor a mesh asset:
-  a raw mesh (`gen_spawn_mesh`), terrain that is not flat, a path, a
-  teleporter's portal (and its teleport), and the blockout tools' terrain that
-  is not flat, paths and populated trees;
-- a foliage patch's instances, a sign's text, a force field and a gravity zone.
+  a teleporter's portal (and its teleport);
+- a sign's text, a force field and a gravity zone.
+
+A raw mesh (`gen_spawn_mesh`), terrain that is not flat, a path, a foliage
+patch and the blockout tools' terrain that is not flat, paths and populated
+trees are written when placed as mesh files, binary glTF named by the SHA-256
+of their bytes, kept in the workspace's `cache/assets/`; each entity names its
+file as its mesh asset, so undo, redo and a save keep what it draws. A foliage
+patch is one file whose instances are its nodes, and the trees a region is
+populated with share one file. A terrain's resolution is 1 to 512 cells
+per side (at most 513 vertices).
+
+After a load, an undo or a redo, a terrain, a path and a foliage patch draw
+from their files, but not yet what was made beside the mesh when they were
+placed: `gen_query_terrain_height` does not see such a terrain, nor path
+following such a path, until it is placed again.
 
 Water, flat terrain and the blockout's region volumes and hero slots are the
 format's own shapes (a plane, a box), so they are saved whole; water's waves
-are two `bob` behaviors on its plane.
+are two `bob` behaviors on its plane. Water, a flat terrain or a blockout box
+with a side over 400 m is wider than the format lets a shape be, and is a mesh
+file instead, which the placing tool's answer names.
 
 A node of a glTF scene that is saved by its source comes back with the scene
 and is not warned about. What the save leaves out altogether is warned about
