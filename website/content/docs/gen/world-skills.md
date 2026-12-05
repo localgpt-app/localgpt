@@ -148,6 +148,22 @@ gen_save_world({
 
 This saves the current scene to `~/.local/share/localgpt/gen-workspace/skills/forest-clearing/`.
 
+A world saves what the format can say: an entity's transform, parametric
+shape, material, mesh asset, behaviors, triggers and audio. An entity drawn by
+something else is saved without the parts that draw it, and the answer warns
+about each such entity, naming it and what it will load without:
+
+- anything drawn by a mesh that is neither a parametric shape nor a mesh asset:
+  a raw mesh (`gen_spawn_mesh`), terrain, water, a path, a teleporter's portal
+  (and its teleport), and the blockout tools' terrain, region volumes, hero
+  slots, paths and populated trees;
+- a foliage patch's instances, a sign's text, a force field and a gravity zone.
+
+A node of a glTF scene that is saved by its source comes back with the scene
+and is not warned about. What the save leaves out altogether is warned about
+too, as not in the saved world: an NPC, a glTF loaded with `gen_load_gltf`,
+the player and a spawn point.
+
 ## Loading Worlds
 
 ```json

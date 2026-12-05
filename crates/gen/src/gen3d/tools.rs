@@ -2430,7 +2430,7 @@ impl Tool for GenSaveWorldTool {
                     skill_name, path, skill_name
                 );
                 if !warnings.is_empty() {
-                    msg.push_str("\n\nValidation warnings:");
+                    msg.push_str("\n\nWarnings:");
                     for w in &warnings {
                         msg.push_str(&format!("\n  - {}", w));
                     }

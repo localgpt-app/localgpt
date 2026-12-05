@@ -104,6 +104,104 @@ fn localize_texture(
     path
 }
 
+/// What the save reads to warn about what it does not keep: whether an
+/// entity is drawn by a mesh, the markers of the placing tools whose parts
+/// the format does not carry, and the markers of what the save leaves out.
+pub type SaveMarks = (
+    (
+        Has<Mesh3d>,
+        Has<crate::terrain::Terrain>,
+        Has<crate::terrain::Water>,
+        Has<crate::terrain::Path>,
+        Has<crate::interaction::TeleportAction>,
+        Has<crate::terrain::Foliage>,
+        Has<crate::ui::Sign>,
+        Has<crate::physics::ForceField>,
+        Has<crate::physics::GravityZone>,
+    ),
+    (
+        Has<crate::character::Npc>,
+        Has<GltfSource>,
+        Has<crate::character::Player>,
+        Has<crate::character::SpawnPoint>,
+    ),
+);
+
+/// What an entity saved as `saved` will load without: its warning for the
+/// save's answer, or none when it comes back whole. An entity drawn by a
+/// mesh warns when it is saved with neither a shape nor a mesh asset, unless
+/// it is a node of a glTF scene saved by its source (`in_gltf`), which
+/// comes back with that scene. Foliage, a sign and the force and gravity
+/// areas are drawn by parts that are not a mesh on the entity, so their
+/// markers warn whatever is saved.
+pub fn loads_empty(
+    name: &str,
+    marks: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
+    saved: &wt::WorldEntity,
+    in_gltf: bool,
+) -> Option<String> {
+    let (mesh, terrain, water, path, teleporter, foliage, sign, force, gravity) = marks;
+    let drawn_bare = mesh && saved.shape.is_none() && saved.mesh_asset.is_none() && !in_gltf;
+    let missing = if foliage {
+        "its foliage instances"
+    } else if sign {
+        "its text and background"
+    } else if force {
+        "its force field"
+    } else if gravity {
+        "its gravity zone"
+    } else if !drawn_bare {
+        return None;
+    } else if terrain {
+        "its terrain mesh, material and heights"
+    } else if water {
+        "its water surface, material and waves"
+    } else if path {
+        "its path mesh and material"
+    } else if teleporter {
+        "its portal mesh, material and teleport"
+    } else {
+        "its mesh and material"
+    };
+    Some(format!(
+        "'{name}' will load without {missing}, which the save does not keep"
+    ))
+}
+
+/// The warning for an entity a tool placed that the save leaves out
+/// altogether (it has no `GenEntity`), by what marks it.
+pub fn left_out(name: &str, marks: (bool, bool, bool, bool)) -> String {
+    let (npc, gltf, player, spawn_point) = marks;
+    let what = if npc {
+        "an NPC"
+    } else if gltf {
+        "a glTF loaded with gen_load_gltf"
+    } else if player {
+        "the player"
+    } else if spawn_point {
+        "a spawn point"
+    } else {
+        "an entity the save does not keep"
+    };
+    format!("'{name}' will not be in the saved world: it is {what}, which the save does not keep")
+}
+
+/// Whether an ancestor of `entity` is a glTF scene saved by its source.
+fn in_saved_gltf(
+    entity: Entity,
+    parents: &Query<&ChildOf>,
+    gltf_sources: &Query<&GltfSource>,
+) -> bool {
+    let mut at = entity;
+    while let Ok(child_of) = parents.get(at) {
+        at = child_of.parent();
+        if gltf_sources.get(at).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn handle_save_world(
     cmd: SaveWorldCmd,
@@ -134,6 +232,7 @@ pub fn handle_save_world(
     soundtrack: Option<&wt::SoundtrackDef>,
     authored: &Query<&super::extras::Authored>,
     creations: &super::extras::CreationLibrary,
+    save_marks: &Query<SaveMarks>,
 ) -> GenResponse {
     // Resolve output directory
     let skill_dir = if let Some(ref path) = cmd.path {
@@ -231,10 +330,17 @@ pub fn handle_save_world(
         wt::EntityId,
         Vec<(wt::EntityName, wt::WorldEntity)>,
     > = std::collections::HashMap::new();
+    // Entities saved without the parts that draw them, for the answer.
+    let mut loads_empty_warnings: Vec<String> = Vec::new();
 
     for (name, bevy_entity) in registry.all_names() {
         // Skip infrastructure entities (camera, default scene objects)
         let Some(gen_ent) = gen_entities.get(bevy_entity).ok() else {
+            // A live entity a tool placed (an NPC, a glTF import, the
+            // player, a spawn point) has no id, so it is not written: say so.
+            if let Ok((_, left)) = save_marks.get(bevy_entity) {
+                loads_empty_warnings.push(left_out(name, left));
+            }
             continue;
         };
 
@@ -433,6 +539,16 @@ pub fn handle_save_world(
             continue;
         }
 
+        if let Ok((marks, _)) = save_marks.get(bevy_entity)
+            && let Some(warning) = loads_empty(
+                name,
+                marks,
+                &we,
+                in_saved_gltf(bevy_entity, parent_query, gltf_sources),
+            )
+        {
+            loads_empty_warnings.push(warning);
+        }
         world_entities.push(we);
     }
 
@@ -576,10 +692,12 @@ pub fn handle_save_world(
     // Validate before saving
     let validation_issues =
         wt::validation::validate_manifest(&manifest, &wt::WorldLimits::default());
-    let warnings: Vec<String> = validation_issues
+    let mut warnings: Vec<String> = validation_issues
         .iter()
         .map(|i| i.message.clone())
         .collect();
+    loads_empty_warnings.sort();
+    warnings.extend(loads_empty_warnings);
     for issue in &validation_issues {
         match issue.severity {
             wt::Severity::Warning => tracing::warn!("Save validation: {}", issue.message),
