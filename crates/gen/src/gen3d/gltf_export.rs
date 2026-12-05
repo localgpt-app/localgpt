@@ -421,7 +421,7 @@ pub fn build_glb_bytes(
 ) -> Result<Vec<u8>, String> {
     use gltf_json::validation::USize64;
 
-    let (mut root, mut bin_data, _) = build_gltf_data(
+    let (mut root, bin_data, _) = build_gltf_data(
         registry,
         transforms,
         gen_entities,
@@ -443,30 +443,10 @@ pub fn build_glb_bytes(
     }
 
     let json_string = serde_json::to_string(&root).map_err(|e| format!("JSON error: {}", e))?;
-    let mut json_bytes = json_string.into_bytes();
-    while !json_bytes.len().is_multiple_of(4) {
-        json_bytes.push(b' ');
-    }
-    while !bin_data.len().is_multiple_of(4) {
-        bin_data.push(0);
-    }
-
-    let total_length = 12 + 8 + json_bytes.len() + 8 + bin_data.len();
-    let mut glb = Vec::with_capacity(total_length);
-
-    glb.extend_from_slice(b"glTF");
-    glb.extend_from_slice(&2u32.to_le_bytes());
-    glb.extend_from_slice(&(total_length as u32).to_le_bytes());
-
-    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-    glb.extend_from_slice(&json_bytes);
-
-    glb.extend_from_slice(&(bin_data.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
-    glb.extend_from_slice(&bin_data);
-
-    Ok(glb)
+    Ok(super::mesh_file::frame_glb(
+        json_string.into_bytes(),
+        bin_data,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
