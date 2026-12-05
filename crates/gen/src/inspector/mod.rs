@@ -155,6 +155,7 @@ pub struct InspectorQueries<'w, 's> {
     pub audio_engine: Option<Res<'w, AudioEngine>>,
     pub current_world: Res<'w, CurrentWorld>,
     pub mesh_handles: Query<'w, 's, &'static Mesh3d>,
+    pub labels: Query<'w, 's, (), With<crate::ui::EntityLabel>>,
     pub mesh_assets: Res<'w, Assets<Mesh>>,
 }
 
@@ -283,6 +284,8 @@ fn ws_bridge_system(
                         &params.transforms.as_readonly(),
                         &params.gen_entities,
                         &params.parent_q,
+                        &params.children_q,
+                        &params.labels,
                         &params.material_handles,
                         params.materials.as_ref(),
                         &params.mesh_handles,

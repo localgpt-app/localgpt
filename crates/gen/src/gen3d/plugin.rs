@@ -811,6 +811,7 @@ struct GenCommandParams<'w, 's> {
     visibility_query: Query<'w, 's, &'static Visibility>,
     material_handles: Query<'w, 's, &'static MeshMaterial3d<StandardMaterial>>,
     mesh_handles: Query<'w, 's, &'static Mesh3d>,
+    labels: Query<'w, 's, (), With<crate::ui::EntityLabel>>,
     behaviors_query: Query<'w, 's, &'static mut EntityBehaviors>,
     parametric_shapes: Query<'w, 's, &'static ParametricShape>,
     directional_lights: Query<'w, 's, &'static DirectionalLight>,
@@ -1459,6 +1460,8 @@ fn process_gen_commands(
                 &params.transforms,
                 &params.gen_entities,
                 &params.parent_query,
+                &params.children_query,
+                &params.labels,
                 &params.material_handles,
                 &params.materials,
                 &params.mesh_handles,
@@ -1885,6 +1888,8 @@ fn process_gen_commands(
                 &params.transforms,
                 &params.gen_entities,
                 &params.parent_query,
+                &params.children_query,
+                &params.labels,
                 &params.material_handles,
                 &params.materials,
                 &params.mesh_handles,
@@ -8851,6 +8856,8 @@ fn handle_export_gltf(
     transforms: &Query<&Transform>,
     gen_entities: &Query<&GenEntity>,
     parent_query: &Query<&ChildOf>,
+    children: &Query<&Children>,
+    labels: &Query<(), With<crate::ui::EntityLabel>>,
     material_handles: &Query<&MeshMaterial3d<StandardMaterial>>,
     material_assets: &Assets<StandardMaterial>,
     mesh_handles: &Query<&Mesh3d>,
@@ -8883,6 +8890,8 @@ fn handle_export_gltf(
         transforms,
         gen_entities,
         parent_query,
+        children,
+        labels,
         material_handles,
         material_assets,
         mesh_handles,
@@ -8903,6 +8912,8 @@ fn handle_export_world(
     transforms: &Query<&Transform>,
     gen_entities: &Query<&GenEntity>,
     parent_query: &Query<&ChildOf>,
+    children: &Query<&Children>,
+    labels: &Query<(), With<crate::ui::EntityLabel>>,
     material_handles: &Query<&MeshMaterial3d<StandardMaterial>>,
     material_assets: &Assets<StandardMaterial>,
     mesh_handles: &Query<&Mesh3d>,
@@ -8975,6 +8986,8 @@ fn handle_export_world(
                 transforms,
                 gen_entities,
                 parent_query,
+                children,
+                labels,
                 material_handles,
                 material_assets,
                 mesh_handles,
@@ -8996,6 +9009,8 @@ fn handle_export_world(
                 transforms,
                 gen_entities,
                 parent_query,
+                children,
+                labels,
                 material_handles,
                 material_assets,
                 mesh_handles,
@@ -15284,5 +15299,113 @@ mod tests {
         let mesh = we.mesh_asset.unwrap();
         assert_eq!(mesh.sha256, Some(digest));
         assert_eq!(mesh.node_overrides, overrides);
+    }
+
+    /// The scene `gen_export_gltf` writes, as glTF JSON.
+    fn exported_gltf(app: &mut App, link: &mut CommandLink, case: &str) -> serde_json::Value {
+        let out =
+            std::env::temp_dir().join(format!("gen-export-{case}-{}.glb", std::process::id()));
+        let resp = link.send(
+            app,
+            GenCommand::ExportGltf {
+                path: Some(out.to_string_lossy().into_owned()),
+            },
+        );
+        assert!(matches!(resp, GenResponse::Exported { .. }), "{resp:?}");
+        let bytes = std::fs::read(&out).unwrap();
+        super::super::mesh_file::glb_json(&bytes).expect("a GLB")
+    }
+
+    /// An entity drawn by the nodes a mesh file put under it is exported
+    /// with them, at their place under it; colours are linear.
+    #[test]
+    fn an_export_holds_the_meshes_under_a_mesh_file_entity() {
+        let (mut app, mut link) = lone_boat("export-below");
+        let world = app.world_mut();
+        let ball = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Sphere::new(1.0).mesh().ico(1).unwrap());
+        let red = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color: Color::srgb(0.5, 0.2, 0.1),
+                ..default()
+            });
+        let id = world.resource_mut::<NextEntityId>().alloc();
+        let root = world
+            .spawn((
+                Name::new("harbour"),
+                Transform::from_xyz(5.0, 0.0, 0.0),
+                GltfSource::new("harbour.glb"),
+                GenEntity {
+                    entity_type: GenEntityType::Mesh,
+                    world_id: id,
+                },
+            ))
+            .id();
+        // The file's node, and a primitive under it, as the loader spawns.
+        let node = world
+            .spawn((
+                Name::new("mesh"),
+                Transform::from_xyz(0.0, 2.0, 0.0),
+                ChildOf(root),
+            ))
+            .id();
+        world.spawn((
+            Mesh3d(ball),
+            MeshMaterial3d(red),
+            Transform::from_xyz(1.0, 0.0, 0.0),
+            ChildOf(node),
+        ));
+        world
+            .resource_mut::<NameRegistry>()
+            .insert_with_id("harbour".into(), root, id);
+        app.update();
+        let gltf = exported_gltf(&mut app, &mut link, "below");
+        let meshes = gltf["meshes"].as_array().map(Vec::len).unwrap_or(0);
+        assert_eq!(meshes, 2, "the boat and the ball: {gltf}");
+        let nodes = gltf["nodes"].as_array().unwrap();
+        let harbour = nodes
+            .iter()
+            .find(|n| n["name"] == "harbour")
+            .unwrap_or_else(|| panic!("no harbour node: {gltf}"));
+        let kids = harbour["children"].as_array().expect("its children");
+        assert_eq!(kids.len(), 1);
+        let ball_node = &nodes[kids[0].as_u64().unwrap() as usize];
+        assert_eq!(ball_node["translation"], serde_json::json!([1.0, 2.0, 0.0]));
+        let mat = &gltf["materials"][ball_node_material(&gltf, ball_node)];
+        let c = Color::srgb(0.5, 0.2, 0.1).to_linear();
+        let factor: Vec<f32> = mat["pbrMetallicRoughness"]["baseColorFactor"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect();
+        assert_eq!(factor, vec![c.red, c.green, c.blue, 1.0]);
+    }
+
+    /// A label hung on an entity is no part of what draws it: the export
+    /// leaves its background out.
+    #[test]
+    fn an_export_leaves_out_a_label() {
+        let (mut app, mut link) = lone_boat("export-label");
+        let label = serde_json::json!({"entity_id": "boat", "text": "boat"});
+        let r = link.send(
+            &mut app,
+            GenCommand::AddLabel(serde_json::from_value(label).unwrap()),
+        );
+        assert!(!matches!(r, GenResponse::Error { .. }), "{r:?}");
+        app.update();
+        let gltf = exported_gltf(&mut app, &mut link, "label");
+        let meshes = gltf["meshes"].as_array().map(Vec::len).unwrap_or(0);
+        assert_eq!(meshes, 1, "the boat alone: {gltf}");
+    }
+
+    /// The material index a node's mesh's first primitive uses.
+    fn ball_node_material(gltf: &serde_json::Value, node: &serde_json::Value) -> usize {
+        let mesh = node["mesh"].as_u64().expect("a mesh") as usize;
+        gltf["meshes"][mesh]["primitives"][0]["material"]
+            .as_u64()
+            .unwrap() as usize
     }
 }
