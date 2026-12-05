@@ -521,15 +521,17 @@ impl KeyMap {
         })
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context) {
+    /// Draws the map while it is open; `true` when its foot asked for
+    /// what's new, which it closes for.
+    pub fn ui(&mut self, ctx: &egui::Context) -> bool {
         if !self.open {
-            return;
+            return false;
         }
         let modal = egui::Modal::new(Self::id().with("modal")).show(ctx, |ui| {
             // The keys are the map's while it is open: the world lets go of
             // what it held, and the timeline's keys wait.
             let holder = ui.interact(
-                egui::Rect::NOTHING,
+                egui::Rect::from_min_size(ui.min_rect().min, egui::Vec2::ZERO),
                 Self::id(),
                 egui::Sense::focusable_noninteractive(),
             );
@@ -537,15 +539,22 @@ impl KeyMap {
                 holder.request_focus();
             }
             ui.set_width(560.0);
-            let mut close = false;
-            ui.horizontal(|ui| {
-                ui.strong("Keys");
-                ui.label(RichText::new("They go where the last click went.").color(theme::MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close = ui.small_button("×").on_hover_text("Close (Esc)").clicked();
-                });
-            });
+            // The title on the left, its × on the right.
+            let (_, close) = egui::Sides::new().show(
+                ui,
+                |ui| {
+                    ui.strong("Keys");
+                    ui.label(
+                        RichText::new("They go where the last click went.").color(theme::MUTED),
+                    );
+                },
+                |ui| ui.small_button("×").on_hover_text("Close (Esc)").clicked(),
+            );
             ui.add_space(4.0);
+            // The link to what's new is the list's last line, inside the
+            // scroll area: put after an area too tall for the window, a
+            // widget there took the pointer's clicks from the whole modal.
+            let mut news = false;
             egui::ScrollArea::vertical()
                 .max_height(ui.ctx().content_rect().height() * 0.7)
                 .show(ui, |ui| {
@@ -567,13 +576,21 @@ impl KeyMap {
                                 }
                             });
                     }
+                    ui.add_space(6.0);
+                    ui.separator();
+                    news = ui
+                        .link("What's new in this version")
+                        .on_hover_text("What each release changed for a person using the app")
+                        .clicked();
                 });
-            close
+            (close || news, news)
         });
-        if modal.inner || modal.should_close() {
+        let (close, news) = modal.inner;
+        if close || modal.should_close() {
             self.open = false;
             ctx.memory_mut(|m| m.surrender_focus(Self::id()));
         }
+        news
     }
 }
 
@@ -794,6 +811,8 @@ mod tests {
         /// A text field, given the keys to see `?` typed into it.
         text: String,
         focus_text: bool,
+        /// The map's foot asked for what's new.
+        news: bool,
     }
 
     fn window() -> Harness<'static, Window> {
@@ -810,12 +829,15 @@ mod tests {
                     if std::mem::take(&mut w.focus_text) {
                         field.request_focus();
                     }
-                    w.map.ui(ui.ctx());
+                    if w.map.ui(ui.ctx()) {
+                        w.news = true;
+                    }
                 },
                 Window {
                     map: KeyMap::default(),
                     text: String::new(),
                     focus_text: false,
+                    news: false,
                 },
             )
     }
@@ -854,6 +876,24 @@ mod tests {
         harness.run_steps(2);
         assert!(!harness.state().map.open);
         assert!(harness.query_by_label("Keys").is_none());
+        // And its ×, clicked.
+        harness.key_press(egui::Key::Questionmark);
+        harness.run_steps(2);
+        assert!(harness.state().map.open);
+        harness.get_by_label("×").click();
+        harness.run_steps(2);
+        assert!(!harness.state().map.open, "× closes the map");
+        // Its foot opens what's new, and closes the map for it.
+        harness.key_press(egui::Key::Questionmark);
+        harness.run_steps(2);
+        harness
+            .get_by_label("What's new in this version")
+            .scroll_to_me();
+        harness.run_steps(3);
+        harness.get_by_label("What's new in this version").click();
+        harness.run_steps(2);
+        assert!(!harness.state().map.open, "the map closes for what's new");
+        assert!(harness.state().news, "the map's foot asked for what's new");
     }
 
     #[test]

@@ -36,6 +36,7 @@ impl Bar {
         end: &ShellEnd,
         layout: &mut tiles::Layout,
         keymap: &mut super::keys::KeyMap,
+        news: &mut super::whats_new::WhatsNew,
     ) {
         ui.horizontal(|ui| {
             ui.strong("LocalGPT");
@@ -73,6 +74,12 @@ impl Bar {
                     .on_hover_text("Every key, by where it works (?)");
                 if keys.clicked() {
                     keymap.toggle();
+                }
+                let new = ui
+                    .add(egui::Button::new("What's new").frame_when_inactive(false))
+                    .on_hover_text("What this version changed for you, newest first");
+                if new.clicked() {
+                    news.toggle();
                 }
                 layout.menu(ui, state);
                 let status = if state.mode_history {
@@ -321,6 +328,7 @@ mod tests {
         end: ShellEnd,
         layout: tiles::Layout,
         keymap: super::super::keys::KeyMap,
+        news: super::super::whats_new::WhatsNew,
     }
 
     #[test]
@@ -344,6 +352,7 @@ mod tests {
             end: ShellEnd { events, asks },
             layout: tiles::Layout::open(false, None),
             keymap: Default::default(),
+            news: Default::default(),
         };
         let mut harness = Harness::builder()
             .with_size(egui::vec2(960.0, 420.0))
@@ -356,6 +365,7 @@ mod tests {
                         &panel.end,
                         &mut panel.layout,
                         &mut panel.keymap,
+                        &mut panel.news,
                     );
                 },
                 panel,
@@ -398,6 +408,13 @@ mod tests {
         harness.get_by_label("Keys").click();
         harness.run_steps(2);
         assert!(!harness.state().keymap.open);
+        // What's new opens the list, and again closes it.
+        harness.get_by_label("What's new").click();
+        harness.run_steps(2);
+        assert!(harness.state().news.open);
+        harness.get_by_label("What's new").click();
+        harness.run_steps(2);
+        assert!(!harness.state().news.open);
 
         // Phone popup: turning on, forgetting a device, turning off.
         harness.get_by_label("Phone").click();
