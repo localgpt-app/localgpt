@@ -34,7 +34,12 @@ impl Tool for GenAddTerrainTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_add_terrain".to_string(),
-            description: "Generate procedural terrain from noise with automatic collision mesh."
+            description: "Generate procedural terrain from noise with automatic collision mesh. \
+                          A terrain with heights is stored as a mesh file, which undo, redo and \
+                          saves keep; a flat one is a plane, or a mesh file when a side is over \
+                          400 m (wider than the format lets a plane be), which the answer says. \
+                          Its resolution is cells per side, from 1 to 512 (513 vertices, a mesh \
+                          file of about 15 MB)."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -48,7 +53,8 @@ impl Tool for GenAddTerrainTool {
                     "resolution": {
                         "type": "integer",
                         "default": 128,
-                        "description": "Vertices per side"
+                        "minimum": 1,
+                        "description": "Cells per side, from 1 to 512 (513 vertices): a larger value is placed at 512 and 0 at 1"
                     },
                     "height_scale": {
                         "type": "number",
@@ -143,10 +149,33 @@ impl Tool for GenAddTerrainTool {
             position,
         };
 
+        let asked = params.resolution;
+        let wide_flat = matches!(params.noise_type, terrain::NoiseType::Flat)
+            && !crate::gen3d::plugin::fits_plane(size);
         let cmd = GenCommand::AddTerrain(params);
         let response = self.bridge.send(cmd).await?;
         match response {
-            GenResponse::Spawned { name, .. } => Ok(format!("Terrain '{}' created", name)),
+            GenResponse::Spawned { name, .. } => {
+                let mut answer = format!("Terrain '{name}' created");
+                if asked > terrain::MAX_RESOLUTION {
+                    answer.push_str(&format!(
+                        " at resolution {}, the most a terrain is placed with ({asked} was \
+                         asked for)",
+                        terrain::MAX_RESOLUTION
+                    ));
+                } else if asked == 0 {
+                    answer.push_str(
+                        " at resolution 1, the least a terrain is placed with (0 was asked for)",
+                    );
+                }
+                if wide_flat {
+                    answer.push_str(
+                        ", as a mesh file: a side over 400 m is wider than the format lets a \
+                         plane be",
+                    );
+                }
+                Ok(answer)
+            }
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Terrain created successfully".to_string()),
         }
@@ -176,7 +205,11 @@ impl Tool for GenAddWaterTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_add_water".to_string(),
-            description: "Create a transparent animated water plane at a specified height."
+            description: "Create a transparent water plane at a specified height. Its waves are \
+                two bob behaviors on the plane, so undo, redo and a saved world keep them. \
+                Water with a side over 400 m, wider than the format lets a plane be, is placed \
+                as a mesh file instead, and the answer says so, as it does for an opacity \
+                outside 0 to 1, which is placed at the nearest end."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -215,7 +248,7 @@ impl Tool for GenAddWaterTool {
                     "position": {
                         "type": "array",
                         "items": { "type": "number" },
-                        "description": "Center position [x, y, z]"
+                        "description": "Center position [x, y, z]; the plane is at `height`, so y is not used"
                     }
                 },
                 "required": []
@@ -254,14 +287,33 @@ impl Tool for GenAddWaterTool {
             position,
         };
 
+        let opacity = params.opacity;
         let cmd = GenCommand::AddWater(params);
         let response = self.bridge.send(cmd).await?;
         match response {
-            GenResponse::Spawned { name, .. } => Ok(format!("Water '{}' created", name)),
+            GenResponse::Spawned { name, .. } => Ok(water_answer(&name, size, opacity)),
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Water plane created successfully".to_string()),
         }
     }
+}
+
+/// `gen_add_water`'s answer for water `name` placed at `size` with the
+/// `opacity` asked for.
+fn water_answer(name: &str, size: Vec2, opacity: f32) -> String {
+    let mut answer = format!("Water '{name}' created");
+    if !crate::gen3d::plugin::fits_plane(size) {
+        answer.push_str(
+            " as a mesh file: a side over 400 m is wider than the format lets a plane be",
+        );
+    }
+    if !(0.0..=1.0).contains(&opacity) {
+        answer.push_str(&format!(
+            "; opacity {opacity} is kept as {}",
+            opacity.clamp(0.0, 1.0)
+        ));
+    }
+    answer
 }
 
 // ---------------------------------------------------------------------------
@@ -400,7 +452,7 @@ impl Tool for GenAddFoliageTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_add_foliage".to_string(),
-            description: "Scatter vegetation (trees, bushes, grass, flowers, rocks) across terrain using Poisson disk sampling. gen_undo removes the patch and its instances; gen_redo brings the group back without its instances, for now.".to_string(),
+            description: "Scatter vegetation (trees, bushes, grass, flowers, rocks) across terrain using Poisson disk sampling. The patch is one mesh file whose instances are its nodes, so gen_undo and gen_redo keep the patch and all its instances, as a save does.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -737,4 +789,20 @@ pub fn create_terrain_tools(bridge: Arc<GenBridge>) -> Vec<Box<dyn Tool>> {
         Box::new(GenSetSkyTool::new(bridge.clone())),
         Box::new(GenQueryTerrainHeightTool::new(bridge)),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An opacity outside 0..1 is placed clamped, and the answer says so,
+    /// for a plane and for a mesh file alike.
+    #[test]
+    fn a_clamped_water_opacity_is_named_in_the_answer() {
+        for size in [Vec2::splat(50.0), Vec2::new(500.0, 50.0)] {
+            let answer = water_answer("Water", size, 1.5);
+            assert!(answer.contains("opacity 1.5"), "{answer}");
+            assert!(!water_answer("Water", size, 0.7).contains("opacity"));
+        }
+    }
 }

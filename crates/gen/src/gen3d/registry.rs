@@ -38,10 +38,47 @@ pub struct RegionMember {
 ///
 /// Attached to the root entity spawned by `LoadGltf` so that
 /// `snapshot_entity` / save can record the path in `WorldEntity.mesh_asset`.
-#[derive(Component, Clone, Debug)]
+///
+/// A world entity drawn by a mesh file carries it from its spawn, before
+/// the file has loaded, with the record's digest and recolours, so a
+/// snapshot taken then (or one without the record: the web projection)
+/// still holds the whole `mesh_asset`.
+#[derive(Component, Clone, Debug, Default, PartialEq)]
 pub struct GltfSource {
-    /// Absolute or workspace-relative path to the original .glb/.gltf file.
+    /// Absolute or workspace-relative path to the original .glb/.gltf file,
+    /// or the reference a world entity's `mesh_asset` holds.
     pub path: String,
+    /// The digest the reference promises, when it names one.
+    pub sha256: Option<String>,
+    /// The record's per-node recolours and visibility.
+    pub node_overrides: Vec<localgpt_world_types::NodeOverride>,
+}
+
+impl GltfSource {
+    /// A source known by its path alone (a glTF loaded by a tool).
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The source of a world entity's mesh asset.
+    pub fn of(mesh: &localgpt_world_types::MeshAssetRef) -> Self {
+        Self {
+            path: mesh.path.clone(),
+            sha256: mesh.sha256.clone(),
+            node_overrides: mesh.node_overrides.clone(),
+        }
+    }
+
+    /// The mesh asset reference it stands for.
+    pub fn mesh_asset(&self) -> localgpt_world_types::MeshAssetRef {
+        let mut mesh = localgpt_world_types::MeshAssetRef::new(self.path.clone());
+        mesh.sha256 = self.sha256.clone();
+        mesh.node_overrides = self.node_overrides.clone();
+        mesh
+    }
 }
 
 /// Texture maps on an entity's material, by source file.

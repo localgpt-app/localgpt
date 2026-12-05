@@ -87,6 +87,8 @@ pub struct PendingScreenshots {
 #[allow(dead_code)]
 struct PendingScreenshot {
     frames_remaining: u32,
+    /// Frames waited, after its own, for mesh files still loading.
+    load_frames: u32,
     width: u32,
     height: u32,
     /// Optional explicit path; if None, saves to world skill's screenshots folder.
@@ -321,6 +323,12 @@ impl UndoStack {
     }
 }
 
+/// A file's digest, and the length and time it was read at.
+struct FileDigest {
+    stamp: (u64, Option<std::time::SystemTime>),
+    digest: String,
+}
+
 /// A glTF scene that is currently being loaded.
 struct PendingGltfLoad {
     handle: Handle<WorldAsset>,
@@ -336,12 +344,168 @@ struct PendingGltfLoad {
 }
 
 /// Queue of pending glTF loads waiting for asset server to finish loading.
+///
+/// It also knows where a hash-named mesh file can be: the workspace's store
+/// of files placed but not yet saved, then the `assets/` of every world
+/// loaded or saved this session, the latest first. Only a hash-named
+/// reference is looked for there, since only its name promises its bytes.
 #[derive(Resource, Default)]
 pub(crate) struct PendingGltfLoads {
     queue: Vec<PendingGltfLoad>,
+    /// `<workspace>/cache/assets`, once the app has started.
+    store: Option<PathBuf>,
+    /// `<world>/assets` of each world loaded or saved, the latest first.
+    worlds: Vec<PathBuf>,
+    /// Each file's digest as last read this process, with the length and
+    /// time it had then: read again only when either has changed.
+    digests: std::sync::Mutex<std::collections::HashMap<PathBuf, FileDigest>>,
+    /// What an entity placed this frame draws from memory, by its id: its
+    /// first spawn draws it with no load. What no spawn took is dropped at
+    /// the end of the frame's commands.
+    drawn: std::collections::HashMap<u64, super::generated::Drawn>,
+    /// The node a spawn this frame drew from memory, by its entity: it is
+    /// queued, not yet a child a query sees, so a swap of the entity's
+    /// file this frame finds it here.
+    drawn_nodes: std::collections::HashMap<Entity, Entity>,
+    /// The mesh file a swap this frame gave an entity (none: it draws no
+    /// file now): queued, not yet a component a query sees, so a later
+    /// swap of the entity this frame reads it here.
+    sources: std::collections::HashMap<Entity, Option<GltfSource>>,
 }
 
 impl PendingGltfLoads {
+    /// The workspace's store of mesh files.
+    pub(crate) fn set_store(&mut self, store: PathBuf) {
+        self.store = Some(store);
+    }
+
+    /// The workspace's store of mesh files, once the app has started.
+    pub(crate) fn store(&self) -> Option<&Path> {
+        self.store.as_deref()
+    }
+
+    /// Have the next spawn of entity `id` draw `drawn` instead of loading
+    /// its file: the file's own mesh and material, already in memory.
+    pub(crate) fn draw_now(&mut self, id: wt::EntityId, drawn: super::generated::Drawn) {
+        self.drawn.insert(id.0, drawn);
+    }
+
+    fn take_drawn(&mut self, id: wt::EntityId) -> Option<super::generated::Drawn> {
+        self.drawn.remove(&id.0)
+    }
+
+    /// The end of a frame's commands: what no spawn took is dropped, and
+    /// the nodes drawn and the sources swapped are what a query sees from
+    /// now on.
+    fn end_frame(&mut self) {
+        self.drawn.clear();
+        self.drawn_nodes.clear();
+        self.sources.clear();
+    }
+
+    /// The mesh file `entity` draws now: a swap's this frame, else
+    /// `queried`, what a query shows.
+    fn source_now(&self, entity: Entity, queried: Option<&GltfSource>) -> Option<GltfSource> {
+        match self.sources.get(&entity) {
+            Some(swapped) => swapped.clone(),
+            None => queried.cloned(),
+        }
+    }
+
+    /// Mark a file a load draws or a save copies as used now, when it is in
+    /// the store, so the startup sweep keeps it.
+    pub(crate) fn used(&self, path: &Path) {
+        if !self.store.as_deref().is_some_and(|s| path.starts_with(s)) {
+            return;
+        }
+        super::mesh_file::touch(path);
+        // The bytes are the same: a digest read before the touch holds.
+        if let Ok(meta) = std::fs::metadata(path)
+            && let Ok(mut digests) = self.digests.lock()
+            && let Some(d) = digests.get_mut(path)
+            && d.stamp.0 == meta.len()
+        {
+            d.stamp.1 = meta.modified().ok();
+        }
+    }
+
+    /// Drop the loads queued to fill `target`: a newer file replaces them.
+    fn cancel_fills(&mut self, target: Entity) {
+        self.queue.retain(|l| l.target != Some(target));
+    }
+
+    /// Whether a queued file is still on its way: one that failed to load
+    /// will never arrive, and is not waited for.
+    fn loading(&self, asset_server: &AssetServer) -> bool {
+        self.queue.iter().any(|l| {
+            !asset_server.is_loaded_with_dependencies(&l.handle)
+                && !asset_server.load_state(&l.handle).is_failed()
+        })
+    }
+
+    /// A world loaded or saved this session: its `assets/` is searched for
+    /// hash-named files before the worlds before it.
+    pub(crate) fn add_world(&mut self, world_dir: &Path) {
+        let assets = world_dir.join("assets");
+        self.worlds.retain(|w| *w != assets);
+        self.worlds.insert(0, assets);
+    }
+
+    /// Where a mesh reference is on disk: as [`resolve_mesh_asset_path`]
+    /// has it; for a hash-named reference, the first of that, the store
+    /// and the worlds' `assets/` whose bytes are what the name promises,
+    /// else the first that exists, so the load says what is wrong.
+    pub(crate) fn resolve(&self, world_dir: Option<&Path>, reference: &str) -> PathBuf {
+        let direct = resolve_mesh_asset_path(world_dir, reference);
+        let Some(digest) = super::mesh_file::digest_of(reference) else {
+            return direct;
+        };
+        let found: Vec<PathBuf> = std::iter::once(direct.clone())
+            .chain(
+                self.store
+                    .iter()
+                    .chain(&self.worlds)
+                    .map(|dir| dir.join(reference)),
+            )
+            .filter(|p| p.is_file())
+            .collect();
+        found
+            .iter()
+            .find(|p| self.file_digest(p).as_deref() == Some(digest))
+            .or(found.first())
+            .cloned()
+            .unwrap_or(direct)
+    }
+
+    /// The digest of the file at `path`, read once while its length and
+    /// time stay the same, right or wrong.
+    fn file_digest(&self, path: &Path) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        let stamp = (meta.len(), meta.modified().ok());
+        let mut digests = self.digests.lock().ok()?;
+        if let Some(d) = digests.get(path)
+            && d.stamp == stamp
+        {
+            return Some(d.digest.clone());
+        }
+        let digest = super::extras::file_sha256(path)?;
+        digests.insert(
+            path.to_path_buf(),
+            FileDigest {
+                stamp,
+                digest: digest.clone(),
+            },
+        );
+        Some(digest)
+    }
+
+    /// Whether the file at `path` is not the one `mesh` promises, as its
+    /// digest is read once while the file stays the same.
+    fn digest_differs(&mut self, path: &Path, mesh: &wt::MeshAssetRef) -> Option<String> {
+        mesh.sha256.as_ref()?;
+        let digest = self.file_digest(path)?;
+        (!mesh.matches_digest(&digest)).then_some(digest)
+    }
     /// Fill an entity already in the scene with a glTF scene once the
     /// asset server has it — a world entity whose mesh file changed.
     pub(crate) fn fill(
@@ -360,6 +524,30 @@ impl PendingGltfLoads {
             target: Some(target),
         });
     }
+}
+
+/// Where the workspace keeps mesh files placed but not yet saved.
+pub(crate) fn mesh_store_dir(workspace: &Path) -> PathBuf {
+    workspace.join("cache").join("assets")
+}
+
+/// How long a mesh file stays in the workspace's store with nothing using
+/// it: a placement not saved within it is gone at the next start.
+const MESH_STORE_KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+/// Point the glTF loads at the workspace's store of mesh files, and sweep
+/// it of files nothing has used for 30 days: at startup only, never while
+/// Gen runs, and never in a world's own `assets/`.
+fn init_mesh_store(workspace: Res<GenWorkspace>, mut pending: ResMut<PendingGltfLoads>) {
+    let store = mesh_store_dir(&workspace.path);
+    let removed = super::mesh_file::sweep(&store, MESH_STORE_KEEP);
+    if removed > 0 {
+        tracing::info!(
+            "Removed {removed} mesh file(s) unused for 30 days from {}",
+            store.display()
+        );
+    }
+    pending.set_store(store);
 }
 
 /// Deferred world setup — applied after a world's glTF scene finishes spawning.
@@ -514,6 +702,7 @@ pub fn setup_gen_app(
         .add_systems(
             Startup,
             (
+                init_mesh_store.before(load_initial_scene),
                 setup_default_scene,
                 load_initial_scene,
                 audio::init_audio_engine,
@@ -561,7 +750,6 @@ pub fn setup_gen_app(
         // P3: Terrain & landscape plugins
         .add_plugins(crate::terrain::TerrainPlugin)
         .add_plugins(crate::terrain::SkyPlugin)
-        .add_plugins(crate::terrain::WaterPlugin)
         .add_plugins(crate::terrain::FoliagePlugin)
         .add_plugins(crate::terrain::PathPlugin)
         // P4: UI plugins
@@ -715,6 +903,7 @@ struct GenCommandParams<'w, 's> {
     visibility_query: Query<'w, 's, &'static Visibility>,
     material_handles: Query<'w, 's, &'static MeshMaterial3d<StandardMaterial>>,
     mesh_handles: Query<'w, 's, &'static Mesh3d>,
+    labels: Query<'w, 's, (), With<crate::ui::EntityLabel>>,
     behaviors_query: Query<'w, 's, &'static mut EntityBehaviors>,
     parametric_shapes: Query<'w, 's, &'static ParametricShape>,
     directional_lights: Query<'w, 's, &'static DirectionalLight>,
@@ -753,6 +942,7 @@ struct GenCommandParams<'w, 's> {
     authored: Query<'w, 's, &'static super::extras::Authored>,
     creation_library: ResMut<'w, super::extras::CreationLibrary>,
     save_marks: Query<'w, 's, super::world::SaveMarks>,
+    not_drawn: Query<'w, 's, (), super::generated::NotDrawn>,
 }
 
 /// Build a `SnapshotQueries` from `GenCommandParams`. Used in many dispatch arms.
@@ -835,6 +1025,7 @@ fn process_gen_commands(
                 &params.audio_engine,
                 &params.tier_q,
                 &params.role_q,
+                &params.gltf_sources,
             ),
             GenCommand::EntityInfo { name } => handle_entity_info(
                 &name,
@@ -866,6 +1057,7 @@ fn process_gen_commands(
             } => {
                 params.pending_screenshots.queue.push(PendingScreenshot {
                     frames_remaining: wait_frames,
+                    load_frames: 0,
                     width,
                     height,
                     path: None,
@@ -1052,6 +1244,26 @@ fn process_gen_commands(
                 ) {
                     break 'batch GenResponse::Error { message };
                 }
+                // A mesh file's material edit refused without writing
+                // anything refuses the batch, as a missing entity does;
+                // only a new file that cannot be written fails its item.
+                for cmd in &entities {
+                    let Some(e) = params.registry.get_entity(&cmd.name) else {
+                        continue;
+                    };
+                    let Some(id) = params.registry.get_id(e) else {
+                        continue;
+                    };
+                    let record = snapshot_now(&cmd.name, e, id, &params, &pending);
+                    if let Err(message) = read_mesh_edit(cmd, &record, &params) {
+                        break 'batch GenResponse::Error {
+                            message: format!(
+                                "{}; nothing in the batch was changed",
+                                refusal_reason(&message)
+                            ),
+                        };
+                    }
+                }
                 let mut results = Vec::with_capacity(entities.len());
                 let mut undo_ops = Vec::new();
                 let mut redo_ops = Vec::new();
@@ -1061,8 +1273,15 @@ fn process_gen_commands(
                     let (resp, record, npc) =
                         modify_entity(&cmd, &mut params, &mut commands, &mut pending);
                     match &resp {
-                        GenResponse::Modified { name } => {
-                            results.push(format!("Modified: {}", name));
+                        GenResponse::Modified { name } | GenResponse::MeshModified { name, .. } => {
+                            match &resp {
+                                GenResponse::MeshModified { notes, .. } => results.push(format!(
+                                    "Modified: {} ({})",
+                                    name,
+                                    notes.join("; ")
+                                )),
+                                _ => results.push(format!("Modified: {}", name)),
+                            }
                             if let Some((old_we, new_we)) = record {
                                 let id = old_we.id;
                                 if let Some((before, after)) = npc {
@@ -1329,15 +1548,9 @@ fn process_gen_commands(
                 }
                 resp
             }
-            GenCommand::SpawnMesh(cmd) => handle_spawn_mesh(
-                cmd,
-                &mut commands,
-                &mut params.meshes,
-                &mut params.materials,
-                &mut params.registry,
-                &mut params.next_entity_id,
-                &mut pending,
-            ),
+            GenCommand::SpawnMesh(cmd) => {
+                handle_spawn_mesh(cmd, &mut params, &mut commands, &mut pending)
+            }
             GenCommand::ExportScreenshot {
                 path,
                 width,
@@ -1345,6 +1558,7 @@ fn process_gen_commands(
             } => {
                 params.pending_screenshots.queue.push(PendingScreenshot {
                     frames_remaining: 3,
+                    load_frames: 0,
                     width,
                     height,
                     path: Some(PathBuf::from(path)),
@@ -1363,6 +1577,8 @@ fn process_gen_commands(
                 &params.transforms,
                 &params.gen_entities,
                 &params.parent_query,
+                &params.children_query,
+                &params.labels,
                 &params.material_handles,
                 &params.materials,
                 &params.mesh_handles,
@@ -1745,7 +1961,7 @@ fn process_gen_commands(
                         [srgba.red, srgba.green, srgba.blue, srgba.alpha]
                     }),
                 };
-                super::world::handle_save_world(
+                let saved = super::world::handle_save_world(
                     cmd,
                     &params.workspace,
                     &params.registry,
@@ -1775,7 +1991,13 @@ fn process_gen_commands(
                     &params.authored,
                     &params.creation_library,
                     &params.save_marks,
-                )
+                    &params.pending_gltf,
+                );
+                // Its mesh files are found there from now on.
+                if let GenResponse::WorldSaved { path, .. } = &saved {
+                    params.pending_gltf.add_world(Path::new(path));
+                }
+                saved
             }
             GenCommand::ExportWorld { format } => handle_export_world(
                 format.as_deref(),
@@ -1784,6 +2006,8 @@ fn process_gen_commands(
                 &params.transforms,
                 &params.gen_entities,
                 &params.parent_query,
+                &params.children_query,
+                &params.labels,
                 &params.material_handles,
                 &params.materials,
                 &params.mesh_handles,
@@ -1852,6 +2076,11 @@ fn process_gen_commands(
                                 ..Default::default()
                             };
                         }
+                        // Its mesh files are found there from now on, by
+                        // an undo or a session as well as by this load.
+                        params
+                            .pending_gltf
+                            .add_world(Path::new(&world_load.world_path));
                         // Its sound files, like its song, are in its
                         // `assets/` folder.
                         params.audio_engine.set_assets_dir(Some(
@@ -2029,6 +2258,11 @@ fn process_gen_commands(
                 &mut params.audio_engine,
                 &mut pending,
                 &params.dialogues,
+                &MarkQueries {
+                    role: &params.role_q,
+                    tier: &params.tier_q,
+                    blockout: &params.blockout_generated_q,
+                },
             ),
             GenCommand::Redo => handle_redo(
                 &params.parent_query,
@@ -2044,6 +2278,11 @@ fn process_gen_commands(
                 &mut params.audio_engine,
                 &mut pending,
                 &params.dialogues,
+                &MarkQueries {
+                    role: &params.role_q,
+                    tier: &params.tier_q,
+                    blockout: &params.blockout_generated_q,
+                },
             ),
             GenCommand::UndoInfo => GenResponse::UndoInfoResult {
                 undo_count: params.undo_stack.history.undo_count(),
@@ -2433,10 +2672,11 @@ fn process_gen_commands(
             }
 
             // Tier 12: Terrain & Landscape (P3)
-            GenCommand::AddTerrain(p) => {
+            GenCommand::AddTerrain(p) => 'terrain: {
+                let mut p = p.with_seed();
+                p.resolution = p.resolution.clamp(1, crate::terrain::MAX_RESOLUTION);
                 let (wid, name) =
                     placed_id("Terrain", &params.registry, &mut params.next_entity_id);
-                let mesh = params.meshes.add(crate::terrain::generate_terrain_mesh(&p));
                 let color = match p.material {
                     crate::terrain::TerrainMaterial::Grass => Color::srgb(0.3, 0.6, 0.2),
                     crate::terrain::TerrainMaterial::Sand => Color::srgb(0.76, 0.7, 0.5),
@@ -2444,146 +2684,148 @@ fn process_gen_commands(
                     crate::terrain::TerrainMaterial::Rock => Color::srgb(0.5, 0.5, 0.5),
                     crate::terrain::TerrainMaterial::Custom => Color::srgb(0.6, 0.6, 0.6),
                 };
-                let material = params.materials.add(StandardMaterial {
-                    base_color: color,
-                    perceptual_roughness: 0.9,
-                    ..default()
-                });
-                let transform = Transform::from_translation(p.position);
-                let entity = commands
-                    .spawn((
-                        Name::new(name.clone()),
-                        GenEntity {
-                            entity_type: GenEntityType::Primitive,
-                            world_id: wid,
-                        },
-                        Mesh3d(mesh),
-                        MeshMaterial3d(material),
-                        transform,
-                        Visibility::default(),
-                        crate::terrain::Terrain {
-                            size: p.size,
-                            resolution: p.resolution,
-                            height_scale: p.height_scale,
-                            noise_type: p.noise_type,
-                            noise_frequency: p.noise_frequency,
-                            noise_octaves: p.noise_octaves,
-                            seed: p.seed.unwrap_or_else(rand::random::<u32>),
-                        },
-                    ))
-                    .id();
-                register_spawned(
-                    &mut params.registry,
-                    &mut pending,
-                    name.clone(),
-                    entity,
-                    wid,
-                    transform,
-                    None,
-                );
-                GenResponse::Spawned {
-                    name,
-                    entity_id: wid.0,
-                }
-            }
-            GenCommand::AddWater(p) => {
-                let (wid, name) = placed_id("Water", &params.registry, &mut params.next_entity_id);
-                let mesh = params.meshes.add(crate::terrain::generate_water_mesh(&p));
-                let hex = p.color.trim_start_matches('#');
-                let (r, g, b) = if hex.len() == 6 {
-                    (
-                        u8::from_str_radix(&hex[0..2], 16).unwrap_or(35) as f32 / 255.0,
-                        u8::from_str_radix(&hex[2..4], 16).unwrap_or(137) as f32 / 255.0,
-                        u8::from_str_radix(&hex[4..6], 16).unwrap_or(218) as f32 / 255.0,
+                let terrain = terrain_component(&p);
+                let entity = if matches!(p.noise_type, crate::terrain::NoiseType::Flat)
+                    && fits_plane(p.size)
+                {
+                    // Every height is 0: the format's plane. One wider
+                    // than a shape may be is a mesh file, as heights are.
+                    spawn_flat_terrain(
+                        wid,
+                        &name,
+                        &p,
+                        color,
+                        &mut params,
+                        &mut commands,
+                        &mut pending,
                     )
                 } else {
-                    (0.14, 0.54, 0.85)
+                    // A heightfield: a mesh file.
+                    let material = StandardMaterial {
+                        base_color: color,
+                        perceptual_roughness: 0.9,
+                        ..default()
+                    };
+                    let written = match write_generated(
+                        crate::terrain::generate_terrain_mesh(&p),
+                        super::mesh_file::Layout::Single,
+                        &material,
+                        &mut params,
+                    ) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            break 'terrain GenResponse::Error {
+                                message: format!("Terrain not placed: {e}"),
+                            };
+                        }
+                    };
+                    spawn_generated(
+                        placed_record(wid, &name, p.position),
+                        &written,
+                        &mut params,
+                        &mut commands,
+                        &mut pending,
+                    )
                 };
-                let material = params.materials.add(StandardMaterial {
-                    base_color: Color::srgba(r, g, b, p.opacity),
-                    alpha_mode: AlphaMode::Blend,
-                    perceptual_roughness: 0.1,
-                    ..default()
-                });
-                let pos = p.position.unwrap_or(Vec3::new(0.0, p.height, 0.0));
-                let transform = Transform::from_translation(pos);
-                let entity = commands
-                    .spawn((
-                        Name::new(name.clone()),
-                        GenEntity {
-                            entity_type: GenEntityType::Primitive,
-                            world_id: wid,
-                        },
-                        crate::terrain::Water {
-                            wave_speed: p.wave_speed,
-                            wave_height: p.wave_height,
-                            base_height: p.height,
-                        },
-                        Mesh3d(mesh),
-                        MeshMaterial3d(material),
-                        transform,
-                        Visibility::default(),
-                    ))
-                    .id();
-                register_spawned(
-                    &mut params.registry,
-                    &mut pending,
-                    name.clone(),
-                    entity,
-                    wid,
-                    transform,
-                    None,
-                );
+                commands.entity(entity).insert(terrain);
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
                 }
             }
-            GenCommand::AddPath(p) => {
+            GenCommand::AddWater(p) => 'water: {
+                let (wid, name) = placed_id("Water", &params.registry, &mut params.next_entity_id);
+                // A plane at its height, whose waves are the format's bobs,
+                // so every reader and every respawn has them.
+                let c = crate::terrain::parse_water_color(&p.color)
+                    .unwrap_or(Color::srgb(0.14, 0.54, 0.85))
+                    .to_srgba();
+                let at = p.position.unwrap_or(Vec3::ZERO);
+                // A plane's or a file's, the same: within 0..1, which the
+                // tool's answer says when it was not.
+                let opacity = p.opacity.clamp(0.0, 1.0);
+                let mut record = placed_record(wid, &name, Vec3::new(at.x, p.height, at.z));
+                record.behaviors = crate::terrain::wave_bobs(p.wave_speed, p.wave_height);
+                if fits_plane(p.size) {
+                    record.shape = Some(wt::Shape::Plane {
+                        x: p.size.x,
+                        z: p.size.y,
+                    });
+                    record.material = Some(wt::MaterialDef {
+                        color: [c.red, c.green, c.blue, opacity],
+                        roughness: 0.1,
+                        alpha_mode: Some(wt::AlphaModeDef::Blend),
+                        ..Default::default()
+                    });
+                    spawn_placed(record, &mut params, &mut commands, &mut pending);
+                } else {
+                    // Wider than the format lets a shape be: a mesh file.
+                    let material = StandardMaterial {
+                        base_color: Color::srgba(c.red, c.green, c.blue, opacity),
+                        perceptual_roughness: 0.1,
+                        alpha_mode: AlphaMode::Blend,
+                        ..default()
+                    };
+                    let mesh = Plane3d::default().mesh().size(p.size.x, p.size.y).build();
+                    let written = match write_generated(
+                        mesh,
+                        super::mesh_file::Layout::Single,
+                        &material,
+                        &mut params,
+                    ) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            break 'water GenResponse::Error {
+                                message: format!("Water not placed: {e}"),
+                            };
+                        }
+                    };
+                    spawn_generated(record, &written, &mut params, &mut commands, &mut pending);
+                }
+                GenResponse::Spawned {
+                    name,
+                    entity_id: wid.0,
+                }
+            }
+            GenCommand::AddPath(p) => 'path: {
                 let (wid, name) = placed_id("Path", &params.registry, &mut params.next_entity_id);
-                let path_width = p.width;
-                // Mesh is in local space relative to first waypoint
+                // A ribbon, local to its first waypoint: a mesh file.
                 let origin = crate::terrain::path_origin(&p);
-                let mesh = params.meshes.add(crate::terrain::generate_path_mesh(&p));
-                let material = params.materials.add(StandardMaterial {
+                let material = StandardMaterial {
                     base_color: crate::terrain::get_path_material_color(p.material),
                     perceptual_roughness: 0.85,
                     ..default()
-                });
-                let transform = Transform::from_translation(origin);
-                let entity = commands
-                    .spawn((
-                        Name::new(name.clone()),
-                        GenEntity {
-                            entity_type: GenEntityType::Primitive,
-                            world_id: wid,
-                        },
-                        crate::terrain::Path { width: path_width },
-                        Mesh3d(mesh),
-                        MeshMaterial3d(material),
-                        transform,
-                        Visibility::default(),
-                    ))
-                    .id();
-                register_spawned(
-                    &mut params.registry,
+                };
+                let written = match write_generated(
+                    crate::terrain::generate_path_mesh(&p),
+                    super::mesh_file::Layout::Single,
+                    &material,
+                    &mut params,
+                ) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        break 'path GenResponse::Error {
+                            message: format!("Path not placed: {e}"),
+                        };
+                    }
+                };
+                let entity = spawn_generated(
+                    placed_record(wid, &name, origin),
+                    &written,
+                    &mut params,
+                    &mut commands,
                     &mut pending,
-                    name.clone(),
-                    entity,
-                    wid,
-                    transform,
-                    None,
                 );
+                commands
+                    .entity(entity)
+                    .insert(crate::terrain::Path { width: p.width });
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
                 }
             }
-            GenCommand::AddFoliage(p) => {
+            GenCommand::AddFoliage(p) => 'foliage: {
                 let points = crate::terrain::generate_foliage_points(&p);
-                let foliage_mesh = params
-                    .meshes
-                    .add(crate::terrain::generate_foliage_mesh(p.foliage_type));
                 let color = match p.foliage_type {
                     crate::terrain::FoliageType::Tree => Color::srgb(0.2, 0.5, 0.15),
                     crate::terrain::FoliageType::Bush => Color::srgb(0.25, 0.55, 0.2),
@@ -2591,51 +2833,42 @@ fn process_gen_commands(
                     crate::terrain::FoliageType::Flower => Color::srgb(0.8, 0.3, 0.5),
                     crate::terrain::FoliageType::Rock => Color::srgb(0.5, 0.5, 0.5),
                 };
-                let foliage_material = params.materials.add(StandardMaterial {
+                let material = StandardMaterial {
                     base_color: color,
                     ..default()
-                });
+                };
                 let count = points.len();
-                // Spawn parent group
                 let (wid, name) =
                     placed_id("Foliage", &params.registry, &mut params.next_entity_id);
-                let transform = Transform::from_translation(p.area.center);
-                let parent_entity = commands
-                    .spawn((
-                        Name::new(name.clone()),
-                        GenEntity {
-                            entity_type: GenEntityType::Group,
-                            world_id: wid,
-                        },
-                        crate::terrain::Foliage {
-                            foliage_type: p.foliage_type,
-                        },
-                        transform,
-                        Visibility::default(),
-                    ))
-                    .id();
-                // Spawn each foliage instance as child
-                for pt in &points {
-                    commands.spawn((
-                        Mesh3d(foliage_mesh.clone()),
-                        MeshMaterial3d(foliage_material.clone()),
-                        Transform::from_translation(*pt),
-                        Visibility::default(),
-                        ChildOf(parent_entity),
-                    ));
-                }
-                register_spawned(
-                    &mut params.registry,
+                // One mesh file for the patch: its node draws nothing, and
+                // each child node draws the mesh at its point less the centre
+                // the patch stands at.
+                let at = points.iter().map(|pt| *pt - p.area.center).collect();
+                let written = match write_generated(
+                    crate::terrain::generate_foliage_mesh(p.foliage_type),
+                    super::mesh_file::Layout::Instances(at),
+                    &material,
+                    &mut params,
+                ) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        break 'foliage GenResponse::Error {
+                            message: format!("Foliage not placed: {e}"),
+                        };
+                    }
+                };
+                let entity = spawn_generated(
+                    placed_record(wid, &name, p.area.center),
+                    &written,
+                    &mut params,
+                    &mut commands,
                     &mut pending,
-                    name.clone(),
-                    parent_entity,
-                    wid,
-                    transform,
-                    None,
                 );
-                // A history entry like any spawn's: its undo removes the
-                // patch and the instances under it. The record holds no
-                // instances, so a redo brings back the group alone.
+                commands.entity(entity).insert(crate::terrain::Foliage {
+                    foliage_type: p.foliage_type,
+                });
+                // A history entry like any spawn's; its record names the
+                // file, so an undo, a redo and a save keep every instance.
                 GenResponse::FoliageSpawned {
                     name,
                     entity_id: wid.0,
@@ -3134,8 +3367,9 @@ fn process_gen_commands(
                 show_debug_volumes,
                 generate_terrain,
                 generate_paths,
-            } => {
+            } => 'blockout: {
                 let mut entities_spawned = 0usize;
+                let mut notes = Vec::new();
 
                 // Store the blockout as a resource
                 commands.insert_resource(crate::worldgen::CurrentBlockout { spec: spec.clone() });
@@ -3174,12 +3408,9 @@ fn process_gen_commands(
                         _ => crate::terrain::TerrainMaterial::Grass,
                     };
 
-                    let mut tp = terrain_params;
+                    let mut tp = terrain_params.with_seed();
                     tp.material = material;
 
-                    let mesh = params
-                        .meshes
-                        .add(crate::terrain::generate_terrain_mesh(&tp));
                     let color = match tp.material {
                         crate::terrain::TerrainMaterial::Grass => Color::srgb(0.3, 0.6, 0.2),
                         crate::terrain::TerrainMaterial::Sand => Color::srgb(0.76, 0.7, 0.5),
@@ -3187,52 +3418,66 @@ fn process_gen_commands(
                         crate::terrain::TerrainMaterial::Rock => Color::srgb(0.5, 0.48, 0.45),
                         crate::terrain::TerrainMaterial::Custom => Color::srgb(0.5, 0.5, 0.5),
                     };
-                    let mat = params.materials.add(StandardMaterial {
-                        base_color: color,
-                        perceptual_roughness: 0.9,
-                        ..default()
-                    });
                     let (wid, name) = placed_id(
                         "blockout_terrain",
                         &params.registry,
                         &mut params.next_entity_id,
                     );
-                    let transform = Transform::from_translation(tp.position);
-                    let entity = commands
-                        .spawn((
-                            Mesh3d(mesh),
-                            MeshMaterial3d(mat),
-                            transform,
-                            crate::gen3d::registry::GenEntity {
-                                entity_type: crate::gen3d::registry::GenEntityType::Primitive,
-                                world_id: wid,
-                            },
-                            crate::terrain::Terrain {
-                                size: tp.size,
-                                resolution: tp.resolution,
-                                height_scale: tp.height_scale,
-                                noise_type: tp.noise_type,
-                                noise_frequency: tp.noise_frequency,
-                                noise_octaves: tp.noise_octaves,
-                                seed: tp.seed.unwrap_or(0),
-                            },
-                            crate::worldgen::BlockoutGenerated {
-                                region_id: "_terrain".to_string(),
-                                pass: "terrain".to_string(),
-                            },
-                            crate::worldgen::SemanticRole::Ground,
-                        ))
-                        .id();
-                    register_spawned(
-                        &mut params.registry,
-                        &mut pending,
-                        name.clone(),
-                        entity,
-                        wid,
-                        transform,
-                        None,
+                    let markers = (
+                        terrain_component(&tp),
+                        crate::worldgen::BlockoutGenerated {
+                            region_id: "_terrain".to_string(),
+                            pass: "terrain".to_string(),
+                        },
+                        crate::worldgen::SemanticRole::Ground,
                     );
-                    entities_spawned += 1;
+                    if matches!(tp.noise_type, crate::terrain::NoiseType::Flat)
+                        && fits_plane(tp.size)
+                    {
+                        let entity = spawn_flat_terrain(
+                            wid,
+                            &name,
+                            &tp,
+                            color,
+                            &mut params,
+                            &mut commands,
+                            &mut pending,
+                        );
+                        commands.entity(entity).insert(markers);
+                        entities_spawned += 1;
+                    } else {
+                        let material = StandardMaterial {
+                            base_color: color,
+                            perceptual_roughness: 0.9,
+                            ..default()
+                        };
+                        if matches!(tp.noise_type, crate::terrain::NoiseType::Flat) {
+                            notes.push(too_wide_note(&name, &[tp.size.x, tp.size.y]));
+                        }
+                        match write_generated(
+                            crate::terrain::generate_terrain_mesh(&tp),
+                            super::mesh_file::Layout::Single,
+                            &material,
+                            &mut params,
+                        ) {
+                            Ok(written) => {
+                                let entity = spawn_generated(
+                                    placed_record(wid, &name, tp.position),
+                                    &written,
+                                    &mut params,
+                                    &mut commands,
+                                    &mut pending,
+                                );
+                                commands.entity(entity).insert(markers);
+                                entities_spawned += 1;
+                            }
+                            Err(e) => {
+                                break 'blockout GenResponse::Error {
+                                    message: format!("Blockout not applied: its terrain: {e}"),
+                                };
+                            }
+                        }
+                    }
                 }
 
                 // 2. Spawn region debug volumes
@@ -3255,104 +3500,91 @@ fn process_gen_commands(
                         let sz = region.bounds.size[1];
                         let height = 10.0;
 
-                        let mesh = params.meshes.add(Cuboid::new(sx, height, sz));
-                        let mat = params.materials.add(StandardMaterial {
-                            base_color: color,
-                            alpha_mode: AlphaMode::Blend,
-                            unlit: true,
-                            ..default()
-                        });
-
                         let (wid, name) = placed_id(
                             &format!("blockout_region_{}", region.id),
                             &params.registry,
                             &mut params.next_entity_id,
                         );
-                        let transform = Transform::from_xyz(cx, height / 2.0, cz);
-                        let entity = commands
-                            .spawn((
-                                Mesh3d(mesh),
-                                MeshMaterial3d(mat),
-                                transform,
-                                crate::gen3d::registry::GenEntity {
-                                    entity_type: crate::gen3d::registry::GenEntityType::Primitive,
-                                    world_id: wid,
-                                },
-                                crate::worldgen::BlockoutVolume {
-                                    region_id: region.id.clone(),
-                                    role: "region".to_string(),
-                                    hint: String::new(),
-                                },
-                                crate::worldgen::BlockoutGenerated {
-                                    region_id: region.id.clone(),
-                                    pass: "volume".to_string(),
-                                },
-                            ))
-                            .id();
-                        register_spawned(
-                            &mut params.registry,
-                            &mut pending,
-                            name.clone(),
-                            entity,
+                        let entity = match place_blockout_box(
                             wid,
-                            transform,
-                            None,
-                        );
+                            &name,
+                            Vec3::new(cx, height / 2.0, cz),
+                            [sx, height, sz],
+                            color,
+                            &mut params,
+                            &mut commands,
+                            &mut pending,
+                            &mut notes,
+                        ) {
+                            Ok(entity) => entity,
+                            Err(e) => {
+                                break 'blockout GenResponse::Error {
+                                    message: format!(
+                                        "Blockout stopped at region '{}': {e}; \
+                                         {entities_spawned} entities were placed before it",
+                                        region.id
+                                    ),
+                                };
+                            }
+                        };
+                        commands.entity(entity).insert((
+                            crate::worldgen::BlockoutVolume {
+                                region_id: region.id.clone(),
+                                role: "region".to_string(),
+                                hint: String::new(),
+                            },
+                            crate::worldgen::BlockoutGenerated {
+                                region_id: region.id.clone(),
+                                pass: "volume".to_string(),
+                            },
+                        ));
                         entities_spawned += 1;
 
                         // Spawn hero slot markers (gold translucent boxes)
                         for slot in &region.hero_slots {
-                            let slot_mesh = params.meshes.add(Cuboid::new(
-                                slot.size[0],
-                                slot.size[1],
-                                slot.size[2],
-                            ));
-                            let slot_mat = params.materials.add(StandardMaterial {
-                                base_color: Color::srgba(1.0, 0.85, 0.3, 0.25),
-                                alpha_mode: AlphaMode::Blend,
-                                unlit: true,
-                                ..default()
-                            });
                             let (slot_wid, slot_name) = placed_id(
                                 &format!("blockout_hero_{}", region.id),
                                 &params.registry,
                                 &mut params.next_entity_id,
                             );
-                            let transform = Transform::from_xyz(
-                                slot.position[0],
-                                slot.position[1] + slot.size[1] / 2.0,
-                                slot.position[2],
-                            );
-                            let slot_entity = commands
-                                .spawn((
-                                    Mesh3d(slot_mesh),
-                                    MeshMaterial3d(slot_mat),
-                                    transform,
-                                    crate::gen3d::registry::GenEntity {
-                                        entity_type:
-                                            crate::gen3d::registry::GenEntityType::Primitive,
-                                        world_id: slot_wid,
-                                    },
-                                    crate::worldgen::BlockoutVolume {
-                                        region_id: region.id.clone(),
-                                        role: slot.role.clone(),
-                                        hint: slot.hint.clone(),
-                                    },
-                                    crate::worldgen::BlockoutGenerated {
-                                        region_id: region.id.clone(),
-                                        pass: "hero".to_string(),
-                                    },
-                                ))
-                                .id();
-                            register_spawned(
-                                &mut params.registry,
-                                &mut pending,
-                                slot_name.clone(),
-                                slot_entity,
+                            let slot_entity = match place_blockout_box(
                                 slot_wid,
-                                transform,
-                                None,
-                            );
+                                &slot_name,
+                                Vec3::new(
+                                    slot.position[0],
+                                    slot.position[1] + slot.size[1] / 2.0,
+                                    slot.position[2],
+                                ),
+                                slot.size,
+                                Color::srgba(1.0, 0.85, 0.3, 0.25),
+                                &mut params,
+                                &mut commands,
+                                &mut pending,
+                                &mut notes,
+                            ) {
+                                Ok(entity) => entity,
+                                Err(e) => {
+                                    break 'blockout GenResponse::Error {
+                                        message: format!(
+                                            "Blockout stopped at a hero slot of region \
+                                             '{}': {e}; {entities_spawned} entities were \
+                                             placed before it",
+                                            region.id
+                                        ),
+                                    };
+                                }
+                            };
+                            commands.entity(slot_entity).insert((
+                                crate::worldgen::BlockoutVolume {
+                                    region_id: region.id.clone(),
+                                    role: slot.role.clone(),
+                                    hint: slot.hint.clone(),
+                                },
+                                crate::worldgen::BlockoutGenerated {
+                                    region_id: region.id.clone(),
+                                    pass: "hero".to_string(),
+                                },
+                            ));
                             entities_spawned += 1;
                         }
                     }
@@ -3399,9 +3631,6 @@ fn process_gen_commands(
                             };
 
                             let origin = crate::terrain::path_origin(&path_params);
-                            let mesh = params
-                                .meshes
-                                .add(crate::terrain::generate_path_mesh(&path_params));
                             let color = match path_params.material {
                                 crate::terrain::PathMaterial::Dirt => Color::srgb(0.55, 0.42, 0.28),
                                 crate::terrain::PathMaterial::Stone
@@ -3411,47 +3640,48 @@ fn process_gen_commands(
                                 crate::terrain::PathMaterial::Wood => Color::srgb(0.55, 0.35, 0.2),
                                 crate::terrain::PathMaterial::Custom => Color::srgb(0.5, 0.5, 0.5),
                             };
-                            let mat = params.materials.add(StandardMaterial {
+                            let material = StandardMaterial {
                                 base_color: color,
                                 perceptual_roughness: 0.95,
                                 ..default()
-                            });
-
+                            };
+                            let written = match write_generated(
+                                crate::terrain::generate_path_mesh(&path_params),
+                                super::mesh_file::Layout::Single,
+                                &material,
+                                &mut params,
+                            ) {
+                                Ok(w) => w,
+                                Err(e) => {
+                                    break 'blockout GenResponse::Error {
+                                        message: format!(
+                                            "Blockout stopped at the path from '{}' to '{}': \
+                                             {e}; {entities_spawned} entities were placed \
+                                             before it",
+                                            path_conn.from, path_conn.to
+                                        ),
+                                    };
+                                }
+                            };
                             let (wid, name) = placed_id(
                                 &format!("blockout_path_{}_to_{}", path_conn.from, path_conn.to),
                                 &params.registry,
                                 &mut params.next_entity_id,
                             );
-                            let transform = Transform::from_translation(origin);
-                            let entity = commands
-                                .spawn((
-                                    Mesh3d(mesh),
-                                    MeshMaterial3d(mat),
-                                    transform,
-                                    crate::gen3d::registry::GenEntity {
-                                        entity_type:
-                                            crate::gen3d::registry::GenEntityType::Primitive,
-                                        world_id: wid,
-                                    },
-                                    crate::worldgen::BlockoutGenerated {
-                                        region_id: format!(
-                                            "path_{}_{}",
-                                            path_conn.from, path_conn.to
-                                        ),
-                                        pass: "path".to_string(),
-                                    },
-                                    crate::worldgen::SemanticRole::Ground,
-                                ))
-                                .id();
-                            register_spawned(
-                                &mut params.registry,
+                            let entity = spawn_generated(
+                                placed_record(wid, &name, origin),
+                                &written,
+                                &mut params,
+                                &mut commands,
                                 &mut pending,
-                                name.clone(),
-                                entity,
-                                wid,
-                                transform,
-                                None,
                             );
+                            commands.entity(entity).insert((
+                                crate::worldgen::BlockoutGenerated {
+                                    region_id: format!("path_{}_{}", path_conn.from, path_conn.to),
+                                    pass: "path".to_string(),
+                                },
+                                crate::worldgen::SemanticRole::Ground,
+                            ));
                             entities_spawned += 1;
                             path_count += 1;
                         }
@@ -3462,6 +3692,7 @@ fn process_gen_commands(
                     entities_spawned,
                     regions: region_count,
                     paths: path_count,
+                    notes,
                 }
             }
 
@@ -3469,14 +3700,14 @@ fn process_gen_commands(
                 region_id,
                 style_hint: _,
                 replace_existing,
-            } => {
+            } => 'populate: {
                 // Look up the current blockout
-                match &params.current_blockout {
+                match params.current_blockout.as_ref().map(|b| b.spec.clone()) {
                     None => GenResponse::Error {
                         message: "No blockout loaded. Call gen_apply_blockout first.".to_string(),
                     },
-                    Some(blockout) => {
-                        let region = blockout.spec.regions.iter().find(|r| r.id == region_id);
+                    Some(spec) => {
+                        let region = spec.regions.iter().find(|r| r.id == region_id);
                         match region {
                             None => GenResponse::Error {
                                 message: format!("Region '{}' not found in blockout", region_id),
@@ -3523,50 +3754,58 @@ fn process_gen_commands(
                                     let points =
                                         crate::terrain::generate_foliage_points(&foliage_params);
 
-                                    let foliage_color = Color::srgb(0.2, 0.5, 0.15);
-
-                                    for pos in &points {
-                                        let foliage_mesh = crate::terrain::generate_foliage_mesh(
-                                            crate::terrain::FoliageType::Tree,
-                                        );
-                                        let mesh = params.meshes.add(foliage_mesh);
-                                        let mat = params.materials.add(StandardMaterial {
-                                            base_color: foliage_color,
+                                    // Every tree is the same mesh: one file,
+                                    // written once, that each tree names.
+                                    let written = if points.is_empty() {
+                                        None
+                                    } else {
+                                        let material = StandardMaterial {
+                                            base_color: Color::srgb(0.2, 0.5, 0.15),
                                             ..default()
-                                        });
+                                        };
+                                        match write_generated(
+                                            crate::terrain::generate_foliage_mesh(
+                                                crate::terrain::FoliageType::Tree,
+                                            ),
+                                            super::mesh_file::Layout::Single,
+                                            &material,
+                                            &mut params,
+                                        ) {
+                                            Ok(w) => Some(w),
+                                            Err(e) => {
+                                                break 'populate GenResponse::Error {
+                                                    message: format!(
+                                                        "Region '{region_id}' not populated: \
+                                                         {e}; {spawned} entities were placed \
+                                                         before its trees"
+                                                    ),
+                                                };
+                                            }
+                                        }
+                                    };
+
+                                    for (pos, written) in points.iter().zip(written.iter().cycle())
+                                    {
                                         let (wid, name) = placed_id(
                                             &format!("blockout_foliage_{}", region_id),
                                             &params.registry,
                                             &mut params.next_entity_id,
                                         );
-                                        let transform = Transform::from_translation(*pos);
-                                        let entity = commands
-                                            .spawn((
-                                                Mesh3d(mesh),
-                                                MeshMaterial3d(mat),
-                                                transform,
-                                                crate::gen3d::registry::GenEntity {
-                                                    entity_type:
-                                                        crate::gen3d::registry::GenEntityType::Primitive,
-                                                    world_id: wid,
-                                                },
-                                                crate::worldgen::BlockoutGenerated {
-                                                    region_id: region_id.clone(),
-                                                    pass: "decorative".to_string(),
-                                                },
-                                                crate::worldgen::PlacementTier::Decorative,
-                                                crate::worldgen::SemanticRole::Vegetation,
-                                            ))
-                                            .id();
-                                        register_spawned(
-                                            &mut params.registry,
+                                        let entity = spawn_generated(
+                                            placed_record(wid, &name, *pos),
+                                            written,
+                                            &mut params,
+                                            &mut commands,
                                             &mut pending,
-                                            name.clone(),
-                                            entity,
-                                            wid,
-                                            transform,
-                                            None,
                                         );
+                                        commands.entity(entity).insert((
+                                            crate::worldgen::BlockoutGenerated {
+                                                region_id: region_id.clone(),
+                                                pass: "decorative".to_string(),
+                                            },
+                                            crate::worldgen::PlacementTier::Decorative,
+                                            crate::worldgen::SemanticRole::Vegetation,
+                                        ));
                                         spawned += 1;
                                     }
                                 }
@@ -3586,6 +3825,15 @@ fn process_gen_commands(
                 match params.registry.get_entity(&entity_name) {
                     Some(entity) => {
                         commands.entity(entity).insert(tier);
+                        // An undo or redo later this frame keeps it.
+                        let q = MarkQueries {
+                            role: &params.role_q,
+                            tier: &params.tier_q,
+                            blockout: &params.blockout_generated_q,
+                        };
+                        let mut marks = marks_now(entity, &pending, &q);
+                        marks.tier = Some(tier);
+                        pending.marks.insert(entity, marks);
                         GenResponse::TierSet {
                             entity: entity_name,
                             tier: tier.as_str().to_string(),
@@ -3601,6 +3849,15 @@ fn process_gen_commands(
                 match params.registry.get_entity(&entity_name) {
                     Some(entity) => {
                         commands.entity(entity).insert(role);
+                        // An undo or redo later this frame keeps it.
+                        let q = MarkQueries {
+                            role: &params.role_q,
+                            tier: &params.tier_q,
+                            blockout: &params.blockout_generated_q,
+                        };
+                        let mut marks = marks_now(entity, &pending, &q);
+                        marks.role = Some(role);
+                        pending.marks.insert(entity, marks);
                         GenResponse::RoleSet {
                             entity: entity_name,
                             role: role.as_str().to_string(),
@@ -3644,6 +3901,9 @@ fn process_gen_commands(
                     to_process.push((name.to_string(), entity));
                 }
 
+                let (mut recolour_undo, mut recolour_redo) = (Vec::new(), Vec::new());
+                let (mut npcs_undo, mut npcs_redo) = (NpcRestores::new(), NpcRestores::new());
+                let mut skipped: Vec<String> = Vec::new();
                 for (name, entity) in &to_process {
                     match &action {
                         BulkAction::Scale { factor } => {
@@ -3658,12 +3918,45 @@ fn process_gen_commands(
                             }
                         }
                         BulkAction::Recolor { color } => {
-                            if let Ok(handle) = params.material_handles.get(*entity)
-                                && let Some(mut mat) = params.materials.get_mut(&handle.0)
+                            // Whatever draws it, the colour edit
+                            // `gen_modify_entity` makes (a material's
+                            // colour, or an override on a mesh file's
+                            // nodes), recorded with the rest below as one
+                            // edit.
+                            if !params.material_handles.contains(*entity)
+                                && !params.gltf_sources.contains(*entity)
                             {
-                                mat.base_color =
-                                    Color::srgba(color[0], color[1], color[2], color[3]);
-                                affected += 1;
+                                continue;
+                            }
+                            let cmd: ModifyEntityCmd = match serde_json::from_value(
+                                serde_json::json!({ "name": name, "color": color }),
+                            ) {
+                                Ok(cmd) => cmd,
+                                Err(_) => continue,
+                            };
+                            let (resp, record, npc) =
+                                modify_entity(&cmd, &mut params, &mut commands, &mut pending);
+                            match (resp, record) {
+                                (
+                                    GenResponse::Modified { .. } | GenResponse::MeshModified { .. },
+                                    Some((old_we, new_we)),
+                                ) => {
+                                    let id = old_we.id;
+                                    recolour_undo.push(wt::EditOp::delete(id));
+                                    recolour_undo.push(wt::EditOp::spawn(old_we));
+                                    recolour_redo.push(wt::EditOp::delete(id));
+                                    recolour_redo.push(wt::EditOp::spawn(new_we));
+                                    // An NPC the respawn brings back as one.
+                                    if let Some((before, after)) = npc {
+                                        npcs_undo.insert(id, before);
+                                        npcs_redo.insert(id, after);
+                                    }
+                                    affected += 1;
+                                }
+                                (GenResponse::Error { message }, _) => {
+                                    skipped.push(refusal_reason(&message).to_string())
+                                }
+                                _ => {}
                             }
                         }
                         BulkAction::Remove => {
@@ -3681,6 +3974,14 @@ fn process_gen_commands(
                         }
                     }
                 }
+                if !recolour_undo.is_empty() {
+                    params.undo_stack.record(
+                        wt::EditOp::Batch { ops: recolour_redo },
+                        wt::EditOp::Batch { ops: recolour_undo },
+                        None,
+                    );
+                    params.undo_stack.record_npcs(npcs_undo, npcs_redo);
+                }
 
                 GenResponse::BulkModified {
                     role: role.as_str().to_string(),
@@ -3693,6 +3994,7 @@ fn process_gen_commands(
                     }
                     .to_string(),
                     affected,
+                    skipped,
                 }
             }
 
@@ -3700,7 +4002,7 @@ fn process_gen_commands(
             GenCommand::ModifyBlockout {
                 action,
                 auto_regenerate,
-            } => {
+            } => 'blockout_edit: {
                 // Get mutable blockout spec
                 let blockout = params.current_blockout.as_ref().map(|b| b.spec.clone());
                 match blockout {
@@ -3710,6 +4012,7 @@ fn process_gen_commands(
                     Some(mut spec) => {
                         let mut entities_removed = 0usize;
                         let mut entities_spawned_count = 0usize;
+                        let mut notes: Vec<String> = Vec::new();
                         let (action_name, region_id) = match &action {
                             BlockoutEditAction::AddRegion { region } => {
                                 spec.regions.push(region.clone());
@@ -3719,49 +4022,43 @@ fn process_gen_commands(
                                 let sx = region.bounds.size[0];
                                 let sz = region.bounds.size[1];
                                 let height = 10.0;
-                                let mesh = params.meshes.add(Cuboid::new(sx, height, sz));
-                                let mat = params.materials.add(StandardMaterial {
-                                    base_color: Color::srgba(0.2, 0.6, 1.0, 0.15),
-                                    alpha_mode: AlphaMode::Blend,
-                                    unlit: true,
-                                    ..default()
-                                });
                                 let (wid, name) = placed_id(
                                     &format!("blockout_region_{}", region.id),
                                     &params.registry,
                                     &mut params.next_entity_id,
                                 );
-                                let transform = Transform::from_xyz(cx, height / 2.0, cz);
-                                let entity = commands
-                                    .spawn((
-                                        Mesh3d(mesh),
-                                        MeshMaterial3d(mat),
-                                        transform,
-                                        crate::gen3d::registry::GenEntity {
-                                            entity_type:
-                                                crate::gen3d::registry::GenEntityType::Primitive,
-                                            world_id: wid,
-                                        },
-                                        crate::worldgen::BlockoutVolume {
-                                            region_id: region.id.clone(),
-                                            role: "region".to_string(),
-                                            hint: String::new(),
-                                        },
-                                        crate::worldgen::BlockoutGenerated {
-                                            region_id: region.id.clone(),
-                                            pass: "volume".to_string(),
-                                        },
-                                    ))
-                                    .id();
-                                register_spawned(
-                                    &mut params.registry,
-                                    &mut pending,
-                                    name,
-                                    entity,
+                                let entity = match place_blockout_box(
                                     wid,
-                                    transform,
-                                    None,
-                                );
+                                    &name,
+                                    Vec3::new(cx, height / 2.0, cz),
+                                    [sx, height, sz],
+                                    Color::srgba(0.2, 0.6, 1.0, 0.15),
+                                    &mut params,
+                                    &mut commands,
+                                    &mut pending,
+                                    &mut notes,
+                                ) {
+                                    Ok(entity) => entity,
+                                    Err(e) => {
+                                        break 'blockout_edit GenResponse::Error {
+                                            message: format!(
+                                                "Region '{}' not added: {e}",
+                                                region.id
+                                            ),
+                                        };
+                                    }
+                                };
+                                commands.entity(entity).insert((
+                                    crate::worldgen::BlockoutVolume {
+                                        region_id: region.id.clone(),
+                                        role: "region".to_string(),
+                                        hint: String::new(),
+                                    },
+                                    crate::worldgen::BlockoutGenerated {
+                                        region_id: region.id.clone(),
+                                        pass: "volume".to_string(),
+                                    },
+                                ));
                                 entities_spawned_count += 1;
                                 ("add_region".to_string(), region.id.clone())
                             }
@@ -3828,17 +4125,133 @@ fn process_gen_commands(
                                     entities_removed += 1;
                                 }
                                 // Update debug volume (find and update transform + mesh)
-                                for (entity, bv) in params.blockout_generated_q.iter() {
-                                    if bv.region_id == *region_id && bv.pass == "volume" {
-                                        let height = 10.0;
+                                let volumes: Vec<Entity> = params
+                                    .blockout_generated_q
+                                    .iter()
+                                    .filter(|(_, bv)| {
+                                        bv.region_id == *region_id && bv.pass == "volume"
+                                    })
+                                    .map(|(e, _)| e)
+                                    .collect();
+                                let height = 10.0;
+                                let sides = [size[0], height, size[1]];
+                                for entity in volumes {
+                                    if fits_shape(&sides)
+                                        && params.parametric_shapes.contains(entity)
+                                    {
                                         let new_mesh = params
                                             .meshes
                                             .add(Cuboid::new(size[0], height, size[1]));
+                                        // The box's shape too, which its
+                                        // record and a save read.
                                         commands.entity(entity).insert((
                                             Transform::from_xyz(cx, height / 2.0, cz),
                                             Mesh3d(new_mesh),
+                                            ParametricShape {
+                                                shape: wt::Shape::Cuboid {
+                                                    x: size[0],
+                                                    y: height,
+                                                    z: size[1],
+                                                },
+                                            },
                                         ));
+                                        continue;
                                     }
+                                    // A box that becomes, or was, a mesh
+                                    // file: placed again under its id and
+                                    // name, in its colour.
+                                    let (Some(id), Some(name)) = (
+                                        params.registry.get_id(entity),
+                                        params.registry.get_name(entity).map(str::to_string),
+                                    ) else {
+                                        continue;
+                                    };
+                                    let color = params
+                                        .material_handles
+                                        .get(entity)
+                                        .ok()
+                                        .and_then(|h| params.materials.get(&h.0))
+                                        .map(|m| m.base_color)
+                                        .unwrap_or(Color::srgba(0.2, 0.6, 1.0, 0.15));
+                                    // What is named under it goes under
+                                    // the new box, not with the old one.
+                                    let kept = registered_children(
+                                        entity,
+                                        &params.registry,
+                                        &pending,
+                                        &params.parent_query,
+                                    );
+                                    // And what the box itself was given:
+                                    // its role, tier and parent.
+                                    let role = params.role_q.get(entity).ok().copied();
+                                    let tier = params.tier_q.get(entity).ok().copied();
+                                    let parent = parent_now(entity, &pending, &params.parent_query);
+                                    params.registry.remove_by_name(&name);
+                                    let placed = match place_blockout_box(
+                                        id,
+                                        &name,
+                                        Vec3::new(cx, height / 2.0, cz),
+                                        sides,
+                                        color,
+                                        &mut params,
+                                        &mut commands,
+                                        &mut pending,
+                                        &mut notes,
+                                    ) {
+                                        Ok(entity) => entity,
+                                        Err(e) => {
+                                            // The old box stays, and so do
+                                            // the region's old bounds.
+                                            params.registry.insert_with_id(name, entity, id);
+                                            break 'blockout_edit GenResponse::Error {
+                                                message: format!(
+                                                    "Region '{region_id}' not resized: its box \
+                                                     could not be placed ({e}); \
+                                                     {entities_removed} entities outside the \
+                                                     new bounds were removed"
+                                                ),
+                                            };
+                                        }
+                                    };
+                                    for child in kept {
+                                        commands.entity(child).insert(ChildOf(placed));
+                                        pending.parents.insert(child, Some(placed));
+                                        if let Some(spawned) = pending.spawns.get_mut(&child) {
+                                            spawned.parent = Some(id);
+                                        }
+                                    }
+                                    commands.entity(entity).despawn();
+                                    if let Some(role) = role {
+                                        commands.entity(placed).insert(role);
+                                    }
+                                    if let Some(tier) = tier {
+                                        commands.entity(placed).insert(tier);
+                                    }
+                                    if let Some(parent) = parent {
+                                        commands.entity(placed).insert(ChildOf(parent));
+                                        pending.parents.insert(placed, Some(parent));
+                                        // The record too: saving and undo
+                                        // read it.
+                                        let parent_id = params.registry.get_id(parent);
+                                        if let Some(spawned) = pending.spawns.get_mut(&placed) {
+                                            spawned.parent = parent_id;
+                                        }
+                                        if let Some(record) = pending.records.get_mut(&placed) {
+                                            record.entity.parent = parent_id;
+                                            commands.entity(placed).insert(record.clone());
+                                        }
+                                    }
+                                    commands.entity(placed).insert((
+                                        crate::worldgen::BlockoutVolume {
+                                            region_id: region_id.clone(),
+                                            role: "region".to_string(),
+                                            hint: String::new(),
+                                        },
+                                        crate::worldgen::BlockoutGenerated {
+                                            region_id: region_id.clone(),
+                                            pass: "volume".to_string(),
+                                        },
+                                    ));
                                 }
                                 ("resize_region".to_string(), region_id.clone())
                             }
@@ -3903,6 +4316,7 @@ fn process_gen_commands(
                             region_id,
                             entities_removed,
                             entities_spawned: entities_spawned_count,
+                            notes,
                         }
                     }
                 }
@@ -4843,7 +5257,9 @@ fn process_gen_commands(
 
         // Mark entities dirty and record undo history.
         match &response {
-            GenResponse::Spawned { name, .. } | GenResponse::FoliageSpawned { name, .. } => {
+            GenResponse::Spawned { name, .. }
+            | GenResponse::MeshSpawned { name, .. }
+            | GenResponse::FoliageSpawned { name, .. } => {
                 if let Some(bevy_ent) = params.registry.get_entity(name)
                     && let Some(id) = params.registry.get_id(bevy_ent)
                 {
@@ -4899,6 +5315,26 @@ fn process_gen_commands(
             tracing::info!("{response:?}");
         }
     }
+    // What a placing tool drew from memory and no spawn took.
+    params.pending_gltf.end_frame();
+}
+
+/// The most frames a screenshot waits for mesh files still loading.
+const SCREENSHOT_LOAD_WAIT_FRAMES: u32 = 120;
+
+/// Whether a screenshot is taken this frame: once its own frames are done
+/// and no mesh file is still loading, or it has waited the most it waits
+/// for one (an undo's respawn loads its file a few frames late).
+fn screenshot_ready(remaining: &mut u32, load_frames: &mut u32, loading: bool) -> bool {
+    if *remaining > 0 {
+        *remaining -= 1;
+        return false;
+    }
+    if loading && *load_frames < SCREENSHOT_LOAD_WAIT_FRAMES {
+        *load_frames += 1;
+        return false;
+    }
+    true
 }
 
 /// Process pending screenshots that need frame delays.
@@ -4915,15 +5351,22 @@ fn process_pending_screenshots(
     mut materials: ResMut<Assets<StandardMaterial>>,
     gen_entities: Query<(&GenEntity, &Transform), Without<Camera>>,
     offscreen: Res<super::offscreen::OffscreenRenderTarget>,
+    pending_gltf: Res<PendingGltfLoads>,
+    asset_server: Res<AssetServer>,
+    children: Query<&Children>,
+    not_drawn: Query<(), super::generated::NotDrawn>,
 ) {
     use bevy::render::view::screenshot::ScreenshotCaptured;
 
     let mut completed = Vec::new();
+    let loading = pending_gltf.loading(&asset_server);
 
     for (i, screenshot) in pending.queue.iter_mut().enumerate() {
-        if screenshot.frames_remaining > 0 {
-            screenshot.frames_remaining -= 1;
-        } else {
+        if screenshot_ready(
+            &mut screenshot.frames_remaining,
+            &mut screenshot.load_frames,
+            loading,
+        ) {
             completed.push(i);
         }
     }
@@ -4933,16 +5376,39 @@ fn process_pending_screenshots(
         let screenshot_req = pending.queue.remove(i);
 
         // --- WG4.1: Apply entity highlight ---
-        let mut original_emissive: Option<(Entity, LinearRgba)> = None;
+        let mut original_emissive = ScreenshotGlow::default();
         if let Some(ref entity_name) = screenshot_req.highlight_entity
             && let Some(entity) = registry.get_entity(entity_name)
-            && let Ok(mat_handle) = material_handles.get(entity)
-            && let Some(mut mat) = materials.get_mut(&mat_handle.0)
         {
-            let orig = mat.emissive;
             let [r, g, b, _] = screenshot_req.highlight_color;
-            mat.emissive = LinearRgba::new(r * 3.0, g * 3.0, b * 3.0, 1.0);
-            original_emissive = Some((entity, orig));
+            let glow = LinearRgba::new(r * 3.0, g * 3.0, b * 3.0, 1.0);
+            if let Ok(mat_handle) = material_handles.get(entity) {
+                if let Some(mut mat) = materials.get_mut(&mat_handle.0) {
+                    original_emissive.root = Some((entity, mat.emissive));
+                    mat.emissive = glow;
+                }
+            } else {
+                // Drawn by the nodes of a file below it: each glows
+                // through a copy of its material, which may be shared.
+                let nodes = super::generated::drawn_nodes(
+                    entity,
+                    &children,
+                    |e| not_drawn.contains(e),
+                    |e| material_handles.contains(e),
+                );
+                for node in nodes {
+                    let Ok(h) = material_handles.get(node) else {
+                        continue;
+                    };
+                    let own = materials.get(&h.0).map(|m| m.emissive).unwrap_or_default();
+                    if let Some(copy) = super::generated::glow_copy(&h.0, glow, &mut materials) {
+                        original_emissive
+                            .nodes
+                            .push((node, h.0.clone(), copy.id(), own));
+                        commands.entity(node).insert(MeshMaterial3d(copy));
+                    }
+                }
+            }
         }
 
         // --- WG4.1: Reposition camera for angle preset ---
@@ -5042,11 +5508,12 @@ fn process_pending_screenshots(
         let target = offscreen.screenshot();
         if cameras.iter().next().is_none() {
             restore_screenshot_view(
-                original_emissive,
+                &original_emissive,
                 original_camera_transform,
                 &material_handles,
                 &mut materials,
                 &mut camera_transforms,
+                &mut commands,
             );
             let _ = channel_res.channels.resp_tx.send(GenResponse::Error {
                 message: "No camera in the scene to take a screenshot with".into(),
@@ -5061,11 +5528,12 @@ fn process_pending_screenshots(
                   mut materials: ResMut<Assets<StandardMaterial>>,
                   mut camera_transforms: Query<&mut Transform, With<Camera>>| {
                 restore_screenshot_view(
-                    original_emissive,
+                    &original_emissive,
                     original_camera_transform,
                     &material_handles,
                     &mut materials,
                     &mut camera_transforms,
+                    &mut commands,
                 );
                 let response = match save_screenshot(&captured.image, &paths) {
                     Ok(()) => GenResponse::Screenshot {
@@ -5080,19 +5548,51 @@ fn process_pending_screenshots(
     }
 }
 
+/// What a screenshot's highlight changed: the entity's own material's
+/// emissive, or the drawn nodes it swapped a glowing copy onto (each with
+/// its own material, the copy's id and its own material's emissive).
+#[derive(Clone, Default)]
+struct ScreenshotGlow {
+    root: Option<(Entity, LinearRgba)>,
+    nodes: Vec<(
+        Entity,
+        Handle<StandardMaterial>,
+        AssetId<StandardMaterial>,
+        LinearRgba,
+    )>,
+}
+
 /// Put back the camera and highlight a screenshot changed.
 fn restore_screenshot_view(
-    original_emissive: Option<(Entity, LinearRgba)>,
+    original_emissive: &ScreenshotGlow,
     original_camera_transform: Option<Transform>,
     material_handles: &Query<&MeshMaterial3d<StandardMaterial>>,
     materials: &mut Assets<StandardMaterial>,
     camera_transforms: &mut Query<&mut Transform, With<Camera>>,
+    commands: &mut Commands,
 ) {
-    if let Some((entity, orig_emissive)) = original_emissive
+    if let Some((entity, orig_emissive)) = original_emissive.root
         && let Ok(mat_handle) = material_handles.get(entity)
         && let Some(mut mat) = materials.get_mut(&mat_handle.0)
     {
         mat.emissive = orig_emissive;
+    }
+    for (node, original, copy, own) in &original_emissive.nodes {
+        match material_handles.get(*node) {
+            Ok(h) if h.0.id() == *copy => {
+                commands
+                    .entity(*node)
+                    .try_insert(MeshMaterial3d(original.clone()));
+            }
+            // A recolour replaced the glowing copy with one of its own,
+            // glow and all: the node's own emissive goes on it instead.
+            Ok(h) => {
+                if let Some(mut m) = materials.get_mut(&h.0) {
+                    m.emissive = *own;
+                }
+            }
+            Err(_) => {}
+        }
     }
     if let Some(orig_tf) = original_camera_transform
         && let Ok(mut cam_tf) = camera_transforms.single_mut()
@@ -5185,7 +5685,7 @@ fn process_pending_gltf_loads(
     mut pending: ResMut<PendingGltfLoads>,
     mut commands: Commands,
     mut registry: ResMut<NameRegistry>,
-    placeholders: Query<(), With<GenEntity>>,
+    placeholders: Query<Option<&GltfSource>, With<GenEntity>>,
 ) {
     let mut completed = Vec::new();
 
@@ -5207,15 +5707,31 @@ fn process_pending_gltf_loads(
         let _segment = load.segment;
         let scene = (
             WorldAssetRoot(load.handle.clone()),
-            GltfSource {
-                path: load.path.clone(),
-            },
+            GltfSource::new(load.path.clone()),
         );
         match load.target {
             // A world load: fill the placeholder, already registered under
             // its name and id.
             Some(target) if placeholders.contains(target) => {
-                commands.entity(target).insert(scene);
+                // A world entity has its source, the record's, from its
+                // spawn: only the scene goes in, and only while the source
+                // is still this file — a later edit's file is the one to
+                // draw, whichever finishes loading last.
+                match placeholders.get(target).ok().flatten() {
+                    Some(source) if source.path == load.path => {
+                        commands.entity(target).insert(scene.0);
+                    }
+                    Some(_) => {
+                        tracing::debug!(
+                            "glTF '{}' loaded after its entity moved to another file",
+                            load.path
+                        );
+                        continue;
+                    }
+                    None => {
+                        commands.entity(target).insert(scene);
+                    }
+                }
             }
             // Its placeholder is gone — the scene was cleared or the world
             // rebuilt while the asset loaded. Nothing to put it in.
@@ -5350,6 +5866,7 @@ fn handle_scene_info(
     audio_engine: &audio::AudioEngine,
     tier_q: &Query<&crate::worldgen::PlacementTier>,
     role_q: &Query<&crate::worldgen::SemanticRole>,
+    gltf_sources: &Query<&GltfSource>,
 ) -> GenResponse {
     let mut entities = Vec::new();
 
@@ -5379,6 +5896,13 @@ fn handle_scene_info(
             .map(|mat| {
                 let c = mat.base_color.to_srgba();
                 [c.red, c.green, c.blue, c.alpha]
+            })
+            // Drawn by a mesh file: the colour an override gives its nodes.
+            .or_else(|| {
+                gltf_sources
+                    .get(entity)
+                    .ok()
+                    .and_then(|s| s.node_overrides.iter().find_map(|o| o.color))
             });
 
         // Light type
@@ -5517,6 +6041,14 @@ fn handle_entity_info(
             )
         })
         .unwrap_or((None, None, None, None, None, None, None, None));
+    // An entity drawn by a mesh file has no material of its own: its colour
+    // is the one an override gives its file's nodes, if any.
+    let color = color.or_else(|| {
+        gltf_sources
+            .get(entity)
+            .ok()
+            .and_then(|s| s.node_overrides.iter().find_map(|o| o.color))
+    });
 
     let light_info = if let Ok(dl) = directional_lights.get(entity) {
         let c = dl.color.to_srgba();
@@ -5877,6 +6409,34 @@ fn parent_now(
     }
 }
 
+/// The named entities whose nearest named ancestor is `entity`, as of this
+/// frame: what a despawn of `entity` would take with it that a record
+/// names.
+fn registered_children(
+    entity: Entity,
+    registry: &NameRegistry,
+    pending: &PendingEdits,
+    parent_query: &Query<&ChildOf>,
+) -> Vec<Entity> {
+    registry
+        .all_names()
+        .map(|(_, e)| e)
+        .filter(|&e| {
+            let mut up = parent_now(e, pending, parent_query);
+            while let Some(p) = up {
+                if p == entity {
+                    return true;
+                }
+                if registry.get_name(p).is_some() {
+                    return false;
+                }
+                up = parent_now(p, pending, parent_query);
+            }
+            false
+        })
+        .collect()
+}
+
 /// Why `entity` cannot go under `parent`, if `parent` is inside it: the
 /// hierarchy would loop. `parent_of` gives each entity's parent. An entity
 /// made its own parent is refused before this, with its own message.
@@ -5989,6 +6549,17 @@ fn modify_entity(
         let id = params.registry.get_id(e)?;
         Some(snapshot_now(&cmd.name, e, id, params, pending))
     });
+    // A material edit of an entity drawn by a mesh file goes into its
+    // reference, resolved once here, so the scene, the record and the undo
+    // entry agree and a new file is written once.
+    let mesh_edit = match pre_snapshot
+        .as_ref()
+        .map(|record| resolve_mesh_edit(cmd, record, params))
+        .transpose()
+    {
+        Ok(edit) => edit.flatten(),
+        Err(message) => return (GenResponse::Error { message }, None, None),
+    };
     // A new parent: the frames the behaviors' authored transform
     // moves between, read before the reparent is applied. The
     // old parent is one an earlier edit this frame set, if any.
@@ -6042,6 +6613,7 @@ fn modify_entity(
     let resp = handle_modify_entity(
         cmd.clone(),
         change.as_ref(),
+        mesh_edit.as_ref(),
         commands,
         pending,
         &params.registry,
@@ -6050,6 +6622,41 @@ fn modify_entity(
         &params.transforms,
         &params.authored,
     );
+    // The mesh file's side of the edit: an override applied to the nodes
+    // drawn now, or the new file loaded in place of the old.
+    if let GenResponse::Modified { .. } = &resp
+        && let Some(edit) = &mesh_edit
+        && let Some(entity) = params.registry.get_entity(&cmd.name)
+    {
+        if edit.new_file {
+            swap_mesh_asset(
+                entity,
+                &cmd.name,
+                Some(&edit.mesh_asset),
+                None,
+                commands,
+                &params.children_query,
+                &params.not_drawn,
+                &mut params.pending_gltf,
+                &params.asset_server,
+            );
+        } else {
+            commands
+                .entity(entity)
+                .insert(GltfSource::of(&edit.mesh_asset));
+            params
+                .pending_gltf
+                .sources
+                .insert(entity, Some(GltfSource::of(&edit.mesh_asset)));
+            if !edit.mesh_asset.node_overrides.is_empty() {
+                commands
+                    .entity(entity)
+                    .insert(localgpt_world_bevy::nodes::NodeOverrides(
+                        edit.mesh_asset.node_overrides.clone(),
+                    ));
+            }
+        }
+    }
     // The parent a later edit of this entity in this frame reframes from.
     if let GenResponse::Modified { .. } = &resp
         && let Some((entity, _, new)) = reframe
@@ -6186,7 +6793,7 @@ fn modify_entity(
     let record = match (&resp, pre_snapshot) {
         (GenResponse::Modified { .. }, Some(old_we)) => {
             let mut new_we = old_we.clone();
-            apply_modify_to_snapshot(&mut new_we, cmd, change.as_ref());
+            apply_modify_to_snapshot(&mut new_we, cmd, change.as_ref(), mesh_edit.as_ref());
             params.dirty_tracker.mark_dirty(old_we.id);
             // One spawned this frame is, from here, as this edit left it.
             if let Some(e) = params.registry.get_entity(&cmd.name)
@@ -6205,6 +6812,16 @@ fn modify_entity(
             .and_then(|e| npc_restore(params, pending, e))
             .map(|after| (before, after)),
         _ => None,
+    };
+    // What a new mesh file keeps as something else is said in the answer.
+    let resp = match (resp, mesh_edit) {
+        (GenResponse::Modified { name }, Some(edit)) if !edit.notes.is_empty() => {
+            GenResponse::MeshModified {
+                name,
+                notes: edit.notes,
+            }
+        }
+        (resp, _) => resp,
     };
     (resp, record, npc)
 }
@@ -6247,6 +6864,10 @@ pub(crate) struct PendingEdits {
     behavior_inserts: std::collections::HashMap<Entity, Vec<behaviors::BehaviorInstance>>,
     /// Dialogues set this frame.
     dialogues: std::collections::HashMap<Entity, crate::character::DialogueTree>,
+    /// The role, tier and blockout region set this frame (by `gen_set_role`,
+    /// `gen_set_tier`, or a respawn putting them back), whose inserts are
+    /// deferred.
+    marks: std::collections::HashMap<Entity, KeptMarks>,
 }
 
 impl PendingEdits {
@@ -6274,6 +6895,564 @@ fn placed_id(
             return (id, name);
         }
     }
+}
+
+/// Spawn what a placing tool placed from its record, the way every respawn
+/// spawns it (undo, redo, a load), and return the entity.
+fn spawn_placed(
+    record: wt::WorldEntity,
+    params: &mut GenCommandParams,
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+) -> Entity {
+    let id = record.id;
+    spawn_world_entities(
+        std::slice::from_ref(&record),
+        commands,
+        &mut params.meshes,
+        &mut params.materials,
+        &mut params.registry,
+        &mut params.next_entity_id,
+        &mut params.behavior_state,
+        &params.asset_server,
+        &mut params.pending_gltf,
+        None,
+        Some(pending),
+    );
+    params
+        .registry
+        .get_entity_by_id(&id)
+        .expect("a placed record is spawned under its id")
+}
+
+/// Write what a placing tool generated as a mesh file in the workspace's
+/// store. An error says the file could not be written, and then nothing is
+/// placed: an entity whose file no folder holds would load empty
+/// everywhere.
+fn write_generated(
+    mesh: Mesh,
+    layout: super::mesh_file::Layout,
+    material: &StandardMaterial,
+    params: &mut GenCommandParams,
+) -> Result<super::generated::Written, String> {
+    let store = params
+        .pending_gltf
+        .store()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "there is no workspace store for its mesh file".to_string())?;
+    super::generated::write(
+        mesh,
+        layout,
+        material,
+        &store,
+        &mut params.meshes,
+        &mut params.materials,
+    )
+}
+
+/// Spawn a placed entity drawn by the mesh file `written`, from `record`
+/// with its reference set: drawn now from memory, and from the file by
+/// every respawn.
+fn spawn_generated(
+    mut record: wt::WorldEntity,
+    written: &super::generated::Written,
+    params: &mut GenCommandParams,
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+) -> Entity {
+    record.mesh_asset = Some(written.mesh_asset.clone());
+    params
+        .pending_gltf
+        .draw_now(record.id, written.drawn.clone());
+    spawn_placed(record, params, commands, pending)
+}
+
+/// What a material edit makes of an entity drawn by a mesh file. A file's
+/// bytes never change: a colour alone is an override on the file's
+/// top-level nodes, and anything else is a new file, with the material
+/// changed and the geometry kept byte for byte, while the old file stays
+/// for undo.
+#[derive(Clone, Debug)]
+struct MeshEdit {
+    /// The entity's reference after the edit.
+    mesh_asset: wt::MeshAssetRef,
+    /// Whether the edit wrote a new file, which the entity then loads.
+    new_file: bool,
+    /// What of the edit the new file keeps as something else, in words.
+    notes: Vec<String>,
+}
+
+/// Whether the edit sets any material field.
+fn edits_material(cmd: &ModifyEntityCmd) -> bool {
+    cmd.color.is_some() || edits_more_than_colour(cmd)
+}
+
+/// Whether the edit sets a material field other than the colour.
+fn edits_more_than_colour(cmd: &ModifyEntityCmd) -> bool {
+    cmd.metallic.is_some()
+        || cmd.roughness.is_some()
+        || cmd.emissive.is_some()
+        || cmd.alpha_mode.is_some()
+        || cmd.unlit.is_some()
+        || cmd.double_sided.is_some()
+        || cmd.reflectance.is_some()
+}
+
+/// `base` with the material fields the edit sets.
+fn edited_material(base: StandardMaterial, cmd: &ModifyEntityCmd) -> StandardMaterial {
+    StandardMaterial {
+        base_color: cmd
+            .color
+            .map(|c| Color::srgba(c[0], c[1], c[2], c[3]))
+            .unwrap_or(base.base_color),
+        metallic: cmd.metallic.unwrap_or(base.metallic),
+        perceptual_roughness: cmd.roughness.unwrap_or(base.perceptual_roughness),
+        emissive: cmd
+            .emissive
+            .map(|e| bevy::color::LinearRgba::new(e[0], e[1], e[2], e[3]))
+            .unwrap_or(base.emissive),
+        alpha_mode: cmd
+            .alpha_mode
+            .as_deref()
+            .map(parse_alpha_mode)
+            .unwrap_or(base.alpha_mode),
+        unlit: cmd.unlit.unwrap_or(base.unlit),
+        double_sided: cmd.double_sided.unwrap_or(base.double_sided),
+        reflectance: cmd.reflectance.unwrap_or(base.reflectance),
+        ..base
+    }
+}
+
+/// A refusal's reason without its closing "nothing was changed", for an
+/// answer that says what was changed in its own words.
+fn refusal_reason(message: &str) -> &str {
+    message
+        .strip_suffix("; nothing was changed")
+        .unwrap_or(message)
+}
+
+/// Whether the edit `cmd` sets the field a note of what a file keeps
+/// otherwise is about: an edit names only what it changed.
+fn note_is_edited(note: &super::mesh_file::Dropped, cmd: &ModifyEntityCmd) -> bool {
+    use super::mesh_file::Dropped;
+    match note {
+        Dropped::AlphaAdd | Dropped::AlphaMultiply => cmd.alpha_mode.is_some(),
+        Dropped::Reflectance(_) | Dropped::Clamped("reflectance", _) => cmd.reflectance.is_some(),
+        Dropped::Colour(_) => cmd.color.is_some(),
+        Dropped::Clamped("metallic", _) => cmd.metallic.is_some(),
+        Dropped::Clamped("roughness", _) => cmd.roughness.is_some(),
+        Dropped::Clamped(..) => true,
+    }
+}
+
+/// The checks a material edit `cmd` of the entity recorded as `record`
+/// must pass, none of which writes anything: its mesh file read; for a
+/// colour alone, top-level nodes with names an override can give (in a
+/// binary or a text glTF); for anything more, a binary glTF, the only kind
+/// that can be rewritten, with one material and nothing the file reads
+/// from beside itself, which its copy in the store would lose. The file's
+/// bytes when the edit is one of a mesh file's material.
+fn read_mesh_edit(
+    cmd: &ModifyEntityCmd,
+    record: &wt::WorldEntity,
+    params: &GenCommandParams,
+) -> Result<Option<Vec<u8>>, String> {
+    use super::mesh_file;
+    let Some(mesh) = &record.mesh_asset else {
+        return Ok(None);
+    };
+    if !edits_material(cmd) {
+        return Ok(None);
+    }
+    let path = params
+        .pending_gltf
+        .resolve(params.current_world.path.as_deref(), &mesh.path);
+    let bytes = std::fs::read(&path).map_err(|e| {
+        format!(
+            "'{}': its mesh file '{}' cannot be read ({e}); nothing was changed",
+            cmd.name, mesh.path
+        )
+    })?;
+    // A text glTF is JSON; anything else that is not a binary glTF is a
+    // file that is not what its name says, or is cut short.
+    let glb = mesh_file::is_glb(&bytes);
+    if !glb && serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+        return Err(format!(
+            "'{}' is drawn by '{}', which is not a readable binary glTF, so it cannot be \
+             rewritten; nothing was changed",
+            cmd.name, mesh.path
+        ));
+    }
+    if !edits_more_than_colour(cmd) {
+        if mesh_file::top_node_names(&bytes).is_empty() {
+            return Err(format!(
+                "'{}': the top-level nodes of its mesh file '{}' have no names, so no \
+                 override can recolour them; nothing was changed",
+                cmd.name, mesh.path
+            ));
+        }
+        return Ok(Some(bytes));
+    }
+    if !glb {
+        return Err(format!(
+            "'{}' is drawn by '{}', a text glTF: only a binary glTF (.glb) can be \
+             rewritten, so only its colour can be changed; nothing was changed",
+            cmd.name, mesh.path
+        ));
+    }
+    let count = mesh_file::material_count(&bytes);
+    if count != 1 {
+        return Err(format!(
+            "'{}' is drawn by a mesh file with {count} materials: only its colour can be \
+             changed; nothing was changed",
+            cmd.name
+        ));
+    }
+    let outside = mesh_file::external_uris(&bytes);
+    if !outside.is_empty() {
+        return Err(format!(
+            "'{}' is drawn by a mesh file that reads {} from beside itself, which a new \
+             file would lose: only its colour can be changed; nothing was changed",
+            cmd.name,
+            outside.join(", ")
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// What the material edit `cmd` makes of the entity recorded as `record`:
+/// none when it edits no material or the entity names no mesh file. What
+/// [`read_mesh_edit`] refuses is refused, as is a new file that cannot be
+/// written.
+fn resolve_mesh_edit(
+    cmd: &ModifyEntityCmd,
+    record: &wt::WorldEntity,
+    params: &GenCommandParams,
+) -> Result<Option<MeshEdit>, String> {
+    use super::mesh_file;
+    let Some(bytes) = read_mesh_edit(cmd, record, params)? else {
+        return Ok(None);
+    };
+    let Some(mesh) = &record.mesh_asset else {
+        return Ok(None);
+    };
+    let mut next = mesh.clone();
+    if !edits_more_than_colour(cmd) {
+        let color = cmd.color.expect("a colour edit");
+        for node in mesh_file::top_node_names(&bytes) {
+            match next.node_overrides.iter_mut().find(|o| o.node == node) {
+                Some(o) => o.color = Some(color),
+                None => next.node_overrides.push(wt::NodeOverride {
+                    node,
+                    visible: None,
+                    color: Some(color),
+                }),
+            }
+        }
+        return Ok(Some(MeshEdit {
+            mesh_asset: next,
+            new_file: false,
+            notes: Vec::new(),
+        }));
+    }
+    let mut dropped = Vec::new();
+    let rewritten = mesh_file::rematerial(&bytes, |m| {
+        let (file, lost) =
+            mesh_file::FileMaterial::from_standard(&edited_material(m.to_standard(), cmd));
+        // Only what the edit sets, so the rest of the file's material
+        // stays as it is, to the bit.
+        if cmd.color.is_some() {
+            m.base_color = file.base_color;
+        }
+        if cmd.metallic.is_some() {
+            m.metallic = file.metallic;
+        }
+        if cmd.roughness.is_some() {
+            m.roughness = file.roughness;
+        }
+        if cmd.emissive.is_some() {
+            m.emissive = file.emissive;
+            m.emissive_strength = file.emissive_strength;
+        }
+        if cmd.alpha_mode.is_some() {
+            m.alpha = file.alpha;
+        }
+        if cmd.unlit.is_some() {
+            m.unlit = file.unlit;
+        }
+        if cmd.double_sided.is_some() {
+            m.double_sided = file.double_sided;
+        }
+        if cmd.reflectance.is_some() {
+            m.reflectance = file.reflectance;
+        }
+        dropped = lost
+            .into_iter()
+            .filter(|d| note_is_edited(d, cmd))
+            .collect();
+    })
+    .map_err(|e| format!("'{}': {e}; nothing was changed", cmd.name))?;
+    let store = params.pending_gltf.store().ok_or_else(|| {
+        format!(
+            "'{}': there is no workspace store for its new mesh file",
+            cmd.name
+        )
+    })?;
+    let file = mesh_file::store(&rewritten, store).map_err(|e| {
+        format!(
+            "'{}': its new mesh file could not be written ({e}); nothing was changed",
+            cmd.name
+        )
+    })?;
+    next.path = file.name;
+    next.sha256 = Some(file.sha256);
+    // A colour given with the rest is in the new file: no override
+    // recolours it any more.
+    if cmd.color.is_some() {
+        for o in &mut next.node_overrides {
+            o.color = None;
+        }
+        next.node_overrides.retain(|o| o.visible.is_some());
+    }
+    Ok(Some(MeshEdit {
+        mesh_asset: next,
+        new_file: true,
+        notes: super::generated::dropped_notes(&dropped),
+    }))
+}
+
+/// Whether overrides `next` can go over `now` on what is drawn with no
+/// reload: overrides only set what they name, so every node `now` sets
+/// something on must keep an override that sets the same fields.
+fn overrides_cover(now: &[wt::NodeOverride], next: &[wt::NodeOverride]) -> bool {
+    now.iter().all(|o| {
+        next.iter().any(|n| {
+            n.node == o.node
+                && (o.color.is_none() || n.color.is_some())
+                && (o.visible.is_none() || n.visible.is_some())
+        })
+    })
+}
+
+/// Draw `entity` by another mesh file, or by none: the old scene's nodes
+/// go (world entities and a label under it stay), with what said it drew
+/// one, and the new file's scene fills it once the asset server has it,
+/// recoloured by the reference's overrides. The same file with overrides
+/// that cover the ones it has is only recoloured, with no reload;
+/// `current` is the entity's source as a query shows it, which a swap
+/// earlier this frame overrules.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn swap_mesh_asset(
+    entity: Entity,
+    name: &str,
+    mesh: Option<&wt::MeshAssetRef>,
+    current: Option<&GltfSource>,
+    commands: &mut Commands,
+    children: &Query<&Children>,
+    not_drawn: &Query<(), super::generated::NotDrawn>,
+    pending_gltf: &mut PendingGltfLoads,
+    asset_server: &AssetServer,
+) {
+    let current = pending_gltf.source_now(entity, current);
+    pending_gltf
+        .sources
+        .insert(entity, mesh.map(GltfSource::of));
+    if let (Some(mesh), Some(current)) = (mesh, &current)
+        && mesh.path == current.path
+        && overrides_cover(&current.node_overrides, &mesh.node_overrides)
+    {
+        // Overrides only add to what is drawn; taking one away needs the
+        // file's own back, which a reload gives.
+        commands.entity(entity).insert(GltfSource::of(mesh));
+        if !mesh.node_overrides.is_empty() {
+            commands
+                .entity(entity)
+                .insert(localgpt_world_bevy::nodes::NodeOverrides(
+                    mesh.node_overrides.clone(),
+                ));
+        }
+        return;
+    }
+    // A newer file replaces whatever was on its way for this entity.
+    pending_gltf.cancel_fills(entity);
+    if let Some(node) = pending_gltf.drawn_nodes.remove(&entity) {
+        commands.entity(node).despawn();
+    }
+    if let Ok(kids) = children.get(entity) {
+        for kid in kids.iter().filter(|k| !not_drawn.contains(*k)) {
+            commands.entity(kid).despawn();
+        }
+    }
+    // With the mesh goes what said it was one, so a save does not project
+    // the old file back, and an override still waiting for the old file's
+    // nodes, which would recolour the new one.
+    commands.entity(entity).remove::<(
+        Mesh3d,
+        MeshMaterial3d<StandardMaterial>,
+        bevy::world_serialization::WorldAssetRoot,
+        GltfSource,
+        localgpt_world_bevy::nodes::NodeOverrides,
+    )>();
+    let Some(mesh) = mesh else {
+        return;
+    };
+    // The new source at once, so a snapshot before the file loads keeps it.
+    commands.entity(entity).insert(GltfSource::of(mesh));
+    let path = pending_gltf.resolve(None, &mesh.path);
+    if path.exists() {
+        pending_gltf.used(&path);
+        let asset_path = path.to_string_lossy().trim_start_matches('/').to_string();
+        let handle = asset_server.load::<WorldAsset>(format!("{asset_path}#Scene0"));
+        pending_gltf.fill(handle, name, &mesh.path, entity);
+        if !mesh.node_overrides.is_empty() {
+            commands
+                .entity(entity)
+                .insert(localgpt_world_bevy::nodes::NodeOverrides(
+                    mesh.node_overrides.clone(),
+                ));
+        }
+    } else {
+        tracing::warn!(
+            "Mesh asset '{}' not found; the entity stays empty",
+            mesh.path
+        );
+    }
+}
+
+/// A record placed at `at`, with nothing else yet.
+fn placed_record(id: wt::EntityId, name: &str, at: Vec3) -> wt::WorldEntity {
+    let mut record = wt::WorldEntity::new(id.0, name);
+    record.transform.position = at.to_array();
+    record
+}
+
+/// What a terrain's parameters record about it.
+fn terrain_component(p: &crate::terrain::TerrainParams) -> crate::terrain::Terrain {
+    crate::terrain::Terrain {
+        size: p.size,
+        resolution: p.resolution,
+        height_scale: p.height_scale,
+        noise_type: p.noise_type,
+        noise_frequency: p.noise_frequency,
+        noise_octaves: p.noise_octaves,
+        seed: p.resolved_seed(),
+    }
+}
+
+/// Whether a plane of `size` (x, z) is within what the format lets a shape
+/// be: a half-extent of at most 200 m, so a side of at most 400 m. Water
+/// or a flat terrain wider than that is a mesh file, which is not held to
+/// it.
+pub(crate) fn fits_plane(size: Vec2) -> bool {
+    fits_shape(&[size.x, size.y])
+}
+
+/// Whether a shape with these sides is within what the format lets a
+/// shape be: a half-extent of at most 200 m on each.
+fn fits_shape(sides: &[f32]) -> bool {
+    let most = wt::WorldLimits::default().max_entity_extent;
+    sides.iter().all(|s| s / 2.0 <= most)
+}
+
+/// The answer's words for an entity placed as a mesh file because it is
+/// wider than a shape may be.
+fn too_wide_note(name: &str, sides: &[f32]) -> String {
+    let sides: Vec<String> = sides.iter().map(|s| format!("{s}")).collect();
+    format!(
+        "'{name}' ({} m) is a mesh file: a side over 400 m is wider than the format lets \
+         a shape be",
+        sides.join(" × ")
+    )
+}
+
+/// Place a blockout volume: the format's box, or, with a side over
+/// 400 m, a mesh file of the same box, which `notes` then names.
+#[allow(clippy::too_many_arguments)]
+fn place_blockout_box(
+    id: wt::EntityId,
+    name: &str,
+    at: Vec3,
+    size: [f32; 3],
+    color: Color,
+    params: &mut GenCommandParams,
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+    notes: &mut Vec<String>,
+) -> Result<Entity, String> {
+    if fits_shape(&size) {
+        let record = blockout_box(id, name, at, size, color);
+        return Ok(spawn_placed(record, params, commands, pending));
+    }
+    let material = StandardMaterial {
+        base_color: color,
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        ..default()
+    };
+    let written = write_generated(
+        Mesh::from(Cuboid::new(size[0], size[1], size[2])),
+        super::mesh_file::Layout::Single,
+        &material,
+        params,
+    )?;
+    notes.push(too_wide_note(name, &size));
+    Ok(spawn_generated(
+        placed_record(id, name, at),
+        &written,
+        params,
+        commands,
+        pending,
+    ))
+}
+
+/// A flat terrain: the format's plane at its position, in its colour.
+fn spawn_flat_terrain(
+    id: wt::EntityId,
+    name: &str,
+    p: &crate::terrain::TerrainParams,
+    color: Color,
+    params: &mut GenCommandParams,
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+) -> Entity {
+    let c = color.to_srgba();
+    let mut record = wt::WorldEntity::new(id.0, name);
+    record.transform.position = p.position.to_array();
+    record.shape = Some(wt::Shape::Plane {
+        x: p.size.x,
+        z: p.size.y,
+    });
+    record.material = Some(wt::MaterialDef {
+        color: [c.red, c.green, c.blue, c.alpha],
+        roughness: 0.9,
+        ..Default::default()
+    });
+    spawn_placed(record, params, commands, pending)
+}
+
+/// A blockout volume: the format's box, translucent and unlit.
+fn blockout_box(
+    id: wt::EntityId,
+    name: &str,
+    at: Vec3,
+    size: [f32; 3],
+    color: Color,
+) -> wt::WorldEntity {
+    let c = color.to_srgba();
+    let mut record = wt::WorldEntity::new(id.0, name);
+    record.transform.position = at.to_array();
+    record.shape = Some(wt::Shape::Cuboid {
+        x: size[0],
+        y: size[1],
+        z: size[2],
+    });
+    record.material = Some(wt::MaterialDef {
+        color: [c.red, c.green, c.blue, c.alpha],
+        alpha_mode: Some(wt::AlphaModeDef::Blend),
+        unlit: Some(true),
+        ..Default::default()
+    });
+    record
 }
 
 /// Register a named entity spawned this frame, and record the transform
@@ -6310,7 +7489,7 @@ fn world_transform(t: &Transform) -> wt::WorldTransform {
 /// An entity as the frame has it, for an undo or redo record: one spawned
 /// this frame from what its spawn knew and the edits after it, since the
 /// scene holds none of it until the commands apply; any other from the
-/// scene, with the transform and parent edits this frame set. Behaviors
+/// scene, with the transform, parent and mesh file edits this frame set. Behaviors
 /// set this frame count either way.
 fn snapshot_now(
     name: &str,
@@ -6332,6 +7511,11 @@ fn snapshot_now(
             }
             if let Some(&parent) = pending.parents.get(&entity) {
                 we.parent = parent.and_then(|p| params.registry.get_id(p));
+            }
+            // A mesh file an edit set this frame, which the query does not
+            // see yet.
+            if let Some(source) = params.pending_gltf.sources.get(&entity) {
+                we.mesh_asset = source.as_ref().map(GltfSource::mesh_asset);
             }
             we
         }
@@ -6421,6 +7605,7 @@ impl ParentChange {
 fn handle_modify_entity(
     cmd: ModifyEntityCmd,
     change: Option<&ParentChange>,
+    mesh_edit: Option<&MeshEdit>,
     commands: &mut Commands,
     pending: &mut PendingEdits,
     registry: &NameRegistry,
@@ -6477,48 +7662,18 @@ fn handle_modify_entity(
         pending.transforms.insert(entity, new_transform);
     }
 
-    // Update material if any material properties changed
-    if cmd.color.is_some()
-        || cmd.metallic.is_some()
-        || cmd.roughness.is_some()
-        || cmd.emissive.is_some()
-        || cmd.alpha_mode.is_some()
-        || cmd.unlit.is_some()
-        || cmd.double_sided.is_some()
-        || cmd.reflectance.is_some()
-    {
+    // Update material if any material properties changed. An entity drawn
+    // by a mesh file takes the edit in its reference instead (`MeshEdit`),
+    // which the caller applies: a material on its root would draw nothing.
+    if edits_material(&cmd) && mesh_edit.is_none() {
         // Get current material properties as defaults
-        let current_mat = material_handles
+        let base = material_handles
             .get(entity)
             .ok()
             .and_then(|h| materials.get(&h.0))
-            .cloned();
-
-        let base = current_mat.unwrap_or_default();
-
-        let alpha_mode = cmd
-            .alpha_mode
-            .as_deref()
-            .map(parse_alpha_mode)
-            .unwrap_or(base.alpha_mode);
-
-        let new_material = materials.add(StandardMaterial {
-            base_color: cmd
-                .color
-                .map(|c| Color::srgba(c[0], c[1], c[2], c[3]))
-                .unwrap_or(base.base_color),
-            metallic: cmd.metallic.unwrap_or(base.metallic),
-            perceptual_roughness: cmd.roughness.unwrap_or(base.perceptual_roughness),
-            emissive: cmd
-                .emissive
-                .map(|e| bevy::color::LinearRgba::new(e[0], e[1], e[2], e[3]))
-                .unwrap_or(base.emissive),
-            alpha_mode,
-            unlit: cmd.unlit.unwrap_or(base.unlit),
-            double_sided: cmd.double_sided.unwrap_or(base.double_sided),
-            reflectance: cmd.reflectance.unwrap_or(base.reflectance),
-            ..base
-        });
+            .cloned()
+            .unwrap_or_default();
+        let new_material = materials.add(edited_material(base, &cmd));
         entity_commands.insert(MeshMaterial3d(new_material));
     }
 
@@ -6554,7 +7709,7 @@ fn handle_modify_entity(
         .or_else(|| authored.get(entity).ok())
     {
         let mut record = record.clone();
-        apply_modify_to_snapshot(&mut record.entity, &cmd, change);
+        apply_modify_to_snapshot(&mut record.entity, &cmd, change, mesh_edit);
         commands.entity(entity).insert(record.clone());
         pending.records.insert(entity, record);
     }
@@ -7014,13 +8169,11 @@ fn handle_set_environment(cmd: EnvironmentCmd, commands: &mut Commands) -> GenRe
 
 fn handle_spawn_mesh(
     cmd: RawMeshCmd,
+    params: &mut GenCommandParams,
     commands: &mut Commands,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
-    registry: &mut ResMut<NameRegistry>,
-    next_id: &mut ResMut<NextEntityId>,
     pending: &mut PendingEdits,
 ) -> GenResponse {
+    let registry = &params.registry;
     if registry.contains_name(&cmd.name) {
         return GenResponse::Error {
             message: format!("Entity '{}' already exists", cmd.name),
@@ -7086,50 +8239,32 @@ fn handle_spawn_mesh(
     if let Some(r) = cmd.reflectance {
         std_mat.reflectance = r;
     }
-    let material = materials.add(std_mat);
-    let transform = Transform {
-        translation: Vec3::from_array(cmd.position),
-        rotation: Quat::from_euler(
-            EulerRot::XYZ,
-            cmd.rotation_degrees[0].to_radians(),
-            cmd.rotation_degrees[1].to_radians(),
-            cmd.rotation_degrees[2].to_radians(),
-        ),
-        scale: Vec3::from_array(cmd.scale),
+    // The triangles as given, as a mesh file.
+    let written = match write_generated(mesh, super::mesh_file::Layout::Single, &std_mat, params) {
+        Ok(w) => w,
+        Err(e) => {
+            return GenResponse::Error {
+                message: format!("'{}' not spawned: {e}", cmd.name),
+            };
+        }
     };
 
-    let wid = next_id.alloc();
-    let entity = commands
-        .spawn((
-            Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(material),
-            transform,
-            Name::new(cmd.name.clone()),
-            GenEntity {
-                entity_type: GenEntityType::Mesh,
-                world_id: wid,
-            },
-        ))
-        .id();
+    let wid = params.next_entity_id.alloc();
+    let mut record = wt::WorldEntity::new(wid.0, &cmd.name);
+    record.transform.position = cmd.position;
+    record.transform.rotation_degrees = cmd.rotation_degrees;
+    record.transform.scale = cmd.scale;
+    record.parent = cmd
+        .parent
+        .as_deref()
+        .and_then(|p| params.registry.get_entity(p))
+        .and_then(|p| params.registry.get_id(p));
+    spawn_generated(record, &written, params, commands, pending);
 
-    // Parent
-    let parent = cmd.parent.as_deref().and_then(|p| registry.get_entity(p));
-    if let Some(parent_entity) = parent {
-        attach_to_parent(commands, entity, parent_entity);
-    }
-    register_spawned(
-        registry,
-        pending,
-        cmd.name.clone(),
-        entity,
-        wid,
-        transform,
-        parent,
-    );
-
-    GenResponse::Spawned {
+    GenResponse::MeshSpawned {
         name: cmd.name,
         entity_id: wid.0,
+        notes: super::generated::dropped_notes(&written.dropped),
     }
 }
 
@@ -7239,27 +8374,31 @@ pub(crate) fn spawn_world_entities(
                     name
                 );
             }
-            let mesh_path = resolve_mesh_asset_path(world_dir, &mesh_ref.path);
+            let mesh_path = pending_gltf.resolve(world_dir, &mesh_ref.path);
 
             // The entity itself, with everything the manifest gives it; the
             // glTF scene is filled into it once the asset server has it, so
             // it keeps its transform, id and components. (It used to land on
             // a fresh root at the origin, unscaled, with this left empty.)
+            // Its source is there from the start, so a snapshot or a save
+            // before the file loads keeps the mesh.
             let placeholder = commands
                 .spawn((
                     transform,
+                    Visibility::default(),
                     Name::new(name.clone()),
                     GenEntity {
                         entity_type: GenEntityType::Mesh,
                         world_id,
                     },
+                    GltfSource::of(mesh_ref),
                 ))
                 .id();
             let p = mesh_path.as_path();
-            if p.exists()
-                && mesh_ref.sha256.is_some()
-                && let Some(digest) = super::extras::file_sha256(p)
-                && !mesh_ref.matches_digest(&digest)
+            let drawn = pending_gltf.take_drawn(world_id);
+            if drawn.is_none()
+                && p.exists()
+                && let Some(digest) = pending_gltf.digest_differs(p, mesh_ref)
             {
                 tracing::warn!(
                     "Mesh asset '{}' for entity '{}' is not the file the world was made with \
@@ -7270,7 +8409,12 @@ pub(crate) fn spawn_world_entities(
                     digest
                 );
             }
-            if p.exists() {
+            if let Some(drawn) = drawn {
+                // Placed this frame: what the file holds is in memory.
+                let node = super::generated::spawn_drawn(commands, placeholder, &drawn);
+                pending_gltf.drawn_nodes.insert(placeholder, node);
+            } else if p.exists() {
+                pending_gltf.used(p);
                 let asset_path = p.to_string_lossy().trim_start_matches('/').to_string();
                 let handle = asset_server.load::<WorldAsset>(format!("{}#Scene0", asset_path));
                 pending_gltf.queue.push(PendingGltfLoad {
@@ -7688,7 +8832,7 @@ pub(crate) fn snapshot_entity(
 
     // Mesh asset (imported glTF)
     if let Ok(gltf_src) = sq.gltf_sources.get(entity) {
-        we.mesh_asset = Some(wt::MeshAssetRef::new(gltf_src.path.clone()));
+        we.mesh_asset = Some(gltf_src.mesh_asset());
     }
 
     // Light
@@ -7824,7 +8968,13 @@ fn apply_modify_to_snapshot(
     we: &mut wt::WorldEntity,
     cmd: &ModifyEntityCmd,
     change: Option<&ParentChange>,
+    mesh_edit: Option<&MeshEdit>,
 ) {
+    // A mesh file's entity: the material edit is in its reference, and it
+    // keeps no material of its own.
+    if let Some(edit) = mesh_edit {
+        we.mesh_asset = Some(edit.mesh_asset.clone());
+    }
     if let Some(change) = change {
         change.carry_record(&mut we.transform);
         we.parent = change.parent;
@@ -7841,15 +8991,7 @@ fn apply_modify_to_snapshot(
     if let Some(visible) = cmd.visible {
         we.transform.visible = visible;
     }
-    if cmd.color.is_some()
-        || cmd.metallic.is_some()
-        || cmd.roughness.is_some()
-        || cmd.emissive.is_some()
-        || cmd.alpha_mode.is_some()
-        || cmd.unlit.is_some()
-        || cmd.double_sided.is_some()
-        || cmd.reflectance.is_some()
-    {
+    if edits_material(cmd) && mesh_edit.is_none() {
         let mut mat = we.material.clone().unwrap_or_default();
         if let Some(color) = cmd.color {
             mat.color = color;
@@ -8300,11 +9442,13 @@ fn handle_undo(
     audio_engine: &mut audio::AudioEngine,
     pending: &mut PendingEdits,
     dialogues: &Query<&crate::character::DialogueTree>,
+    marks: &MarkQueries,
 ) -> GenResponse {
     let op = match undo_stack.undo() {
         Some(op) => op,
         None => return GenResponse::NothingToUndo,
     };
+    let kept_marks = live_marks(&op, registry, pending, marks);
     let live = live_dialogues(&op, registry, dialogues, pending);
     // An NPC the undo deletes (a spawn undone) comes back on redo saying
     // what it says now.
@@ -8328,6 +9472,7 @@ fn handle_undo(
         Some(pending),
     );
     reattach_children(kept, registry, commands, pending);
+    restore_marks(kept_marks, registry, commands, pending);
     let npcs = with_live_dialogues(undo_stack.undone_npcs(), &live);
     restore_npcs(
         &op,
@@ -8357,11 +9502,13 @@ fn handle_redo(
     audio_engine: &mut audio::AudioEngine,
     pending: &mut PendingEdits,
     dialogues: &Query<&crate::character::DialogueTree>,
+    marks: &MarkQueries,
 ) -> GenResponse {
     let op = match undo_stack.redo() {
         Some(op) => op,
         None => return GenResponse::NothingToRedo,
     };
+    let kept_marks = live_marks(&op, registry, pending, marks);
     let live = live_dialogues(&op, registry, dialogues, pending);
     // An NPC the redo deletes (a delete redone) comes back on undo saying
     // what it says now.
@@ -8386,6 +9533,7 @@ fn handle_redo(
         Some(pending),
     );
     reattach_children(kept, registry, commands, pending);
+    restore_marks(kept_marks, registry, commands, pending);
     let npcs = with_live_dialogues(undo_stack.redone_npcs(), &live);
     restore_npcs(
         &op,
@@ -8398,6 +9546,91 @@ fn handle_redo(
         pending,
     );
     GenResponse::Redone { description }
+}
+
+/// What an entity holds beside its record that a respawn would lose: the
+/// role a bulk edit finds it by, its placement tier and the blockout's
+/// marker. A label hung on it is not kept.
+#[derive(Clone, Default)]
+struct KeptMarks {
+    role: Option<crate::worldgen::SemanticRole>,
+    tier: Option<crate::worldgen::PlacementTier>,
+    blockout: Option<(String, String)>,
+}
+
+impl KeptMarks {
+    fn any(&self) -> bool {
+        self.role.is_some() || self.tier.is_some() || self.blockout.is_some()
+    }
+}
+
+/// The marks `entity` has as of this frame: those set or put back this
+/// frame, else the scene's.
+fn marks_now(entity: Entity, pending: &PendingEdits, q: &MarkQueries) -> KeptMarks {
+    if let Some(marks) = pending.marks.get(&entity) {
+        return marks.clone();
+    }
+    KeptMarks {
+        role: q.role.get(entity).ok().copied(),
+        tier: q.tier.get(entity).ok().copied(),
+        blockout: q
+            .blockout
+            .get(entity)
+            .ok()
+            .map(|(_, b)| (b.region_id.clone(), b.pass.clone())),
+    }
+}
+
+/// The queries [`live_marks`] reads.
+struct MarkQueries<'a, 'w, 's> {
+    role: &'a Query<'w, 's, &'static crate::worldgen::SemanticRole>,
+    tier: &'a Query<'w, 's, &'static crate::worldgen::PlacementTier>,
+    blockout: &'a Query<'w, 's, (Entity, &'static crate::worldgen::BlockoutGenerated)>,
+}
+
+/// The marks of each entity the op deletes and respawns under its id, read
+/// before it goes: they are not in the history, so an undo or redo puts
+/// back what the entity has now, an earlier respawn this frame included.
+fn live_marks(
+    op: &wt::EditOp,
+    registry: &NameRegistry,
+    pending: &PendingEdits,
+    q: &MarkQueries,
+) -> std::collections::HashMap<wt::EntityId, KeptMarks> {
+    let (deleted, spawned) = deleted_and_spawned(op);
+    deleted
+        .intersection(&spawned)
+        .filter_map(|id| {
+            let marks = marks_now(registry.get_entity_by_id(id)?, pending, q);
+            marks.any().then_some((*id, marks))
+        })
+        .collect()
+}
+
+/// Put the marks [`live_marks`] read on the entities respawned under
+/// their ids, and keep them for a later respawn in the frame.
+fn restore_marks(
+    marks: std::collections::HashMap<wt::EntityId, KeptMarks>,
+    registry: &NameRegistry,
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+) {
+    for (id, marks) in marks {
+        let Some(entity) = registry.get_entity_by_id(&id) else {
+            continue;
+        };
+        pending.marks.insert(entity, marks.clone());
+        let mut e = commands.entity(entity);
+        if let Some(role) = marks.role {
+            e.insert(role);
+        }
+        if let Some(tier) = marks.tier {
+            e.insert(tier);
+        }
+        if let Some((region_id, pass)) = marks.blockout {
+            e.insert(crate::worldgen::BlockoutGenerated { region_id, pass });
+        }
+    }
 }
 
 /// The dialogue each entity the op respawns has now, by id, read before the
@@ -8707,6 +9940,8 @@ fn handle_export_gltf(
     transforms: &Query<&Transform>,
     gen_entities: &Query<&GenEntity>,
     parent_query: &Query<&ChildOf>,
+    children: &Query<&Children>,
+    labels: &Query<(), With<crate::ui::EntityLabel>>,
     material_handles: &Query<&MeshMaterial3d<StandardMaterial>>,
     material_assets: &Assets<StandardMaterial>,
     mesh_handles: &Query<&Mesh3d>,
@@ -8739,6 +9974,8 @@ fn handle_export_gltf(
         transforms,
         gen_entities,
         parent_query,
+        children,
+        labels,
         material_handles,
         material_assets,
         mesh_handles,
@@ -8759,6 +9996,8 @@ fn handle_export_world(
     transforms: &Query<&Transform>,
     gen_entities: &Query<&GenEntity>,
     parent_query: &Query<&ChildOf>,
+    children: &Query<&Children>,
+    labels: &Query<(), With<crate::ui::EntityLabel>>,
     material_handles: &Query<&MeshMaterial3d<StandardMaterial>>,
     material_assets: &Assets<StandardMaterial>,
     mesh_handles: &Query<&Mesh3d>,
@@ -8831,6 +10070,8 @@ fn handle_export_world(
                 transforms,
                 gen_entities,
                 parent_query,
+                children,
+                labels,
                 material_handles,
                 material_assets,
                 mesh_handles,
@@ -8852,6 +10093,8 @@ fn handle_export_world(
                 transforms,
                 gen_entities,
                 parent_query,
+                children,
+                labels,
                 material_handles,
                 material_assets,
                 mesh_handles,
@@ -8929,7 +10172,15 @@ fn handle_export_html(workspace: &GenWorkspace, current_world: &CurrentWorld) ->
     };
 
     // Generate HTML with the shared web viewer (localgpt-world-export).
-    let html = localgpt_world_export::generate_html(&manifest);
+    // The page is `<world>/export/index.html`: the world's files are one
+    // folder up, and the viewer puts the base straight before a name.
+    let html = localgpt_world_export::html::generate_html_with(
+        &manifest,
+        &localgpt_world_export::ExportOptions {
+            asset_base: Some("../assets/".to_string()),
+            ..Default::default()
+        },
+    );
 
     // Write to export directory
     let export_dir = world_dir.join("export");
@@ -9476,7 +10727,7 @@ mod tests {
         .init_resource::<ReferenceBoard>()
         .init_resource::<crate::gen3d::extras::CreationLibrary>()
         .init_resource::<localgpt_world_bevy::modulation::Soundtrack>()
-        .add_systems(Startup, audio::init_audio_engine)
+        .add_systems(Startup, (init_mesh_store, audio::init_audio_engine))
         .add_systems(Update, process_gen_commands);
         app.update(); // Startup: the audio engine, if any.
         (
@@ -9824,7 +11075,7 @@ mod tests {
                                 entity_type: GenEntityType::Mesh,
                                 world_id: id,
                             },
-                            GltfSource { path: rock.clone() },
+                            GltfSource::new(rock.clone()),
                         ))
                         .id();
                     registry.insert_with_id("rock".into(), entity, id);
@@ -13801,9 +15052,9 @@ mod tests {
     /// The name an answer to a placing tool reports.
     fn answer_name(r: &GenResponse) -> Option<String> {
         match r {
-            GenResponse::Spawned { name, .. } | GenResponse::FoliageSpawned { name, .. } => {
-                Some(name.clone())
-            }
+            GenResponse::Spawned { name, .. }
+            | GenResponse::MeshSpawned { name, .. }
+            | GenResponse::FoliageSpawned { name, .. } => Some(name.clone()),
             _ => None,
         }
     }
@@ -14184,16 +15435,57 @@ mod tests {
         }
     }
 
-    /// A world with one of each placed kind and a raw mesh warns once for
-    /// each of them, naming it, when it is saved without what draws it.
+    /// An entity parented under a terrain, which is drawn by a mesh file
+    /// Gen wrote, is no node of an imported scene: it is saved as its own
+    /// record, and warned about for what it loads without.
+    #[test]
+    fn a_child_of_a_generated_mesh_keeps_its_save_warning() {
+        let (mut app, mut link) = lone_boat("generated-child");
+        let terrain = answer_name(&step(&mut app, &mut link, place("terrain", 0.0))).unwrap();
+        let portal = answer_name(&step(&mut app, &mut link, place("teleporter", 9.0))).unwrap();
+        let modify: ModifyEntityCmd = serde_json::from_value(serde_json::json!({
+            "name": portal, "parent": terrain,
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::ModifyEntity(modify));
+        app.update();
+        let warnings = save_warnings(&mut app, &mut link, "generated_child");
+        assert!(
+            warnings.iter().any(|w| w.contains(&portal)),
+            "no warning for {portal}: {warnings:?}"
+        );
+        let world = app
+            .world()
+            .resource::<GenWorkspace>()
+            .path
+            .join("skills")
+            .join("generated_child");
+        let text = std::fs::read_to_string(world.join("world.ron")).unwrap();
+        let manifest: wt::WorldManifest = ron::from_str(&text).unwrap();
+        assert!(
+            manifest.entities.iter().any(|e| e.name.as_str() == portal),
+            "{portal} is not saved as its own record"
+        );
+    }
+
+    /// A world with one of each placed kind warns once for each that it
+    /// saves without what draws it, naming it. Water is a plane with its
+    /// waves as behaviors, and a terrain, a path, a foliage patch and a raw
+    /// mesh are mesh files, all of which the save keeps.
     #[test]
     fn a_save_warns_once_for_each_entity_that_will_load_empty() {
         let mut v = Vec::new();
         let (mut app, mut link) = lone_boat("save-warns");
         let mut names = Vec::new();
+        let mut kept = Vec::new();
         for kind in PLACED_KINDS {
             let r = step(&mut app, &mut link, place(kind, 10.0));
-            names.push(answer_name(&r).unwrap_or_else(|| panic!("{kind}: {r:?}")));
+            let name = answer_name(&r).unwrap_or_else(|| panic!("{kind}: {r:?}"));
+            if ["water", "terrain", "path", "foliage"].contains(&kind) {
+                kept.push(name);
+            } else {
+                names.push(name);
+            }
         }
         let hull: RawMeshCmd = serde_json::from_value(serde_json::json!({
             "name": "hull",
@@ -14202,7 +15494,7 @@ mod tests {
         }))
         .unwrap();
         step(&mut app, &mut link, GenCommand::SpawnMesh(hull));
-        names.push("hull".into());
+        kept.push("hull".into());
         let warnings = save_warnings(&mut app, &mut link, "save_warns");
         for name in &names {
             let n = warnings
@@ -14218,11 +15510,13 @@ mod tests {
             warnings.len(),
             names.len()
         );
-        frame_chk!(
-            v,
-            !warnings.iter().any(|w| w.contains("'boat'")),
-            "the boat warned: {warnings:?}"
-        );
+        for name in kept.iter().chain([&"boat".to_string()]) {
+            frame_chk!(
+                v,
+                !warnings.iter().any(|w| w.contains(&format!("'{name}'"))),
+                "'{name}' warned: {warnings:?}"
+            );
+        }
         frame_done(v);
     }
 
@@ -14242,12 +15536,11 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    /// The blockout tools' meshes (region volumes, hero slots, paths and
-    /// populated trees) are saved without what draws them, and the save
-    /// warns about each, as it does for every entity drawn by a mesh it
-    /// saves with neither a shape nor a mesh asset.
+    /// The blockout's flat terrain, volumes and hero slots save as shapes,
+    /// and its paths and populated trees as mesh files: the save warns
+    /// about none of them.
     #[test]
-    fn a_save_warns_for_every_mesh_it_saves_without_its_geometry() {
+    fn a_save_of_a_blockout_warns_nothing() {
         let (mut app, mut link) = lone_boat("save-warns-blockout");
         let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
             "terrain": {"terrain_type": "flat"},
@@ -14292,27 +15585,31 @@ mod tests {
         };
         let text = std::fs::read_to_string(Path::new(&path).join("world.ron")).unwrap();
         let saved: wt::WorldManifest = ron::from_str(&text).unwrap();
-        let world = app.world();
-        let registry = world.resource::<NameRegistry>();
-        let bare: Vec<&str> = saved
-            .entities
-            .iter()
-            .filter(|we| we.shape.is_none() && we.mesh_asset.is_none())
-            .filter(|we| {
-                registry
-                    .get_entity(we.name.as_str())
-                    .is_some_and(|e| world.get::<Mesh3d>(e).is_some())
-            })
-            .map(|we| we.name.as_str())
-            .collect();
-        assert!(bare.len() >= 6, "the blockout drew too little: {bare:?}");
-        for name in &bare {
-            let n = warnings
+        // The flat terrain and the boxes are the format's shapes; the paths
+        // and trees are mesh files. None is warned about.
+        let mut files = 0;
+        for we in &saved.entities {
+            let name = we.name.as_str();
+            if ["blockout_terrain", "blockout_region", "blockout_hero"]
                 .iter()
-                .filter(|w| w.contains(&format!("'{name}'")))
-                .count();
-            assert_eq!(n, 1, "'{name}' warned {n} times: {warnings:?}");
+                .any(|p| name.starts_with(p))
+            {
+                assert!(we.shape.is_some(), "'{name}' saved without its shape");
+            } else if ["blockout_path", "blockout_foliage"]
+                .iter()
+                .any(|p| name.starts_with(p))
+            {
+                assert!(we.mesh_asset.is_some(), "'{name}' saved without its file");
+                files += 1;
+            } else {
+                continue;
+            }
+            assert!(
+                !warnings.iter().any(|w| w.contains(&format!("'{name}'"))),
+                "'{name}' warned: {warnings:?}"
+            );
         }
+        assert!(files >= 2, "the blockout drew too little: {saved:?}");
     }
 
     /// An NPC, a spawn point and an imported glTF are left out of the save,
@@ -14334,9 +15631,7 @@ mod tests {
             .spawn((
                 Name::new("ship"),
                 Transform::default(),
-                GltfSource {
-                    path: "ship.glb".into(),
-                },
+                GltfSource::new("ship.glb"),
             ))
             .id();
         world
@@ -14366,9 +15661,7 @@ mod tests {
             .spawn((
                 Name::new("harbour"),
                 Transform::default(),
-                GltfSource {
-                    path: "harbour.glb".into(),
-                },
+                GltfSource::new("harbour.glb"),
                 GenEntity {
                     entity_type: GenEntityType::Mesh,
                     world_id: root_id,
@@ -14392,5 +15685,3799 @@ mod tests {
         registry.insert_with_id("crane".into(), node, node_id);
         let warnings = save_warnings(&mut app, &mut link, "save_gltf_nodes");
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    // Placed geometry is local to the transform that places it.
+
+    /// The positions of the mesh drawn on `e`.
+    fn mesh_positions(app: &App, e: Entity) -> Vec<Vec3> {
+        let world = app.world();
+        // A mesh file's entity draws through its child `mesh`.
+        let e = if world.get::<Mesh3d>(e).is_some() {
+            e
+        } else {
+            drawn_under(app, e)[0]
+        };
+        let handle = &world.get::<Mesh3d>(e).expect("a mesh").0;
+        let mesh = world
+            .resource::<Assets<Mesh>>()
+            .get(handle)
+            .expect("its asset");
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("positions")
+            .iter()
+            .map(|p| Vec3::from_array(*p))
+            .collect()
+    }
+
+    /// A terrain placed away from the origin keeps its offset in its
+    /// transform alone: its vertices are centred on the origin in X and Z.
+    #[test]
+    fn a_terrain_is_placed_once_at_its_position() {
+        let (mut app, mut link) = lone_boat("terrain-local");
+        let terrain = GenCommand::AddTerrain(
+            serde_json::from_value(serde_json::json!({
+                "size": [8.0, 6.0], "resolution": 4, "seed": 3,
+                "position": [10.0, 2.0, -5.0],
+            }))
+            .unwrap(),
+        );
+        let name = answer_name(&step(&mut app, &mut link, terrain)).unwrap();
+        let e = live_named(&app, &name).unwrap();
+        let at = app.world().get::<Transform>(e).unwrap().translation;
+        assert_eq!(at, Vec3::new(10.0, 2.0, -5.0));
+        let ps = mesh_positions(&app, e);
+        let (lo, hi) = ps.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| {
+            (lo.min(*p), hi.max(*p))
+        });
+        assert_eq!(
+            (lo.x, hi.x, lo.z, hi.z),
+            (-4.0, 4.0, -3.0, 3.0),
+            "{lo} {hi}"
+        );
+        assert!(lo.y >= 0.0 && hi.y <= 20.0, "heights {lo} {hi}");
+    }
+
+    /// Each instance of a foliage patch sits at its point less the
+    /// patch's centre, where the patch itself is placed.
+    #[test]
+    fn foliage_instances_are_placed_once_at_their_points() {
+        let (mut app, mut link) = lone_boat("foliage-local");
+        let params: crate::terrain::FoliageParams = serde_json::from_value(serde_json::json!({
+            "foliage_type": "rock", "area": {"center": [10.0, 1.0, 0.0], "radius": 12.0},
+            "density": 0.5, "seed": 7,
+        }))
+        .unwrap();
+        let r = step(&mut app, &mut link, GenCommand::AddFoliage(params.clone()));
+        let name = answer_name(&r).unwrap();
+        let e = live_named(&app, &name).unwrap();
+        let center = app.world().get::<Transform>(e).unwrap().translation;
+        assert_eq!(center, Vec3::new(10.0, 1.0, 0.0));
+        let want: Vec<Vec3> = crate::terrain::generate_foliage_points(&params)
+            .into_iter()
+            .map(|p| p - center)
+            .collect();
+        // The instances are the nodes under the patch's mesh file node.
+        let mut got: Vec<Vec3> = drawn_under(&app, e)
+            .into_iter()
+            .map(|i| app.world().get::<Transform>(i).unwrap().translation)
+            .collect();
+        got.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.z.total_cmp(&b.z)));
+        let mut want = want;
+        want.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.z.total_cmp(&b.z)));
+        assert!(want.len() > 1, "{want:?}");
+        assert_eq!(got, want);
+    }
+
+    /// An unseeded terrain records the seed its mesh was drawn with.
+    #[test]
+    fn an_unseeded_terrain_records_the_seed_it_was_drawn_with() {
+        let (mut app, mut link) = lone_boat("terrain-seed");
+        let params: crate::terrain::TerrainParams = serde_json::from_value(serde_json::json!({
+            "size": [8.0, 8.0], "resolution": 4,
+        }))
+        .unwrap();
+        let name = answer_name(&step(
+            &mut app,
+            &mut link,
+            GenCommand::AddTerrain(params.clone()),
+        ))
+        .unwrap();
+        let e = live_named(&app, &name).unwrap();
+        let seed = app.world().get::<crate::terrain::Terrain>(e).unwrap().seed;
+        let again = crate::terrain::generate_terrain_mesh(&crate::terrain::TerrainParams {
+            seed: Some(seed),
+            ..params
+        });
+        let want: Vec<[f32; 3]> = again
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .unwrap()
+            .to_vec();
+        let got: Vec<[f32; 3]> = mesh_positions(&app, e)
+            .iter()
+            .map(|p| p.to_array())
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    // Shapes the format has are records of those shapes.
+
+    /// The record the entity named `name` carries.
+    fn record_named(app: &App, name: &str) -> wt::WorldEntity {
+        let e = live_named(app, name).unwrap_or_else(|| panic!("no '{name}'"));
+        app.world()
+            .get::<super::super::extras::Authored>(e)
+            .unwrap_or_else(|| panic!("'{name}' has no record"))
+            .entity
+            .clone()
+    }
+
+    /// Save the scene as `world`, clear it and load it back.
+    fn save_clear_load(app: &mut App, link: &mut CommandLink, world: &str) -> PathBuf {
+        let resp = link.send(
+            app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: world.into(),
+                description: None,
+                path: None,
+            }),
+        );
+        let GenResponse::WorldSaved { path, .. } = resp else {
+            panic!("save: {resp:?}");
+        };
+        link.send(
+            app,
+            GenCommand::ClearScene {
+                keep_camera: true,
+                keep_lights: true,
+            },
+        );
+        let resp = link.send(
+            app,
+            GenCommand::LoadWorld {
+                path: path.clone(),
+                clear: true,
+            },
+        );
+        assert!(
+            matches!(resp, GenResponse::WorldLoaded { .. }),
+            "load: {resp:?}"
+        );
+        app.update();
+        PathBuf::from(path)
+    }
+
+    /// `gen_add_water` at (4, 9, 4) with its surface at height 2.
+    fn water_cmd() -> GenCommand {
+        GenCommand::AddWater(
+            serde_json::from_value(serde_json::json!({
+                "size": [6.0, 8.0], "height": 2.0, "position": [4.0, 9.0, 4.0],
+                "wave_speed": 1.5, "wave_height": 0.5, "color": "#2389da", "opacity": 0.7,
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// The record of water at (4, 2, 4): a plane, a blend material and the
+    /// two bobs its waves are.
+    fn assert_water_record(we: &wt::WorldEntity, at: [f32; 3]) {
+        assert_eq!(we.transform.position, at);
+        assert_eq!(we.shape, Some(wt::Shape::Plane { x: 6.0, z: 8.0 }));
+        assert!(we.mesh_asset.is_none());
+        let mat = we.material.as_ref().expect("a material");
+        assert_eq!(mat.alpha_mode, Some(wt::AlphaModeDef::Blend));
+        assert!((mat.color[3] - 0.7).abs() < 1e-6, "{mat:?}");
+        assert!((mat.roughness - 0.1).abs() < 1e-6, "{mat:?}");
+        let tau = std::f32::consts::TAU;
+        let want = [(0.6 * 0.5, 0.5 * 1.5 / tau), (0.4 * 0.5, 0.8 * 1.5 / tau)];
+        assert_eq!(we.behaviors.len(), 2, "{:?}", we.behaviors);
+        for (b, (amp, freq)) in we.behaviors.iter().zip(want) {
+            match b {
+                wt::BehaviorDef::Bob {
+                    axis,
+                    amplitude,
+                    frequency,
+                    phase,
+                } => {
+                    assert_eq!(*axis, [0.0, 1.0, 0.0]);
+                    assert!((amplitude - amp).abs() < 1e-6, "{b:?}");
+                    assert!((frequency - freq).abs() < 1e-6, "{b:?}");
+                    assert_eq!(*phase, 0.0);
+                }
+                other => panic!("not a bob: {other:?}"),
+            }
+        }
+    }
+
+    /// Water is a plane at its height whose waves are two bobs, and it
+    /// stays so through undo, redo, delete and a save and load.
+    #[test]
+    fn water_is_a_plane_with_bobbing_waves() {
+        let (mut app, mut link) = lone_boat("water-plane");
+        let name = answer_name(&step(&mut app, &mut link, water_cmd())).unwrap();
+        app.update();
+        let at = [4.0, 2.0, 4.0];
+        assert_water_record(&record_named(&app, &name), at);
+        let e = live_named(&app, &name).unwrap();
+        assert!(app.world().get::<ParametricShape>(e).is_some());
+
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        assert!(live_named(&app, &name).is_none());
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        assert_water_record(&record_named(&app, &name), at);
+
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity { name: name.clone() },
+        );
+        app.update();
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        assert_water_record(&record_named(&app, &name), at);
+        let e = live_named(&app, &name).unwrap();
+        assert!(app.world().get::<ParametricShape>(e).is_some());
+
+        // A wave's crest in the scene is not what is saved.
+        app.world_mut()
+            .get_mut::<Transform>(e)
+            .unwrap()
+            .translation
+            .y = 2.5;
+        save_clear_load(&mut app, &mut link, "water_plane");
+        assert_water_record(&record_named(&app, &name), at);
+        let e = live_named(&app, &name).unwrap();
+        assert!(app.world().get::<ParametricShape>(e).is_some());
+    }
+
+    /// Moving water moves it, and what its waves bob about.
+    #[test]
+    fn moved_water_stays_moved() {
+        let (mut app, mut link) = lone_boat("water-move");
+        let name = answer_name(&step(&mut app, &mut link, water_cmd())).unwrap();
+        app.update();
+        let modify: ModifyEntityCmd = serde_json::from_value(serde_json::json!({
+            "name": name, "position": [1.0, 5.0, 1.0],
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::ModifyEntity(modify));
+        app.update();
+        assert_water_record(&record_named(&app, &name), [1.0, 5.0, 1.0]);
+        let e = live_named(&app, &name).unwrap();
+        let bases: Vec<Vec3> = app
+            .world()
+            .get::<behaviors::EntityBehaviors>(e)
+            .unwrap()
+            .behaviors
+            .iter()
+            .map(|b| b.base_position)
+            .collect();
+        assert_eq!(bases, vec![Vec3::new(1.0, 5.0, 1.0); 2]);
+    }
+
+    /// Still water has no waves to bob.
+    #[test]
+    fn still_water_has_no_bobs() {
+        let (mut app, mut link) = lone_boat("water-still");
+        let cmd = GenCommand::AddWater(
+            serde_json::from_value(serde_json::json!({"wave_height": 0.0})).unwrap(),
+        );
+        let name = answer_name(&step(&mut app, &mut link, cmd)).unwrap();
+        app.update();
+        assert!(record_named(&app, &name).behaviors.is_empty());
+    }
+
+    /// A flat terrain is a plane at its position, and still a terrain.
+    #[test]
+    fn a_flat_terrain_is_a_plane() {
+        let (mut app, mut link) = lone_boat("terrain-flat");
+        let cmd = GenCommand::AddTerrain(
+            serde_json::from_value(serde_json::json!({
+                "size": [10.0, 12.0], "noise_type": "flat", "position": [3.0, 1.0, 0.0],
+            }))
+            .unwrap(),
+        );
+        let name = answer_name(&step(&mut app, &mut link, cmd)).unwrap();
+        app.update();
+        let we = record_named(&app, &name);
+        assert_eq!(we.shape, Some(wt::Shape::Plane { x: 10.0, z: 12.0 }));
+        assert_eq!(we.transform.position, [3.0, 1.0, 0.0]);
+        assert!(we.material.is_some());
+        let e = live_named(&app, &name).unwrap();
+        assert!(app.world().get::<crate::terrain::Terrain>(e).is_some());
+        step(&mut app, &mut link, GenCommand::Undo);
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        assert_eq!(
+            record_named(&app, &name).shape,
+            Some(wt::Shape::Plane { x: 10.0, z: 12.0 })
+        );
+    }
+
+    /// The blockout's region volumes and hero slots are markers a player
+    /// walks through: no collider, where a box placed by
+    /// `gen_spawn_primitive` gets one.
+    #[cfg(feature = "physics")]
+    #[test]
+    fn blockout_volumes_have_no_collider() {
+        let (mut app, mut link) = lone_boat("blockout-no-collider");
+        app.add_systems(
+            Update,
+            crate::physics::auto_collider_system.after(process_gen_commands),
+        );
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [
+                {"id": "a", "bounds": {"center": [10.0, 0.0], "size": [8.0, 6.0]},
+                 "hero_slots": [{"position": [10.0, 0.0, 0.0], "size": [2.0, 3.0, 4.0],
+                                 "role": "landmark"}]},
+            ],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: false,
+                generate_paths: false,
+            },
+        );
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnPrimitive(spawn_cmd("crate", None)),
+        );
+        app.update();
+        let names: Vec<String> = app
+            .world()
+            .resource::<NameRegistry>()
+            .all_names()
+            .map(|(n, _)| n.to_string())
+            .filter(|n| n.starts_with("blockout_region_a") || n.starts_with("blockout_hero_a"))
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        for name in &names {
+            let e = live_named(&app, name).unwrap();
+            assert!(
+                app.world().get::<avian3d::prelude::Collider>(e).is_none(),
+                "{name} is solid"
+            );
+        }
+        let e = live_named(&app, "crate").unwrap();
+        assert!(app.world().get::<avian3d::prelude::Collider>(e).is_some());
+    }
+
+    /// The blockout's region volumes and hero slots are boxes, and keep
+    /// their shape through an edit and its undo.
+    #[test]
+    fn blockout_volumes_are_boxes() {
+        let (mut app, mut link) = lone_boat("blockout-boxes");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [
+                {"id": "a", "bounds": {"center": [10.0, 0.0], "size": [8.0, 6.0]},
+                 "hero_slots": [{"position": [10.0, 0.0, 0.0], "size": [2.0, 3.0, 4.0],
+                                 "role": "landmark"}]},
+            ],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: false,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        let named = |app: &App, prefix: &str| {
+            app.world()
+                .resource::<NameRegistry>()
+                .all_names()
+                .map(|(n, _)| n.to_string())
+                .find(|n| n.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no {prefix}*"))
+        };
+        let region = named(&app, "blockout_region_a");
+        let hero = named(&app, "blockout_hero_a");
+        let we = record_named(&app, &region);
+        assert_eq!(
+            we.shape,
+            Some(wt::Shape::Cuboid {
+                x: 8.0,
+                y: 10.0,
+                z: 6.0
+            })
+        );
+        assert_eq!(we.transform.position, [10.0, 5.0, 0.0]);
+        let mat = we.material.unwrap();
+        assert_eq!(mat.alpha_mode, Some(wt::AlphaModeDef::Blend));
+        assert_eq!(mat.unlit, Some(true));
+        assert_eq!(
+            record_named(&app, &hero).shape,
+            Some(wt::Shape::Cuboid {
+                x: 2.0,
+                y: 3.0,
+                z: 4.0
+            })
+        );
+        let e = live_named(&app, &region).unwrap();
+        assert!(
+            app.world()
+                .get::<crate::worldgen::BlockoutVolume>(e)
+                .is_some()
+        );
+        let modify: ModifyEntityCmd = serde_json::from_value(serde_json::json!({
+            "name": region, "position": [0.0, 5.0, 0.0],
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::ModifyEntity(modify));
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let we = record_named(&app, &region);
+        assert_eq!(we.transform.position, [10.0, 5.0, 0.0]);
+        assert!(matches!(we.shape, Some(wt::Shape::Cuboid { .. })));
+    }
+
+    // A hash-named mesh file resolves through the workspace's store.
+
+    /// A file in the workspace's store, named by its digest: its name and
+    /// path.
+    fn stored_file(app: &App, bytes: &[u8]) -> (String, PathBuf) {
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let store = workspace.join("cache").join("assets");
+        std::fs::create_dir_all(&store).unwrap();
+        let digest = super::super::mesh_file::sha256_hex(bytes);
+        let name = super::super::mesh_file::stored_name(&digest);
+        std::fs::write(store.join(&name), bytes).unwrap();
+        (
+            name,
+            store.join(super::super::mesh_file::stored_name(&digest)),
+        )
+    }
+
+    /// A world folder holding one entity, `ground`, drawn by the mesh file
+    /// `name`, recoloured; the file itself is not in the folder.
+    fn world_naming(case: &str, name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gen-store-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ground = wt::WorldEntity::new(50, "ground");
+        ground.transform.position = [1.0, 0.0, 2.0];
+        ground.mesh_asset = Some(wt::MeshAssetRef {
+            path: name.to_string(),
+            node: None,
+            sha256: super::super::mesh_file::digest_of(name).map(str::to_string),
+            node_overrides: vec![wt::NodeOverride {
+                node: "mesh".into(),
+                visible: None,
+                color: Some([1.0, 0.0, 0.0, 1.0]),
+            }],
+        });
+        let mut manifest = wt::WorldManifest::new(case);
+        manifest.entities = vec![ground];
+        manifest.next_entity_id = 51;
+        let text =
+            ron::ser::to_string_pretty(&manifest, ron::ser::PrettyConfig::default()).unwrap();
+        std::fs::write(dir.join("world.ron"), text).unwrap();
+        dir
+    }
+
+    /// The files the queued glTF loads read, by the entity each fills.
+    fn queued_loads(app: &App) -> Vec<(Option<Entity>, String)> {
+        app.world()
+            .resource::<PendingGltfLoads>()
+            .queue
+            .iter()
+            .map(|l| {
+                let path = l
+                    .handle
+                    .path()
+                    .map(|p| p.path().to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (l.target, path)
+            })
+            .collect()
+    }
+
+    /// Whether a queued load fills `target` from the file at `file`.
+    fn loads_from(app: &App, target: Entity, file: &Path) -> bool {
+        let want = file.to_string_lossy().trim_start_matches('/').to_string();
+        queued_loads(app)
+            .iter()
+            .any(|(t, p)| *t == Some(target) && p.trim_start_matches('/') == want)
+    }
+
+    /// A world that names a stored file draws it from the store; so do an
+    /// undo of its deletion and a move's undo, which pass no world folder;
+    /// and its record keeps the file's digest and recolour throughout.
+    #[test]
+    fn a_hash_named_mesh_resolves_through_the_store() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("store-resolve");
+        let (name, file) = stored_file(&app, b"a stored mesh file");
+        let world = world_naming("resolve", &name);
+        let resp = link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        assert!(matches!(resp, GenResponse::WorldLoaded { .. }), "{resp:?}");
+        let e = live_named(&app, "ground").unwrap();
+        frame_chk!(
+            v,
+            loads_from(&app, e, &file),
+            "the load: {:?}",
+            queued_loads(&app)
+        );
+        let gltf = app.world().get::<GltfSource>(e);
+        frame_chk!(
+            v,
+            gltf.is_some_and(|g| g.path == name && g.sha256.is_some()),
+            "no source at spawn: {gltf:?}"
+        );
+        frame_chk!(
+            v,
+            app.world().get::<Visibility>(e).is_some(),
+            "no visibility at spawn"
+        );
+
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity {
+                name: "ground".into(),
+            },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let e = live_named(&app, "ground").unwrap();
+        frame_chk!(
+            v,
+            loads_from(&app, e, &file),
+            "the undo's load: {:?}",
+            queued_loads(&app)
+        );
+
+        // A move before the file has loaded keeps the mesh in the record.
+        let modify: ModifyEntityCmd = serde_json::from_value(serde_json::json!({
+            "name": "ground", "position": [4.0, 0.0, 4.0],
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::ModifyEntity(modify));
+        app.update();
+        let mesh = record_named(&app, "ground").mesh_asset;
+        frame_chk!(
+            v,
+            mesh.as_ref().is_some_and(|m| m.path == name
+                && m.sha256.as_deref() == super::super::mesh_file::digest_of(&name)
+                && m.node_overrides.len() == 1),
+            "after the move: {mesh:?}"
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let e = live_named(&app, "ground").unwrap();
+        let mesh = record_named(&app, "ground").mesh_asset;
+        frame_chk!(
+            v,
+            mesh.is_some_and(|m| m.path == name && m.node_overrides.len() == 1),
+            "after the move's undo"
+        );
+        frame_chk!(
+            v,
+            loads_from(&app, e, &file),
+            "the move's undo: {:?}",
+            queued_loads(&app)
+        );
+        frame_done(v);
+    }
+
+    /// A readable name is not looked for in the store.
+    #[test]
+    fn a_readable_mesh_name_is_not_looked_for_in_the_store() {
+        let (mut app, mut link) = lone_boat("store-readable");
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let store = workspace.join("cache").join("assets");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("rock.glb"), b"rock").unwrap();
+        let world = world_naming("readable", "rock.glb");
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        assert!(queued_loads(&app).is_empty(), "{:?}", queued_loads(&app));
+    }
+
+    /// A store copy whose bytes are not what its name promises loses to a
+    /// good copy in a world's `assets/`, and a world copy that is wrong
+    /// loses to a good store copy.
+    #[test]
+    fn a_wrong_copy_loses_to_a_right_one() {
+        let (mut app, mut link) = lone_boat("store-corrupt");
+        let good = b"the mesh file's own bytes";
+        let (name, file) = stored_file(&app, good);
+        std::fs::write(&file, b"truncated").unwrap();
+        let world = world_naming("corrupt", &name);
+        std::fs::create_dir_all(world.join("assets")).unwrap();
+        let world_copy = world.join("assets").join(&name);
+        std::fs::write(&world_copy, good).unwrap();
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        // An undo of a deletion passes no world folder: the store is first.
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity {
+                name: "ground".into(),
+            },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        let e = live_named(&app, "ground").unwrap();
+        assert!(
+            loads_from(&app, e, &world_copy),
+            "the bad store copy was chosen: {:?}",
+            queued_loads(&app)
+        );
+        // The other way round: a good store copy beats a bad world copy.
+        std::fs::write(&file, good).unwrap();
+        std::fs::write(&world_copy, b"truncated").unwrap();
+        let pending = app.world().resource::<PendingGltfLoads>();
+        assert_eq!(pending.resolve(Some(&world), &name), file);
+    }
+
+    /// The web projection snapshots without records: the source alone
+    /// gives the mesh's digest and recolour.
+    #[test]
+    fn a_snapshot_without_a_record_keeps_the_mesh_digest_and_recolour() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, _link) = lone_boat("store-snapshot");
+        let digest = super::super::mesh_file::sha256_hex(b"x");
+        let overrides = vec![wt::NodeOverride {
+            node: "mesh".into(),
+            visible: Some(false),
+            color: None,
+        }];
+        let world = app.world_mut();
+        let id = world.resource_mut::<NextEntityId>().alloc();
+        let e = world
+            .spawn((
+                Name::new("hill"),
+                Transform::default(),
+                GltfSource {
+                    path: super::super::mesh_file::stored_name(&digest),
+                    sha256: Some(digest.clone()),
+                    node_overrides: overrides.clone(),
+                },
+                GenEntity {
+                    entity_type: GenEntityType::Mesh,
+                    world_id: id,
+                },
+            ))
+            .id();
+        world
+            .resource_mut::<NameRegistry>()
+            .insert_with_id("hill".into(), e, id);
+        type Scene<'w, 's> = (
+            Query<'w, 's, &'static Transform>,
+            Query<'w, 's, &'static ParametricShape>,
+            Query<'w, 's, &'static MeshMaterial3d<StandardMaterial>>,
+            Res<'w, Assets<StandardMaterial>>,
+            Query<'w, 's, &'static Visibility>,
+            Query<'w, 's, &'static DirectionalLight>,
+            Query<'w, 's, &'static PointLight>,
+            Query<'w, 's, &'static SpotLight>,
+            Query<'w, 's, &'static behaviors::EntityBehaviors>,
+            Query<'w, 's, &'static audio::AudioEmitter>,
+            Query<'w, 's, &'static ChildOf>,
+            Query<'w, 's, &'static GltfSource>,
+            Res<'w, NameRegistry>,
+        );
+        let we = app
+            .world_mut()
+            .run_system_once(move |scene: Scene| {
+                let (tr, ps, mh, mats, vis, dl, pl, sl, bq, ae, pq, gs, reg) = &scene;
+                let sq = SnapshotQueries {
+                    transforms: tr,
+                    parametric_shapes: ps,
+                    material_handles: mh,
+                    materials: mats,
+                    visibility_query: vis,
+                    directional_lights: dl,
+                    point_lights: pl,
+                    spot_lights: sl,
+                    behaviors_query: bq.as_readonly(),
+                    audio_emitters: ae,
+                    parent_query: pq,
+                    gltf_sources: gs,
+                    material_textures: None,
+                    authored: None,
+                    npc_behaviors: None,
+                    registry: reg,
+                };
+                snapshot_entity("hill", e, id, &sq)
+            })
+            .unwrap();
+        let mesh = we.mesh_asset.unwrap();
+        assert_eq!(mesh.sha256, Some(digest));
+        assert_eq!(mesh.node_overrides, overrides);
+    }
+
+    /// The scene `gen_export_gltf` writes, as glTF JSON.
+    fn exported_gltf(app: &mut App, link: &mut CommandLink, case: &str) -> serde_json::Value {
+        let out =
+            std::env::temp_dir().join(format!("gen-export-{case}-{}.glb", std::process::id()));
+        let resp = link.send(
+            app,
+            GenCommand::ExportGltf {
+                path: Some(out.to_string_lossy().into_owned()),
+            },
+        );
+        assert!(matches!(resp, GenResponse::Exported { .. }), "{resp:?}");
+        let bytes = std::fs::read(&out).unwrap();
+        super::super::mesh_file::glb_json(&bytes).expect("a GLB")
+    }
+
+    /// An entity drawn by the nodes a mesh file put under it is exported
+    /// with them, at their place under it; colours are linear.
+    #[test]
+    fn an_export_holds_the_meshes_under_a_mesh_file_entity() {
+        let (mut app, mut link) = lone_boat("export-below");
+        let world = app.world_mut();
+        let ball = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Sphere::new(1.0).mesh().ico(1).unwrap());
+        let red = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color: Color::srgb(0.5, 0.2, 0.1),
+                ..default()
+            });
+        let id = world.resource_mut::<NextEntityId>().alloc();
+        let root = world
+            .spawn((
+                Name::new("harbour"),
+                Transform::from_xyz(5.0, 0.0, 0.0),
+                GltfSource::new("harbour.glb"),
+                GenEntity {
+                    entity_type: GenEntityType::Mesh,
+                    world_id: id,
+                },
+            ))
+            .id();
+        // The file's node, and a primitive under it, as the loader spawns.
+        let node = world
+            .spawn((
+                Name::new("mesh"),
+                Transform::from_xyz(0.0, 2.0, 0.0),
+                ChildOf(root),
+            ))
+            .id();
+        world.spawn((
+            Mesh3d(ball),
+            MeshMaterial3d(red),
+            Transform::from_xyz(1.0, 0.0, 0.0),
+            ChildOf(node),
+        ));
+        world
+            .resource_mut::<NameRegistry>()
+            .insert_with_id("harbour".into(), root, id);
+        app.update();
+        let gltf = exported_gltf(&mut app, &mut link, "below");
+        let meshes = gltf["meshes"].as_array().map(Vec::len).unwrap_or(0);
+        assert_eq!(meshes, 2, "the boat and the ball: {gltf}");
+        let nodes = gltf["nodes"].as_array().unwrap();
+        let harbour = nodes
+            .iter()
+            .find(|n| n["name"] == "harbour")
+            .unwrap_or_else(|| panic!("no harbour node: {gltf}"));
+        let kids = harbour["children"].as_array().expect("its children");
+        assert_eq!(kids.len(), 1);
+        let ball_node = &nodes[kids[0].as_u64().unwrap() as usize];
+        assert_eq!(ball_node["translation"], serde_json::json!([1.0, 2.0, 0.0]));
+        let mat = &gltf["materials"][ball_node_material(&gltf, ball_node)];
+        let c = Color::srgb(0.5, 0.2, 0.1).to_linear();
+        let factor: Vec<f32> = mat["pbrMetallicRoughness"]["baseColorFactor"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect();
+        assert_eq!(factor, vec![c.red, c.green, c.blue, 1.0]);
+    }
+
+    /// A label hung on an entity is no part of what draws it: the export
+    /// leaves its background out.
+    #[test]
+    fn an_export_leaves_out_a_label() {
+        let (mut app, mut link) = lone_boat("export-label");
+        let label = serde_json::json!({"entity_id": "boat", "text": "boat"});
+        let r = link.send(
+            &mut app,
+            GenCommand::AddLabel(serde_json::from_value(label).unwrap()),
+        );
+        assert!(!matches!(r, GenResponse::Error { .. }), "{r:?}");
+        app.update();
+        let gltf = exported_gltf(&mut app, &mut link, "label");
+        let meshes = gltf["meshes"].as_array().map(Vec::len).unwrap_or(0);
+        assert_eq!(meshes, 1, "the boat alone: {gltf}");
+    }
+
+    /// The material index a node's mesh's first primitive uses.
+    fn ball_node_material(gltf: &serde_json::Value, node: &serde_json::Value) -> usize {
+        let mesh = node["mesh"].as_u64().expect("a mesh") as usize;
+        gltf["meshes"][mesh]["primitives"][0]["material"]
+            .as_u64()
+            .unwrap() as usize
+    }
+
+    // The placing tools write what they generate as mesh files.
+
+    /// The files in the workspace's store.
+    fn store_files(app: &App) -> Vec<PathBuf> {
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(mesh_store_dir(&workspace))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        files.sort();
+        files
+    }
+
+    /// The mesh file the entity `name` was placed with, checked: its record
+    /// names a hash-named file by its digest and has no material or shape,
+    /// and the store holds that file with those bytes. Its reference and
+    /// the file's bytes.
+    fn placed_file(app: &App, name: &str) -> (wt::MeshAssetRef, Vec<u8>) {
+        use super::super::mesh_file;
+        let record = record_named(app, name);
+        let mesh = record
+            .mesh_asset
+            .clone()
+            .unwrap_or_else(|| panic!("'{name}' names no mesh file: {record:?}"));
+        assert!(mesh_file::is_hash_named(&mesh.path), "{mesh:?}");
+        assert_eq!(mesh.sha256.as_deref(), mesh_file::digest_of(&mesh.path));
+        assert!(
+            mesh.node.is_none() && mesh.node_overrides.is_empty(),
+            "{mesh:?}"
+        );
+        assert!(record.material.is_none(), "'{name}': {:?}", record.material);
+        assert!(record.shape.is_none(), "'{name}': {:?}", record.shape);
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let bytes = std::fs::read(mesh_store_dir(&workspace).join(&mesh.path))
+            .unwrap_or_else(|e| panic!("'{name}': {} not stored: {e}", mesh.path));
+        assert_eq!(
+            Some(mesh_file::sha256_hex(&bytes).as_str()),
+            mesh.sha256.as_deref(),
+            "'{name}': the stored bytes are not the ones named"
+        );
+        (mesh, bytes)
+    }
+
+    /// How many vertices and triangles the file's mesh has, and how many
+    /// nodes draw it.
+    fn file_counts(bytes: &[u8]) -> (u64, u64, usize) {
+        let json = super::super::mesh_file::glb_json(bytes).expect("a GLB");
+        let prim = &json["meshes"][0]["primitives"][0];
+        let accessor = |i: &serde_json::Value| {
+            json["accessors"][i.as_u64().unwrap() as usize]["count"]
+                .as_u64()
+                .unwrap()
+        };
+        let vertices = accessor(&prim["attributes"]["POSITION"]);
+        // A mesh with flat normals has its vertices unshared and no indices.
+        let triangles = match prim.get("indices") {
+            Some(i) => accessor(i) / 3,
+            None => vertices / 3,
+        };
+        let drawing = json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n.get("mesh").is_some())
+            .count();
+        (vertices, triangles, drawing)
+    }
+
+    /// The child `mesh` the file's scene puts under `root`, and the
+    /// entities under it that draw.
+    fn drawn_under(app: &App, root: Entity) -> Vec<Entity> {
+        let world = app.world();
+        let node = world
+            .get::<Children>(root)
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|c| world.get::<Name>(*c).is_some_and(|n| n.as_str() == "mesh"))
+            .expect("a child named mesh");
+        if world.get::<Mesh3d>(node).is_some() {
+            return vec![node];
+        }
+        world
+            .get::<Children>(node)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|c| world.get::<Mesh3d>(*c).is_some())
+            .collect()
+    }
+
+    /// The vertex and triangle count of a mesh in memory.
+    fn mesh_counts(app: &App, e: Entity) -> (u64, u64) {
+        let world = app.world();
+        let mesh = world
+            .resource::<Assets<Mesh>>()
+            .get(&world.get::<Mesh3d>(e).expect("a mesh").0)
+            .expect("its asset");
+        (
+            mesh.count_vertices() as u64,
+            mesh.indices()
+                .map_or(mesh.count_vertices() as u64 / 3, |i| i.len() as u64 / 3),
+        )
+    }
+
+    /// `name` was placed as a mesh file and draws it now: the root holds
+    /// the source and no mesh of its own, its child `mesh` draws what the
+    /// file holds, `instances` times. Returns the reference.
+    fn assert_placed_as_file(
+        v: &mut Vec<String>,
+        app: &App,
+        name: &str,
+        instances: usize,
+    ) -> wt::MeshAssetRef {
+        let (mesh, bytes) = placed_file(app, name);
+        let e = live_named(app, name).unwrap();
+        let world = app.world();
+        frame_chk!(
+            v,
+            world
+                .get::<GltfSource>(e)
+                .is_some_and(|g| g.path == mesh.path),
+            "'{name}': {:?}",
+            world.get::<GltfSource>(e)
+        );
+        frame_chk!(
+            v,
+            world.get::<Mesh3d>(e).is_none()
+                && world.get::<MeshMaterial3d<StandardMaterial>>(e).is_none(),
+            "'{name}' draws on its root"
+        );
+        frame_chk!(
+            v,
+            world
+                .get::<GenEntity>(e)
+                .is_some_and(|g| g.entity_type == GenEntityType::Mesh),
+            "'{name}': {:?}",
+            world.get::<GenEntity>(e).map(|g| g.entity_type)
+        );
+        let drawn = drawn_under(app, e);
+        let (vertices, triangles, drawing) = file_counts(&bytes);
+        frame_chk!(
+            v,
+            drawn.len() == instances && drawing == instances,
+            "'{name}': {} drawn, {drawing} in the file, {instances} wanted",
+            drawn.len()
+        );
+        if let Some(first) = drawn.first() {
+            let (vm, tm) = mesh_counts(app, *first);
+            frame_chk!(
+                v,
+                (vm, tm) == (vertices, triangles),
+                "'{name}': {vm} vertices and {tm} triangles drawn, {vertices} and {triangles} in the file"
+            );
+        }
+        mesh
+    }
+
+    /// `name`'s record and mesh file survive undo and redo of its spawn, a
+    /// delete's undo and a move's undo and redo, each respawn loading the
+    /// stored file into the entity, and none writes a file.
+    fn assert_respawns_from_its_file(
+        v: &mut Vec<String>,
+        app: &mut App,
+        link: &mut CommandLink,
+        name: &str,
+        spawn_undoable: bool,
+    ) {
+        let record = record_named(app, name);
+        let mesh = record.mesh_asset.clone().unwrap();
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let file = mesh_store_dir(&workspace).join(&mesh.path);
+        let files = store_files(app);
+        let check = |v: &mut Vec<String>, app: &App, when: &str| {
+            let e = live_named(app, name).unwrap_or_else(|| panic!("'{name}' gone {when}"));
+            let now = record_named(app, name);
+            frame_chk!(
+                v,
+                now.mesh_asset.as_ref() == Some(&mesh),
+                "'{name}' {when}: {:?}",
+                now.mesh_asset
+            );
+            frame_chk!(
+                v,
+                loads_from(app, e, &file),
+                "'{name}' {when}: {:?}",
+                queued_loads(app)
+            );
+            frame_chk!(v, store_files(app) == files, "'{name}' {when} wrote a file");
+        };
+        if spawn_undoable {
+            step(app, link, GenCommand::Undo);
+            frame_chk!(
+                v,
+                live_named(app, name).is_none(),
+                "'{name}' outlived its undo"
+            );
+            step(app, link, GenCommand::Redo);
+            app.update();
+            check(v, app, "after a redo");
+            frame_chk!(
+                v,
+                record_named(app, name) == record,
+                "'{name}' redone as another record"
+            );
+        }
+        step(app, link, GenCommand::DeleteEntity { name: name.into() });
+        step(app, link, GenCommand::Undo);
+        app.update();
+        check(v, app, "after a delete's undo");
+        let modify: ModifyEntityCmd = serde_json::from_value(serde_json::json!({
+            "name": name, "position": [3.0, 1.0, -2.0],
+        }))
+        .unwrap();
+        step(app, link, GenCommand::ModifyEntity(modify));
+        step(app, link, GenCommand::Undo);
+        app.update();
+        check(v, app, "after a move's undo");
+        step(app, link, GenCommand::Redo);
+        app.update();
+        check(v, app, "after a move's redo");
+    }
+
+    /// A terrain, a path, a foliage patch and a raw mesh are each placed as
+    /// one mesh file in the store, named by its digest, drawn at once from
+    /// memory and by every respawn from the file.
+    #[test]
+    fn each_placing_tool_writes_its_geometry_as_a_mesh_file() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("generated-files");
+        let raw: RawMeshCmd = serde_json::from_value(serde_json::json!({
+            "name": "wedge",
+            "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "indices": [0, 1, 2, 0, 2, 3],
+            "color": [0.9, 0.2, 0.1, 1.0],
+        }))
+        .unwrap();
+        let cases = [
+            ("terrain", place("terrain", 10.0)),
+            ("path", place("path", 10.0)),
+            ("foliage", place("foliage", 10.0)),
+            ("raw", GenCommand::SpawnMesh(raw)),
+        ];
+        for (kind, cmd) in cases {
+            let r = step(&mut app, &mut link, cmd);
+            app.update();
+            let (name, instances) = match &r {
+                GenResponse::FoliageSpawned {
+                    name, instances, ..
+                } => (name.clone(), *instances),
+                other => (
+                    answer_name(other).unwrap_or_else(|| panic!("{kind}: {other:?}")),
+                    1,
+                ),
+            };
+            frame_chk!(v, instances > 0, "{kind}: no instances");
+            assert_placed_as_file(&mut v, &app, &name, instances);
+            assert_respawns_from_its_file(&mut v, &mut app, &mut link, &name, true);
+        }
+        frame_done(v);
+    }
+
+    /// The respawn in the frame that placed it finds the file: a terrain,
+    /// its undo and its redo sent together.
+    #[test]
+    fn a_respawn_in_the_placing_frame_finds_the_file() {
+        let (mut app, mut link) = lone_boat("generated-one-frame");
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![place("terrain", 4.0), GenCommand::Undo, GenCommand::Redo],
+        );
+        let name = app
+            .world()
+            .resource::<NameRegistry>()
+            .all_names()
+            .map(|(n, _)| n.to_string())
+            .find(|n| n.starts_with("Terrain"))
+            .expect("the terrain, redone");
+        let (mesh, _) = placed_file(&app, &name);
+        let e = live_named(&app, &name).unwrap();
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        assert!(
+            loads_from(&app, e, &mesh_store_dir(&workspace).join(&mesh.path)),
+            "{:?}",
+            queued_loads(&app)
+        );
+    }
+
+    /// The blockout's hilly terrain, its paths and the trees a region is
+    /// populated with are mesh files too; the trees share one.
+    #[test]
+    fn the_blockout_writes_its_terrain_paths_and_trees_as_mesh_files() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("generated-blockout");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "hills", "noise_seed": 5},
+            "regions": [
+                {"id": "a", "bounds": {"center": [14.0, 0.0], "size": [24.0, 24.0]},
+                 "decorative_density": 1.0},
+                {"id": "b", "bounds": {"center": [-10.0, 0.0], "size": [8.0, 8.0]}},
+            ],
+            "paths": [{"from": "a", "to": "b"}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: false,
+                generate_terrain: true,
+                generate_paths: true,
+            },
+        );
+        app.update();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::PopulateRegion {
+                region_id: "a".into(),
+                style_hint: None,
+                replace_existing: false,
+            },
+        );
+        app.update();
+        let names: Vec<String> = app
+            .world()
+            .resource::<NameRegistry>()
+            .all_names()
+            .map(|(n, _)| n.to_string())
+            .collect();
+        let of = |prefix: &str| -> Vec<&String> {
+            names.iter().filter(|n| n.starts_with(prefix)).collect()
+        };
+        let (terrain, paths, trees) = (
+            of("blockout_terrain"),
+            of("blockout_path"),
+            of("blockout_foliage"),
+        );
+        frame_chk!(
+            v,
+            terrain.len() == 1 && !paths.is_empty() && trees.len() >= 2,
+            "{names:?}"
+        );
+        for name in terrain.iter().chain(&paths).chain(&trees) {
+            assert_placed_as_file(&mut v, &app, name, 1);
+        }
+        let tree_files: std::collections::HashSet<String> = trees
+            .iter()
+            .map(|n| record_named(&app, n).mesh_asset.unwrap().path)
+            .collect();
+        frame_chk!(
+            v,
+            tree_files.len() == 1,
+            "the trees name {} files",
+            tree_files.len()
+        );
+        // The blockout tools make no history entry of their own, so their
+        // pieces respawn by a delete's undo and a move's.
+        let terrain = terrain[0].clone();
+        let tree = trees[0].clone();
+        for name in [terrain, tree] {
+            assert_respawns_from_its_file(&mut v, &mut app, &mut link, &name, false);
+        }
+        frame_done(v);
+    }
+
+    /// A terrain asked for at a resolution above 512 is placed at 512.
+    #[test]
+    fn a_terrain_resolution_is_capped_at_512() {
+        let (mut app, mut link) = lone_boat("generated-cap");
+        let r = step(
+            &mut app,
+            &mut link,
+            GenCommand::AddTerrain(
+                serde_json::from_value(serde_json::json!({
+                    "size": [10.0, 10.0], "resolution": 2000, "seed": 1,
+                }))
+                .unwrap(),
+            ),
+        );
+        let name = answer_name(&r).expect("placed");
+        let e = live_named(&app, &name).unwrap();
+        let resolution = app
+            .world()
+            .get::<crate::terrain::Terrain>(e)
+            .map(|t| t.resolution);
+        assert_eq!(resolution, Some(crate::terrain::MAX_RESOLUTION));
+        let (_, bytes) = placed_file(&app, &name);
+        assert_eq!(file_counts(&bytes).0, 513 * 513);
+    }
+
+    /// Water and flat terrain wider than the format lets a shape be (a
+    /// half-extent of 200 m) are mesh files, so the saved world validates
+    /// with no error; within it they stay planes.
+    #[test]
+    fn water_and_flat_terrain_over_400m_are_mesh_files() {
+        let (mut app, mut link) = lone_boat("generated-wide");
+        let water = |x: f32| {
+            GenCommand::AddWater(
+                serde_json::from_value(serde_json::json!({"size": [x, 50.0]})).unwrap(),
+            )
+        };
+        let flat = |x: f32| {
+            GenCommand::AddTerrain(
+                serde_json::from_value(serde_json::json!({
+                    "size": [50.0, x], "noise_type": "flat", "resolution": 4,
+                }))
+                .unwrap(),
+            )
+        };
+        let wide_water = answer_name(&step(&mut app, &mut link, water(500.0))).unwrap();
+        let wide_flat = answer_name(&step(&mut app, &mut link, flat(500.0))).unwrap();
+        let small_water = answer_name(&step(&mut app, &mut link, water(400.0))).unwrap();
+        let small_flat = answer_name(&step(&mut app, &mut link, flat(400.0))).unwrap();
+        app.update();
+        for name in [&wide_water, &wide_flat] {
+            let we = record_named(&app, name);
+            assert!(
+                we.shape.is_none() && we.mesh_asset.is_some(),
+                "{name}: {:?}",
+                we.shape
+            );
+        }
+        let we = record_named(&app, &wide_water);
+        assert_eq!(we.behaviors.len(), 2, "the waves stay");
+        assert!((we.transform.position[1] - 0.0).abs() < 1e-6);
+        for name in [&small_water, &small_flat] {
+            assert!(
+                matches!(
+                    record_named(&app, name).shape,
+                    Some(wt::Shape::Plane { .. })
+                ),
+                "{name}"
+            );
+        }
+        let resp = link.send(
+            &mut app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: "wide".into(),
+                description: None,
+                path: None,
+            }),
+        );
+        let GenResponse::WorldSaved { path, warnings, .. } = resp else {
+            panic!("save: {resp:?}");
+        };
+        assert!(
+            !warnings.iter().any(|w| w.contains("exceeds")),
+            "{warnings:?}"
+        );
+        let text = std::fs::read_to_string(Path::new(&path).join("world.ron")).unwrap();
+        let manifest: wt::WorldManifest = ron::from_str(&text).unwrap();
+        let errors: Vec<_> = wt::validate_manifest(&manifest, &wt::WorldLimits::default())
+            .into_iter()
+            .filter(|i| i.severity == wt::Severity::Error)
+            .map(|i| i.message)
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// The errors the format finds in the world saved as `world`.
+    fn saved_errors(app: &mut App, link: &mut CommandLink, world: &str) -> Vec<String> {
+        let resp = link.send(
+            app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: world.into(),
+                description: None,
+                path: None,
+            }),
+        );
+        let GenResponse::WorldSaved { path, .. } = resp else {
+            panic!("save: {resp:?}");
+        };
+        let text = std::fs::read_to_string(Path::new(&path).join("world.ron")).unwrap();
+        let manifest: wt::WorldManifest = ron::from_str(&text).unwrap();
+        wt::validate_manifest(&manifest, &wt::WorldLimits::default())
+            .into_iter()
+            .filter(|i| i.severity == wt::Severity::Error)
+            .map(|i| i.message)
+            .collect()
+    }
+
+    /// A blockout's region box, hero slot and flat terrain wider than a
+    /// shape may be are mesh files, which its answer names, and so is a
+    /// region added or resized that wide: the saved world validates.
+    #[test]
+    fn wide_blockout_boxes_are_mesh_files() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("blockout-wide");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [
+                {"id": "big", "bounds": {"center": [0.0, 0.0], "size": [500.0, 500.0]},
+                 "hero_slots": [{"position": [0.0, 0.0, 0.0], "size": [450.0, 5.0, 5.0]}]},
+                {"id": "small", "bounds": {"center": [0.0, 0.0], "size": [20.0, 20.0]}},
+            ],
+        }))
+        .unwrap();
+        let r = step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: true,
+                generate_paths: false,
+            },
+        );
+        let notes = match &r {
+            GenResponse::BlockoutApplied { notes, .. } => notes.join("; "),
+            _ => String::new(),
+        };
+        for want in [
+            "blockout_region_big",
+            "blockout_hero_big",
+            "blockout_terrain",
+        ] {
+            frame_chk!(v, notes.contains(want), "no note for {want}: {r:?}");
+        }
+        frame_chk!(
+            v,
+            !notes.contains("blockout_region_small"),
+            "a small box is noted: {notes}"
+        );
+        let r = step(
+            &mut app,
+            &mut link,
+            GenCommand::ModifyBlockout {
+                action: BlockoutEditAction::AddRegion {
+                    region: serde_json::from_value(serde_json::json!({
+                        "id": "long", "bounds": {"center": [0.0, 0.0], "size": [600.0, 10.0]},
+                    }))
+                    .unwrap(),
+                },
+                auto_regenerate: false,
+            },
+        );
+        frame_chk!(
+            v,
+            matches!(&r, GenResponse::BlockoutModified { notes, .. } if notes.len() == 1),
+            "{r:?}"
+        );
+        let r = step(
+            &mut app,
+            &mut link,
+            GenCommand::ModifyBlockout {
+                action: BlockoutEditAction::ResizeRegion {
+                    region_id: "small".into(),
+                    center: [0.0, 0.0],
+                    size: [450.0, 20.0],
+                },
+                auto_regenerate: false,
+            },
+        );
+        frame_chk!(
+            v,
+            matches!(&r, GenResponse::BlockoutModified { notes, .. } if notes.len() == 1),
+            "{r:?}"
+        );
+        app.update();
+        for prefix in [
+            "blockout_region_big",
+            "blockout_hero_big",
+            "blockout_region_long",
+            "blockout_region_small",
+        ] {
+            let name = app
+                .world()
+                .resource::<NameRegistry>()
+                .all_names()
+                .map(|(n, _)| n.to_string())
+                .find(|n| n.starts_with(prefix));
+            let we = name.as_deref().map(|n| record_named(&app, n));
+            frame_chk!(
+                v,
+                we.as_ref()
+                    .is_some_and(|we| we.shape.is_none() && we.mesh_asset.is_some()),
+                "{prefix}: {:?}",
+                we.map(|we| we.shape)
+            );
+        }
+        let errors = saved_errors(&mut app, &mut link, "blockout_wide");
+        frame_chk!(v, errors.is_empty(), "{errors:?}");
+        frame_done(v);
+    }
+
+    /// A blockout box drawn by a mesh file is still a marker a player
+    /// walks through: nothing under it gets a collider.
+    #[cfg(feature = "physics")]
+    #[test]
+    fn a_wide_blockout_box_has_no_collider() {
+        let (mut app, mut link) = lone_boat("blockout-wide-no-collider");
+        app.add_systems(
+            Update,
+            crate::physics::gltf_mesh_collider_system.after(process_gen_commands),
+        );
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [{"id": "big", "bounds": {"center": [0.0, 0.0], "size": [500.0, 500.0]}}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: false,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        app.update();
+        let name = app
+            .world()
+            .resource::<NameRegistry>()
+            .all_names()
+            .map(|(n, _)| n.to_string())
+            .find(|n| n.starts_with("blockout_region_big"))
+            .unwrap();
+        let root = live_named(&app, &name).unwrap();
+        let mut stack = vec![root];
+        let mut drawn = 0;
+        while let Some(at) = stack.pop() {
+            drawn += usize::from(app.world().get::<Mesh3d>(at).is_some());
+            assert!(
+                app.world().get::<avian3d::prelude::Collider>(at).is_none(),
+                "{name} is solid"
+            );
+            stack.extend(app.world().get::<Children>(at).into_iter().flatten());
+        }
+        assert_eq!(drawn, 1, "the box is not drawn");
+    }
+
+    /// A world entity put under a wide blockout box is not the box: what
+    /// draws it keeps its collider.
+    #[cfg(feature = "physics")]
+    #[test]
+    fn a_mesh_under_a_wide_box_keeps_its_collider() {
+        let (mut app, mut link) = lone_boat("blockout-wide-child-collider");
+        app.add_systems(
+            Update,
+            crate::physics::gltf_mesh_collider_system.after(process_gen_commands),
+        );
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [{"id": "big", "bounds": {"center": [0.0, 0.0], "size": [500.0, 500.0]}}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: false,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        let name = app
+            .world()
+            .resource::<NameRegistry>()
+            .all_names()
+            .map(|(n, _)| n.to_string())
+            .find(|n| n.starts_with("blockout_region_big"))
+            .unwrap();
+        let root = live_named(&app, &name).unwrap();
+        // An imported scene under the box, as its loader spawns it.
+        let world = app.world_mut();
+        let cube = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Cuboid::new(1.0, 1.0, 1.0)));
+        let id = world.resource_mut::<NextEntityId>().alloc();
+        let crate_root = world
+            .spawn((
+                Name::new("crate"),
+                Transform::default(),
+                GenEntity {
+                    entity_type: GenEntityType::Mesh,
+                    world_id: id,
+                },
+                ChildOf(root),
+            ))
+            .id();
+        let node = world
+            .spawn((Mesh3d(cube), Transform::default(), ChildOf(crate_root)))
+            .id();
+        world
+            .resource_mut::<NameRegistry>()
+            .insert_with_id("crate".into(), crate_root, id);
+        app.update();
+        assert!(
+            app.world()
+                .get::<avian3d::prelude::Collider>(node)
+                .is_some(),
+            "the crate under the box has no collider"
+        );
+    }
+
+    /// The name of the entity whose name starts with `prefix`.
+    fn named_like(app: &App, prefix: &str) -> Option<String> {
+        app.world()
+            .resource::<NameRegistry>()
+            .all_names()
+            .map(|(n, _)| n.to_string())
+            .find(|n| n.starts_with(prefix))
+    }
+
+    /// A region box resized across 400 m, either way, is placed again
+    /// under its id and name, and what is named under it stays, under it;
+    /// the registry names nothing dead.
+    #[test]
+    fn a_resized_box_keeps_what_is_under_it() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("blockout-resize-children");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [{"id": "r", "bounds": {"center": [50.0, 0.0], "size": [20.0, 20.0]}}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: false,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        let name = named_like(&app, "blockout_region_r_").expect("region r's box");
+        let id = record_named(&app, &name).id;
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnPrimitive(spawn_cmd("flag", None)),
+        );
+        let reparent = serde_json::json!({"name": "flag", "parent": name});
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ModifyEntity(serde_json::from_value(reparent).unwrap()),
+        );
+        app.update();
+        for (x, wide) in [(450.0f32, true), (20.0, false)] {
+            let r = step(
+                &mut app,
+                &mut link,
+                GenCommand::ModifyBlockout {
+                    action: BlockoutEditAction::ResizeRegion {
+                        region_id: "r".into(),
+                        center: [50.0, 0.0],
+                        size: [x, 20.0],
+                    },
+                    auto_regenerate: false,
+                },
+            );
+            frame_chk!(
+                v,
+                matches!(&r, GenResponse::BlockoutModified { .. }),
+                "{x}: {r:?}"
+            );
+            app.update();
+            let Some(e) = live_named(&app, &name) else {
+                v.push(format!("{x}: no live '{name}'"));
+                continue;
+            };
+            let we = record_named(&app, &name);
+            frame_chk!(v, we.id == id, "{x}: id {:?} -> {:?}", id, we.id);
+            frame_chk!(
+                v,
+                we.mesh_asset.is_some() == wide,
+                "{x}: mesh {:?}",
+                we.mesh_asset
+            );
+            let flag = live_named(&app, "flag");
+            frame_chk!(v, flag.is_some(), "{x}: the flag under the box is gone");
+            if let Some(f) = flag {
+                frame_chk!(
+                    v,
+                    app.world().get::<ChildOf>(f).map(|c| c.parent()) == Some(e),
+                    "{x}: the flag is not under the box"
+                );
+                frame_chk!(
+                    v,
+                    record_named(&app, "flag").parent == Some(id),
+                    "{x}: the flag's record names {:?}",
+                    record_named(&app, "flag").parent
+                );
+            }
+            let dead: Vec<String> = app
+                .world()
+                .resource::<NameRegistry>()
+                .all_names()
+                .filter(|(_, e)| app.world().get_entity(*e).is_err())
+                .map(|(n, _)| n.to_string())
+                .collect();
+            frame_chk!(v, dead.is_empty(), "{x}: the registry names dead {dead:?}");
+        }
+        frame_done(v);
+    }
+
+    /// A region box resized across 400 m keeps the role, the tier and the
+    /// parent it was given.
+    #[test]
+    fn a_resized_box_keeps_its_role_tier_and_parent() {
+        use crate::worldgen::{PlacementTier, SemanticRole};
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("blockout-resize-marks");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [{"id": "r", "bounds": {"center": [0.0, 0.0], "size": [20.0, 20.0]}}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: false,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        let name = named_like(&app, "blockout_region_r_").expect("region r's box");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnPrimitive(spawn_cmd("site", None)),
+        );
+        let reparent = serde_json::json!({"name": name, "parent": "site"});
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ModifyEntity(serde_json::from_value(reparent).unwrap()),
+        );
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SetRole {
+                entity_name: name.clone(),
+                role: SemanticRole::Structure,
+            },
+        );
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SetTier {
+                entity_name: name.clone(),
+                tier: PlacementTier::Hero,
+            },
+        );
+        app.update();
+        let site_id = record_named(&app, "site").id;
+        for x in [450.0f32, 20.0] {
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::ModifyBlockout {
+                    action: BlockoutEditAction::ResizeRegion {
+                        region_id: "r".into(),
+                        center: [0.0, 0.0],
+                        size: [x, 20.0],
+                    },
+                    auto_regenerate: false,
+                },
+            );
+            app.update();
+            let Some(e) = live_named(&app, &name) else {
+                v.push(format!("{x}: no live '{name}'"));
+                continue;
+            };
+            let role = app.world().get::<SemanticRole>(e).copied();
+            let tier = app.world().get::<PlacementTier>(e).copied();
+            frame_chk!(
+                v,
+                role == Some(SemanticRole::Structure),
+                "{x}: role {role:?}"
+            );
+            frame_chk!(v, tier == Some(PlacementTier::Hero), "{x}: tier {tier:?}");
+            let site = live_named(&app, "site");
+            frame_chk!(
+                v,
+                app.world().get::<ChildOf>(e).map(|c| c.parent()) == site,
+                "{x}: the box is not under the site"
+            );
+            frame_chk!(
+                v,
+                record_named(&app, &name).parent == Some(site_id),
+                "{x}: the box's record names {:?}",
+                record_named(&app, &name).parent
+            );
+        }
+        frame_done(v);
+    }
+
+    /// Put a file where the mesh store's folder should be, so nothing can
+    /// be stored; the guard takes it away again.
+    struct BlockedStore(std::path::PathBuf);
+
+    impl BlockedStore {
+        fn new(app: &App) -> Self {
+            let workspace = app.world().resource::<GenWorkspace>().path.clone();
+            let store = mesh_store_dir(&workspace);
+            let _ = std::fs::remove_dir_all(&store);
+            std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+            std::fs::write(&store, b"not a folder").unwrap();
+            Self(store)
+        }
+    }
+
+    impl Drop for BlockedStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A blockout whose wide box or hero slot cannot be stored stops there
+    /// and says how many entities it placed before it, which stay.
+    #[test]
+    fn a_blockout_stopped_by_its_store_says_what_it_placed() {
+        for (case, regions, want) in [
+            (
+                "region",
+                serde_json::json!([
+                    {"id": "small", "bounds": {"center": [0.0, 0.0], "size": [20.0, 20.0]}},
+                    {"id": "big", "bounds": {"center": [0.0, 0.0], "size": [500.0, 500.0]}},
+                ]),
+                "Blockout stopped at region 'big'",
+            ),
+            (
+                "hero",
+                serde_json::json!([
+                    {"id": "small", "bounds": {"center": [0.0, 0.0], "size": [20.0, 20.0]},
+                     "hero_slots": [{"position": [0.0, 0.0, 0.0], "size": [450.0, 5.0, 5.0]}]},
+                ]),
+                "Blockout stopped at a hero slot of region 'small'",
+            ),
+        ] {
+            let (mut app, mut link) = lone_boat(&format!("blockout-stopped-{case}"));
+            let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+                "terrain": {"terrain_type": "flat"},
+                "regions": regions,
+            }))
+            .unwrap();
+            let blocked = BlockedStore::new(&app);
+            let r = link.send(
+                &mut app,
+                GenCommand::ApplyBlockout {
+                    spec,
+                    show_debug_volumes: true,
+                    generate_terrain: false,
+                    generate_paths: false,
+                },
+            );
+            drop(blocked);
+            let GenResponse::Error { message } = &r else {
+                panic!("{case}: {r:?}");
+            };
+            assert!(message.starts_with(want), "{case}: {message}");
+            assert!(
+                message.ends_with("1 entities were placed before it"),
+                "{case}: {message}"
+            );
+            app.update();
+            assert!(
+                named_like(&app, "blockout_region_small").is_some(),
+                "{case}: the small box is gone"
+            );
+        }
+    }
+
+    /// A resize whose box cannot be stored leaves the region as it was:
+    /// its box and its bounds, and says so.
+    #[test]
+    fn a_resize_whose_box_cannot_be_placed_leaves_the_region() {
+        let (mut app, mut link) = lone_boat("blockout-resize-blocked");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [{"id": "r", "bounds": {"center": [0.0, 0.0], "size": [20.0, 20.0]}}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: false,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        let name = named_like(&app, "blockout_region_r_").expect("region r's box");
+        let blocked = BlockedStore::new(&app);
+        let r = link.send(
+            &mut app,
+            GenCommand::ModifyBlockout {
+                action: BlockoutEditAction::ResizeRegion {
+                    region_id: "r".into(),
+                    center: [0.0, 0.0],
+                    size: [450.0, 20.0],
+                },
+                auto_regenerate: false,
+            },
+        );
+        drop(blocked);
+        let GenResponse::Error { message } = &r else {
+            panic!("{r:?}");
+        };
+        assert!(
+            message.starts_with("Region 'r' not resized: its box could not be placed"),
+            "{message}"
+        );
+        assert!(!message.contains("resized without"), "{message}");
+        app.update();
+        assert!(live_named(&app, &name).is_some(), "the old box is gone");
+        assert!(matches!(
+            record_named(&app, &name).shape,
+            Some(wt::Shape::Cuboid { .. })
+        ));
+        let spec = &app
+            .world()
+            .resource::<crate::worldgen::CurrentBlockout>()
+            .spec;
+        let r = spec.regions.iter().find(|r| r.id == "r").unwrap();
+        assert_eq!(r.bounds.size, [20.0, 20.0]);
+    }
+
+    /// Water's opacity is within 0..1 whether it is a plane or a mesh
+    /// file.
+    #[test]
+    fn water_opacity_is_clamped_as_a_plane_too() {
+        let (mut app, mut link) = lone_boat("water-opacity");
+        let r = step(
+            &mut app,
+            &mut link,
+            GenCommand::AddWater(
+                serde_json::from_value(serde_json::json!({"size": [50.0, 50.0], "opacity": 1.5}))
+                    .unwrap(),
+            ),
+        );
+        let name = answer_name(&r).unwrap();
+        app.update();
+        let alpha = record_named(&app, &name).material.unwrap().color[3];
+        assert!((0.0..=1.0).contains(&alpha), "{alpha}");
+    }
+
+    /// A screenshot's glow on a drawn node comes off even when a recolour
+    /// replaced the glowing copy before the capture: the replacement keeps
+    /// the node's own emissive, not the glow it was copied from.
+    #[test]
+    fn a_screenshot_glow_comes_off_a_replaced_material() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<StandardMaterial>();
+        let glow = LinearRgba::new(3.0, 0.0, 0.0, 1.0);
+        let (original, copy, replacement) = {
+            let mut m = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+            let original = m.add(StandardMaterial::default());
+            let copy = m.add(StandardMaterial {
+                emissive: glow,
+                ..default()
+            });
+            let replacement = m.add(StandardMaterial {
+                base_color: Color::srgb(0.0, 1.0, 0.0),
+                emissive: glow,
+                ..default()
+            });
+            (original, copy, replacement)
+        };
+        let node = app
+            .world_mut()
+            .spawn(MeshMaterial3d(replacement.clone()))
+            .id();
+        let lit = ScreenshotGlow {
+            root: None,
+            nodes: vec![(node, original.clone(), copy.id(), LinearRgba::BLACK)],
+        };
+        app.world_mut()
+            .run_system_once(
+                move |handles: Query<&MeshMaterial3d<StandardMaterial>>,
+                      mut materials: ResMut<Assets<StandardMaterial>>,
+                      mut cameras: Query<&mut Transform, With<Camera>>,
+                      mut commands: Commands| {
+                    restore_screenshot_view(
+                        &lit,
+                        None,
+                        &handles,
+                        &mut materials,
+                        &mut cameras,
+                        &mut commands,
+                    );
+                },
+            )
+            .unwrap();
+        let m = app.world().resource::<Assets<StandardMaterial>>();
+        assert_eq!(m.get(&replacement).unwrap().emissive, LinearRgba::BLACK);
+    }
+
+    /// A terrain asked for at resolution 0 is placed at 1: one cell, four
+    /// vertices, and positions with bounds a reader accepts.
+    #[test]
+    fn a_terrain_resolution_is_at_least_1() {
+        let (mut app, mut link) = lone_boat("generated-floor");
+        let r = step(
+            &mut app,
+            &mut link,
+            GenCommand::AddTerrain(
+                serde_json::from_value(serde_json::json!({
+                    "size": [10.0, 10.0], "resolution": 0, "seed": 1,
+                }))
+                .unwrap(),
+            ),
+        );
+        let name = answer_name(&r).expect("placed");
+        let (_, bytes) = placed_file(&app, &name);
+        assert_eq!(file_counts(&bytes).0, 4);
+        let root = super::super::mesh_file::glb_json(&bytes).unwrap();
+        let pos = &root["accessors"][0];
+        for k in ["min", "max"] {
+            let finite = pos[k]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v.as_f64().is_some_and(|x| x.abs() < 1e6));
+            assert!(finite, "{k}: {}", pos[k]);
+        }
+    }
+
+    /// A placing tool whose file cannot be stored places nothing and says
+    /// why.
+    #[test]
+    fn a_mesh_file_that_cannot_be_stored_places_nothing() {
+        let (mut app, mut link) = lone_boat("generated-unwritable");
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let store = mesh_store_dir(&workspace);
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        // A file where the store's folder should be.
+        std::fs::write(&store, b"not a folder").unwrap();
+        let before = app.world().resource::<NameRegistry>().all_names().count();
+        let r = link.send(&mut app, place("terrain", 0.0));
+        let _ = std::fs::remove_file(&store);
+        assert!(
+            matches!(&r, GenResponse::Error { message } if message.contains("mesh file")),
+            "{r:?}"
+        );
+        assert_eq!(
+            app.world().resource::<NameRegistry>().all_names().count(),
+            before
+        );
+    }
+
+    /// A raw mesh whose material asks for more than a file can hold is
+    /// placed, and its answer says what was kept as what.
+    #[test]
+    fn a_raw_mesh_answer_names_what_its_file_dropped() {
+        let (mut app, mut link) = lone_boat("generated-dropped");
+        let raw: RawMeshCmd = serde_json::from_value(serde_json::json!({
+            "name": "glow",
+            "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "indices": [0, 1, 2],
+            "alpha_mode": "add",
+            "reflectance": 0.9,
+        }))
+        .unwrap();
+        let r = step(&mut app, &mut link, GenCommand::SpawnMesh(raw));
+        let GenResponse::MeshSpawned { notes, .. } = &r else {
+            panic!("{r:?}");
+        };
+        assert!(notes.iter().any(|n| n.contains("'add'")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("0.9")), "{notes:?}");
+    }
+
+    /// A creation made of a terrain keeps its mesh file in its part, and an
+    /// instance of it loads that file.
+    #[test]
+    fn a_creation_of_a_terrain_keeps_its_mesh_file() {
+        let (mut app, mut link) = lone_boat("generated-creation");
+        let r = step(&mut app, &mut link, place("terrain", 0.0));
+        let name = answer_name(&r).expect("placed");
+        let (mesh, _) = placed_file(&app, &name);
+        let define: DefineCreationCmd = serde_json::from_value(serde_json::json!({
+            "name": "hill", "entities": [name], "replace": true,
+        }))
+        .unwrap();
+        let r = step(&mut app, &mut link, GenCommand::DefineCreation(define));
+        let GenResponse::CreationDefined { instance, .. } = &r else {
+            panic!("{r:?}");
+        };
+        let instance = instance.clone().expect("an instance");
+        app.update();
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let file = mesh_store_dir(&workspace).join(&mesh.path);
+        let loading: Vec<Entity> = queued_loads(&app)
+            .iter()
+            .filter(|(_, p)| {
+                p.trim_start_matches('/') == file.to_string_lossy().trim_start_matches('/')
+            })
+            .filter_map(|(t, _)| *t)
+            .collect();
+        assert!(
+            !loading.is_empty(),
+            "instance '{instance}': {:?}",
+            queued_loads(&app)
+        );
+    }
+
+    // A save carries the mesh files its world and its history name.
+
+    /// Every mesh reference an edit names, op and inverse, through batches.
+    fn op_mesh_refs(op: &wt::EditOp, out: &mut Vec<wt::MeshAssetRef>) {
+        match op {
+            wt::EditOp::SpawnEntity { entity } => out.extend(entity.mesh_asset.clone()),
+            wt::EditOp::ModifyEntity { patch, .. } => {
+                if let Some(Some(mesh)) = &patch.mesh_asset {
+                    out.push(mesh.clone());
+                }
+            }
+            wt::EditOp::ModifyWorld { patch } => out.extend(
+                patch
+                    .creations
+                    .iter()
+                    .flatten()
+                    .flat_map(|c| &c.parts)
+                    .filter_map(|p| p.mesh_asset.clone()),
+            ),
+            wt::EditOp::Batch { ops } => ops.iter().for_each(|o| op_mesh_refs(o, out)),
+            _ => {}
+        }
+    }
+
+    /// The mesh references of a saved world: its entities and creations'
+    /// parts (`true`, which must record a digest), then every op and inverse
+    /// in its history (`false`).
+    fn saved_mesh_refs(world: &Path) -> Vec<(wt::MeshAssetRef, bool)> {
+        let text = std::fs::read_to_string(world.join("world.ron")).unwrap();
+        let manifest: wt::WorldManifest = ron::from_str(&text).unwrap();
+        let mut refs: Vec<(wt::MeshAssetRef, bool)> = manifest
+            .entities
+            .iter()
+            .chain(manifest.creations.iter().flat_map(|c| &c.parts))
+            .filter_map(|e| e.mesh_asset.clone())
+            .map(|m| (m, true))
+            .collect();
+        let history = std::fs::read_to_string(world.join("history.jsonl")).unwrap_or_default();
+        for line in history.lines().filter(|l| !l.starts_with("{\"_cursor\"")) {
+            let edit: wt::WorldEdit = serde_json::from_str(line).unwrap();
+            let mut found = Vec::new();
+            op_mesh_refs(&edit.op, &mut found);
+            op_mesh_refs(&edit.inverse, &mut found);
+            refs.extend(found.into_iter().map(|m| (m, false)));
+        }
+        refs
+    }
+
+    /// Every mesh reference a saved world and its history hold is a flat,
+    /// hash-named file in its `assets/`, whose bytes have the digest its
+    /// name and its record say; and nothing went under `assets/meshes/`.
+    fn assert_assets_conform(world: &Path) {
+        use super::super::mesh_file;
+        for (mesh, in_world) in saved_mesh_refs(world) {
+            let r = mesh.path.as_str();
+            assert!(!r.is_empty(), "an empty reference");
+            assert!(
+                !r.starts_with('/') && !r.contains('\\') && !r.contains(':'),
+                "'{r}' is not a relative path"
+            );
+            assert!(
+                r.split('/').all(|s| !s.is_empty() && s != "." && s != ".."),
+                "'{r}' has an empty, '.' or '..' segment"
+            );
+            assert!(!r.starts_with("assets/"), "'{r}' names the assets folder");
+            assert!(
+                mesh_file::is_hash_named(r) && !r.contains('/'),
+                "'{r}' is not hash-named and flat"
+            );
+            let bytes = std::fs::read(world.join("assets").join(r))
+                .unwrap_or_else(|e| panic!("'{r}' is not in the world's assets/: {e}"));
+            let digest = mesh_file::sha256_hex(&bytes);
+            assert_eq!(
+                mesh_file::digest_of(r),
+                Some(digest.as_str()),
+                "'{r}': its bytes"
+            );
+            match &mesh.sha256 {
+                Some(s) => assert_eq!(*s, digest, "'{r}': its recorded digest"),
+                None => assert!(!in_world, "'{r}' saved with no digest"),
+            }
+        }
+        let meshes = world.join("assets").join("meshes");
+        let copied: Vec<_> = std::fs::read_dir(&meshes)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(copied.is_empty(), "copied under assets/meshes/: {copied:?}");
+    }
+
+    /// A save copies into the world every mesh file its entities and its
+    /// history name, an undone placement's too, under its own name; the
+    /// world loads and undoes from those copies with the store gone.
+    #[test]
+    fn a_saved_world_carries_its_mesh_files() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("carry-files");
+        let mut names = Vec::new();
+        for kind in ["terrain", "path", "foliage"] {
+            names.push(answer_name(&step(&mut app, &mut link, place(kind, 10.0))).unwrap());
+        }
+        // A path placed and undone: only the history's redo names its file.
+        let undone = answer_name(&step(&mut app, &mut link, place("path", 30.0))).unwrap();
+        let undone_file = record_named(&app, &undone).mesh_asset.unwrap().path;
+        step(&mut app, &mut link, GenCommand::Undo);
+        let files: Vec<String> = names
+            .iter()
+            .map(|n| record_named(&app, n).mesh_asset.unwrap().path)
+            .collect();
+
+        let resp = link.send(
+            &mut app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: "carry_files".into(),
+                description: None,
+                path: None,
+            }),
+        );
+        let GenResponse::WorldSaved { path, warnings, .. } = resp else {
+            panic!("save: {resp:?}");
+        };
+        let world = PathBuf::from(path);
+        frame_chk!(v, warnings.is_empty(), "{warnings:?}");
+        assert_assets_conform(&world);
+        for file in files.iter().chain([&undone_file]) {
+            frame_chk!(
+                v,
+                world.join("assets").join(file).is_file(),
+                "{file} not carried"
+            );
+        }
+        let text = std::fs::read_to_string(world.join("world.ron")).unwrap();
+        for file in &files {
+            frame_chk!(
+                v,
+                text.contains(&format!("\"{file}\"")),
+                "world.ron does not name {file}"
+            );
+        }
+
+        // With the store gone, the world draws from its own copies.
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        std::fs::remove_dir_all(mesh_store_dir(&workspace)).unwrap();
+        link.send(
+            &mut app,
+            GenCommand::ClearScene {
+                keep_camera: true,
+                keep_lights: true,
+            },
+        );
+        let resp = link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        frame_chk!(
+            v,
+            matches!(resp, GenResponse::WorldLoaded { .. }),
+            "{resp:?}"
+        );
+        app.update();
+        for (name, file) in names.iter().zip(&files) {
+            let e = live_named(&app, name).unwrap();
+            frame_chk!(
+                v,
+                loads_from(&app, e, &world.join("assets").join(file)),
+                "'{name}' on load: {:?}",
+                queued_loads(&app)
+            );
+        }
+        // The history came back with it: a redo respawns the undone path
+        // from the world's copy.
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        let e = live_named(&app, &undone).expect("the undone path, redone");
+        frame_chk!(
+            v,
+            loads_from(&app, e, &world.join("assets").join(&undone_file)),
+            "the redo: {:?}",
+            queued_loads(&app)
+        );
+        frame_done(v);
+    }
+
+    /// A redo tail a new edit cut is not carried by the next save.
+    #[test]
+    fn a_cut_redo_tail_is_not_carried() {
+        let (mut app, mut link) = lone_boat("carry-cut");
+        let cut = answer_name(&step(&mut app, &mut link, place("path", 30.0))).unwrap();
+        let cut_file = record_named(&app, &cut).mesh_asset.unwrap().path;
+        step(&mut app, &mut link, GenCommand::Undo);
+        let kept = answer_name(&step(&mut app, &mut link, place("terrain", 0.0))).unwrap();
+        let kept_file = record_named(&app, &kept).mesh_asset.unwrap().path;
+        let world = save_clear_load(&mut app, &mut link, "carry_cut");
+        assert_assets_conform(&world);
+        assert!(world.join("assets").join(&kept_file).is_file());
+        assert!(
+            !world.join("assets").join(&cut_file).exists(),
+            "the cut path's file was carried"
+        );
+    }
+
+    /// A mesh file the save cannot find anywhere is named in a warning.
+    #[test]
+    fn a_save_warns_of_a_mesh_file_it_cannot_find() {
+        let (mut app, mut link) = lone_boat("carry-missing");
+        let name = answer_name(&step(&mut app, &mut link, place("terrain", 0.0))).unwrap();
+        let file = record_named(&app, &name).mesh_asset.unwrap().path;
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        std::fs::remove_file(mesh_store_dir(&workspace).join(&file)).unwrap();
+        let warnings = save_warnings(&mut app, &mut link, "carry_missing");
+        assert!(warnings.iter().any(|w| w.contains(&file)), "{warnings:?}");
+    }
+
+    // A material edit on a mesh file's entity: an override, or a new file.
+
+    /// `gen_modify_entity` on `name` with `fields` besides its name.
+    fn modify(name: &str, fields: serde_json::Value) -> GenCommand {
+        let mut v = fields;
+        v["name"] = serde_json::json!(name);
+        GenCommand::ModifyEntity(serde_json::from_value(v).unwrap())
+    }
+
+    /// A terrain placed as a mesh file: its name and its reference.
+    fn placed_terrain(app: &mut App, link: &mut CommandLink) -> (String, wt::MeshAssetRef) {
+        let name = answer_name(&step(app, link, place("terrain", 0.0))).unwrap();
+        app.update();
+        let mesh = record_named(app, &name).mesh_asset.unwrap();
+        (name, mesh)
+    }
+
+    /// A colour edit is an override on the file's node: the record keeps
+    /// its file and has no material, no file is written, and undo and redo
+    /// take the override away and back.
+    #[test]
+    fn a_colour_edit_on_a_mesh_file_is_an_override() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("edit-colour");
+        let (name, mesh) = placed_terrain(&mut app, &mut link);
+        let files = store_files(&app);
+        let red = [1.0, 0.0, 0.0, 1.0];
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"color": red})),
+        );
+        app.update();
+        let want = vec![wt::NodeOverride {
+            node: "mesh".into(),
+            visible: None,
+            color: Some(red),
+        }];
+        let record = record_named(&app, &name);
+        let now = record.mesh_asset.clone().unwrap();
+        frame_chk!(
+            v,
+            now.path == mesh.path && now.sha256 == mesh.sha256,
+            "{now:?}"
+        );
+        frame_chk!(v, now.node_overrides == want, "{:?}", now.node_overrides);
+        frame_chk!(v, record.material.is_none(), "{:?}", record.material);
+        frame_chk!(v, store_files(&app) == files, "a file was written");
+        let e = live_named(&app, &name).unwrap();
+        frame_chk!(
+            v,
+            app.world()
+                .get::<GltfSource>(e)
+                .is_some_and(|g| g.node_overrides == want),
+            "{:?}",
+            app.world().get::<GltfSource>(e)
+        );
+        frame_chk!(
+            v,
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(e)
+                .is_none(),
+            "a material on the root"
+        );
+        let info = step(
+            &mut app,
+            &mut link,
+            GenCommand::EntityInfo { name: name.clone() },
+        );
+        frame_chk!(
+            v,
+            matches!(&info, GenResponse::EntityInfo(i) if i.color == Some(red)
+                && i.mesh_asset.as_deref() == Some(mesh.path.as_str())),
+            "{info:?}"
+        );
+
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let undone = record_named(&app, &name).mesh_asset.unwrap();
+        frame_chk!(v, undone.node_overrides.is_empty(), "{undone:?}");
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        let redone = record_named(&app, &name).mesh_asset.unwrap();
+        frame_chk!(v, redone.node_overrides == want, "{redone:?}");
+        frame_chk!(v, store_files(&app) == files, "undo or redo wrote a file");
+        frame_done(v);
+    }
+
+    /// A roughness edit writes one new file whose geometry is the old one's
+    /// byte for byte; the entity names it and loads it, the old file stays,
+    /// and an undo names the old one again.
+    #[test]
+    fn a_roughness_edit_writes_one_new_file() {
+        use super::super::mesh_file;
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("edit-roughness");
+        let (name, mesh) = placed_terrain(&mut app, &mut link);
+        let files = store_files(&app);
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"roughness": 0.2})),
+        );
+        app.update();
+        let after = store_files(&app);
+        frame_chk!(v, after.len() == files.len() + 1, "{files:?} → {after:?}");
+        let record = record_named(&app, &name);
+        let now = record.mesh_asset.clone().unwrap();
+        frame_chk!(v, now.path != mesh.path, "the same file");
+        frame_chk!(v, record.material.is_none(), "{:?}", record.material);
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let store = mesh_store_dir(&workspace);
+        let old = std::fs::read(store.join(&mesh.path)).unwrap();
+        let new = std::fs::read(store.join(&now.path)).unwrap();
+        frame_chk!(
+            v,
+            Some(mesh_file::sha256_hex(&new).as_str()) == now.sha256.as_deref(),
+            "the new file's digest"
+        );
+        frame_chk!(
+            v,
+            mesh_file::split_glb(&old).map(|s| s.1) == mesh_file::split_glb(&new).map(|s| s.1),
+            "the binary chunk changed"
+        );
+        let material =
+            mesh_file::material_from_json(&mesh_file::glb_json(&new).unwrap()["materials"][0]);
+        frame_chk!(
+            v,
+            (material.roughness - 0.2).abs().total_cmp(&1e-6).is_lt(),
+            "{material:?}"
+        );
+        let e = live_named(&app, &name).unwrap();
+        frame_chk!(
+            v,
+            loads_from(&app, e, &store.join(&now.path)),
+            "{:?}",
+            queued_loads(&app)
+        );
+        frame_chk!(
+            v,
+            app.world()
+                .get::<GltfSource>(e)
+                .is_some_and(|g| g.path == now.path),
+            "{:?}",
+            app.world().get::<GltfSource>(e)
+        );
+
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let undone = record_named(&app, &name).mesh_asset.unwrap();
+        frame_chk!(v, undone.path == mesh.path, "{undone:?}");
+        frame_chk!(v, store.join(&mesh.path).is_file(), "the old file went");
+        frame_done(v);
+    }
+
+    /// A colour edited with the roughness goes into the new file, not an
+    /// override, and replaces an override the entity had.
+    #[test]
+    fn a_colour_with_roughness_goes_into_the_new_file() {
+        use super::super::mesh_file;
+        let (mut app, mut link) = lone_boat("edit-colour-roughness");
+        let (name, _) = placed_terrain(&mut app, &mut link);
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"color": [0.0, 0.0, 1.0, 1.0]})),
+        );
+        step(
+            &mut app,
+            &mut link,
+            modify(
+                &name,
+                serde_json::json!({"color": [1.0, 0.0, 0.0, 1.0], "roughness": 0.3}),
+            ),
+        );
+        let now = record_named(&app, &name).mesh_asset.unwrap();
+        assert!(
+            now.node_overrides.iter().all(|o| o.color.is_none()),
+            "{now:?}"
+        );
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let bytes = std::fs::read(mesh_store_dir(&workspace).join(&now.path)).unwrap();
+        let material =
+            mesh_file::material_from_json(&mesh_file::glb_json(&bytes).unwrap()["materials"][0]);
+        let red = Color::srgb(1.0, 0.0, 0.0).to_linear();
+        assert!(
+            (material.base_color[0] - red.red).abs() < 1e-5
+                && material.base_color[1].abs() < 1e-5
+                && material.base_color[2].abs() < 1e-5,
+            "{material:?}"
+        );
+        assert!((material.roughness - 0.3).abs() < 1e-6, "{material:?}");
+    }
+
+    /// A stored file with two materials whose top node is `hull`.
+    fn two_material_file() -> Vec<u8> {
+        use super::super::mesh_file::{self, FileMaterial, Layout};
+        let (material, _) = FileMaterial::from_standard(&StandardMaterial::default());
+        let bytes =
+            mesh_file::encode_glb(&Mesh::from(Cuboid::default()), &Layout::Single, &material)
+                .unwrap();
+        let (json, bin) = mesh_file::split_glb(&bytes).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(json).unwrap();
+        let second = json["materials"][0].clone();
+        json["materials"].as_array_mut().unwrap().push(second);
+        json["nodes"][0]["name"] = serde_json::json!("hull");
+        mesh_file::frame_glb(serde_json::to_vec(&json).unwrap(), bin.to_vec())
+    }
+
+    /// A one-material file with `edit` made to its JSON, loaded as the
+    /// entity `ground` of a world.
+    fn ground_from_file(
+        app: &mut App,
+        link: &mut CommandLink,
+        case: &str,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> String {
+        use super::super::mesh_file::{self, FileMaterial, Layout};
+        let (material, _) = FileMaterial::from_standard(&StandardMaterial::default());
+        let bytes =
+            mesh_file::encode_glb(&Mesh::from(Cuboid::default()), &Layout::Single, &material)
+                .unwrap();
+        let (json, bin) = mesh_file::split_glb(&bytes).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(json).unwrap();
+        edit(&mut json);
+        let bytes = mesh_file::frame_glb(serde_json::to_vec(&json).unwrap(), bin.to_vec());
+        let (file, _) = stored_file(app, &bytes);
+        let world = world_naming(case, &file);
+        link.send(
+            app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        app.update();
+        file
+    }
+
+    /// A non-colour edit of a file that reads an image from beside itself
+    /// is refused, since its copy in the store would lose the image.
+    #[test]
+    fn a_file_reading_beside_itself_takes_only_a_colour() {
+        let (mut app, mut link) = lone_boat("edit-external");
+        let file = ground_from_file(&mut app, &mut link, "external", |j| {
+            j["images"] = serde_json::json!([{ "uri": "atlas.png" }]);
+        });
+        let r = link.send(
+            &mut app,
+            modify("ground", serde_json::json!({"roughness": 0.2})),
+        );
+        assert!(
+            matches!(&r, GenResponse::Error { message } if message.contains("atlas.png")),
+            "{r:?}"
+        );
+        app.update();
+        assert_eq!(record_named(&app, "ground").mesh_asset.unwrap().path, file);
+    }
+
+    /// A colour edit of a file whose top-level nodes have no names, which
+    /// an override could name, is refused rather than answered and lost.
+    #[test]
+    fn a_colour_edit_of_unnamed_nodes_is_refused() {
+        let (mut app, mut link) = lone_boat("edit-unnamed");
+        ground_from_file(&mut app, &mut link, "unnamed", |j| {
+            j["nodes"][0].as_object_mut().unwrap().remove("name");
+        });
+        let r = link.send(
+            &mut app,
+            modify("ground", serde_json::json!({"color": [0.0, 1.0, 0.0, 1.0]})),
+        );
+        assert!(
+            matches!(&r, GenResponse::Error { message } if message.contains("no names")),
+            "{r:?}"
+        );
+    }
+
+    /// What a new file keeps as something else is named in the answer.
+    #[test]
+    fn a_material_edit_names_what_its_file_keeps_otherwise() {
+        let (mut app, mut link) = lone_boat("edit-notes");
+        let (name, _) = placed_terrain(&mut app, &mut link);
+        let r = step(
+            &mut app,
+            &mut link,
+            modify(
+                &name,
+                serde_json::json!({"alpha_mode": "add", "reflectance": 0.9}),
+            ),
+        );
+        let GenResponse::MeshModified { notes, .. } = &r else {
+            panic!("{r:?}");
+        };
+        let all = notes.join("; ");
+        assert!(all.contains("'add'") && all.contains("0.9"), "{all}");
+        // An edit the file keeps whole answers as before.
+        let r = step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"roughness": 0.3})),
+        );
+        assert!(matches!(r, GenResponse::Modified { .. }), "{r:?}");
+    }
+
+    /// A batch whose one item's mesh edit can be refused without writing
+    /// anything is refused whole: nothing in it applies.
+    #[test]
+    fn a_batch_with_a_refusable_mesh_edit_changes_nothing() {
+        let (mut app, mut link) = lone_boat("edit-batch");
+        let (file, _) = stored_file(&app, &two_material_file());
+        let world = world_naming("batch", &file);
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        app.update();
+        let (terrain, mesh) = placed_terrain(&mut app, &mut link);
+        let item = |name: &str| -> ModifyEntityCmd {
+            serde_json::from_value(serde_json::json!({"name": name, "roughness": 0.2})).unwrap()
+        };
+        let r = link.send(
+            &mut app,
+            GenCommand::ModifyBatch {
+                entities: vec![item(&terrain), item("ground")],
+                expected_revision: None,
+            },
+        );
+        assert!(
+            matches!(&r, GenResponse::Error { message } if message.contains("ground")),
+            "{r:?}"
+        );
+        app.update();
+        assert_eq!(record_named(&app, &terrain).mesh_asset.unwrap(), mesh);
+    }
+
+    /// A patch that changes only a mesh file's overrides, as a session or
+    /// the live canvas sends, recolours the nodes drawn now, with no reload.
+    #[test]
+    fn an_override_patch_recolours_without_a_reload() {
+        let (mut app, mut link) = lone_boat("edit-ops-override");
+        app.init_resource::<Ops>().add_systems(Update, apply_ops);
+        let (name, mut mesh) = placed_terrain(&mut app, &mut link);
+        let e = live_named(&app, &name).unwrap();
+        let node = drawn_under(&app, e)[0];
+        let id = record_named(&app, &name).id;
+        mesh.node_overrides = vec![wt::NodeOverride {
+            node: "mesh".into(),
+            visible: None,
+            color: Some([1.0, 0.0, 0.0, 1.0]),
+        }];
+        app.world_mut().resource_mut::<Ops>().ops = vec![wt::EditOp::ModifyEntity {
+            id,
+            patch: wt::EntityPatch {
+                mesh_asset: Some(Some(mesh.clone())),
+                ..Default::default()
+            },
+        }];
+        app.update();
+        assert!(
+            app.world()
+                .get::<localgpt_world_bevy::nodes::NodeOverrides>(e)
+                .is_some()
+                || drawn_colour(&app, node) == Some([1.0, 0.0, 0.0, 1.0]),
+            "the overrides were not put on"
+        );
+        assert!(
+            app.world().get_entity(node).is_ok(),
+            "the file was reloaded"
+        );
+        assert!(queued_loads(&app).is_empty(), "{:?}", queued_loads(&app));
+    }
+
+    /// The sRGB colour a drawn node's material has.
+    fn drawn_colour(app: &App, node: Entity) -> Option<[f32; 4]> {
+        let h = &app.world().get::<MeshMaterial3d<StandardMaterial>>(node)?.0;
+        let c = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(h)?
+            .base_color
+            .to_srgba();
+        Some([c.red, c.green, c.blue, c.alpha])
+    }
+
+    /// Two file edits of one entity leave only the last file queued for
+    /// it, so an earlier file finishing later is not drawn over it.
+    #[test]
+    fn a_later_file_edit_drops_the_earlier_load() {
+        let (mut app, mut link) = lone_boat("edit-order");
+        let (name, _) = placed_terrain(&mut app, &mut link);
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"roughness": 0.2})),
+        );
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"roughness": 0.4})),
+        );
+        let e = live_named(&app, &name).unwrap();
+        let last = record_named(&app, &name).mesh_asset.unwrap().path;
+        let loads: Vec<_> = queued_loads(&app)
+            .into_iter()
+            .filter(|(t, _)| *t == Some(e))
+            .collect();
+        assert_eq!(loads.len(), 1, "{loads:?}");
+        assert!(loads[0].1.ends_with(&last), "{loads:?}");
+    }
+
+    /// A placement and a file edit of it in one frame: the mesh drawn from
+    /// memory goes with the old file, so it is not drawn under the new one.
+    #[test]
+    fn a_file_edit_in_the_placing_frame_drops_the_drawn_mesh() {
+        let (mut app, mut link) = lone_boat("edit-same-frame");
+        let name = "lantern";
+        let raw: RawMeshCmd = serde_json::from_value(serde_json::json!({
+            "name": name,
+            "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "indices": [0, 1, 2],
+        }))
+        .unwrap();
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![
+                GenCommand::SpawnMesh(raw),
+                modify(name, serde_json::json!({"roughness": 0.2})),
+            ],
+        );
+        app.update();
+        let e = live_named(&app, name).unwrap();
+        let mut meshes = 0;
+        let mut stack = vec![e];
+        while let Some(at) = stack.pop() {
+            if at != e && app.world().get::<Mesh3d>(at).is_some() {
+                meshes += 1;
+            }
+            stack.extend(app.world().get::<Children>(at).into_iter().flatten());
+        }
+        assert_eq!(meshes, 0, "the old mesh is still drawn");
+    }
+
+    /// A bulk recolour reaches an entity drawn by a mesh file, as a colour
+    /// override, counts it, and is undone as one edit.
+    #[test]
+    fn a_bulk_recolour_overrides_mesh_files_and_undoes() {
+        let (mut app, mut link) = lone_boat("edit-bulk");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "hills"},
+            "regions": [{"id": "a", "bounds": {"center": [0.0, 0.0], "size": [8.0, 8.0]}}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: false,
+                generate_terrain: true,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        let terrain = app
+            .world()
+            .resource::<NameRegistry>()
+            .all_names()
+            .map(|(n, _)| n.to_string())
+            .find(|n| record_named(&app, n).mesh_asset.is_some())
+            .expect("a blockout terrain drawn by a file");
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let r = step(
+            &mut app,
+            &mut link,
+            GenCommand::BulkModify {
+                role: crate::worldgen::SemanticRole::Ground,
+                region_id: None,
+                action: BulkAction::Recolor { color: red },
+            },
+        );
+        assert!(
+            matches!(r, GenResponse::BulkModified { affected, .. } if affected >= 1),
+            "{r:?}"
+        );
+        app.update();
+        let mesh = record_named(&app, &terrain).mesh_asset.unwrap();
+        assert!(
+            mesh.node_overrides.iter().any(|o| o.color == Some(red)),
+            "{mesh:?}"
+        );
+        let info = step(&mut app, &mut link, GenCommand::SceneInfo);
+        let GenResponse::SceneInfo(data) = info else {
+            panic!("{info:?}");
+        };
+        let summary = data.entities.iter().find(|s| s.name == terrain).unwrap();
+        assert_eq!(summary.color, Some(red), "scene info has no colour");
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let mesh = record_named(&app, &terrain).mesh_asset.unwrap();
+        assert!(mesh.node_overrides.is_empty(), "{mesh:?}");
+    }
+
+    fn close(a: Option<[f32; 4]>, b: [f32; 4]) -> bool {
+        a.is_some_and(|a| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-4))
+    }
+
+    /// A bulk recolour of a primitive and a mesh file is one edit: an undo
+    /// takes back both, a redo brings back both. An entity whose colour
+    /// edit is refused is named in the answer, with the reason.
+    #[test]
+    fn a_bulk_recolour_undoes_primitives_and_mesh_files_together() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("edit-bulk-mixed");
+        ground_from_file(&mut app, &mut link, "bulk-unnamed", |j| {
+            j["nodes"][0].as_object_mut().unwrap().remove("name");
+        });
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnPrimitive(spawn_cmd("crate", None)),
+        );
+        let (terrain, _) = placed_terrain(&mut app, &mut link);
+        for n in ["crate", terrain.as_str(), "ground"] {
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::SetRole {
+                    entity_name: n.to_string(),
+                    role: crate::worldgen::SemanticRole::Ground,
+                },
+            );
+        }
+        app.update();
+        let before = drawn_colour(&app, live_named(&app, "crate").unwrap()).unwrap();
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let r = step(
+            &mut app,
+            &mut link,
+            GenCommand::BulkModify {
+                role: crate::worldgen::SemanticRole::Ground,
+                region_id: None,
+                action: BulkAction::Recolor { color: red },
+            },
+        );
+        frame_chk!(
+            v,
+            matches!(&r, GenResponse::BulkModified { affected: 2, skipped, .. }
+                if skipped.len() == 1 && skipped[0].contains("ground")),
+            "{r:?}"
+        );
+        app.update();
+        frame_chk!(
+            v,
+            close(drawn_colour(&app, live_named(&app, "crate").unwrap()), red),
+            "the primitive is not red"
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        frame_chk!(
+            v,
+            record_named(&app, &terrain)
+                .mesh_asset
+                .unwrap()
+                .node_overrides
+                .is_empty(),
+            "undo: the terrain keeps its override"
+        );
+        let now = drawn_colour(&app, live_named(&app, "crate").unwrap());
+        frame_chk!(
+            v,
+            close(now, before),
+            "undo: the primitive keeps the recolour: {now:?}, was {before:?}"
+        );
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        frame_chk!(
+            v,
+            close(drawn_colour(&app, live_named(&app, "crate").unwrap()), red),
+            "redo: the primitive is not red"
+        );
+        frame_chk!(
+            v,
+            record_named(&app, &terrain)
+                .mesh_asset
+                .unwrap()
+                .node_overrides
+                .iter()
+                .any(|o| o.color == Some(red)),
+            "redo: the terrain has no red override"
+        );
+        frame_done(v);
+    }
+
+    /// A patch that keeps the file but drops what an override set (here a
+    /// node's `visible`) reloads the file, since an override cannot give
+    /// back the file's own.
+    #[test]
+    fn a_patch_dropping_an_override_field_reloads() {
+        let (mut app, mut link) = lone_boat("edit-ops-shorter");
+        app.init_resource::<Ops>().add_systems(Update, apply_ops);
+        let (name, mut mesh) = placed_terrain(&mut app, &mut link);
+        let e = live_named(&app, &name).unwrap();
+        let id = record_named(&app, &name).id;
+        let patch = |mesh: &wt::MeshAssetRef| wt::EditOp::ModifyEntity {
+            id,
+            patch: wt::EntityPatch {
+                mesh_asset: Some(Some(mesh.clone())),
+                ..Default::default()
+            },
+        };
+        mesh.node_overrides = vec![wt::NodeOverride {
+            node: "mesh".into(),
+            visible: Some(false),
+            color: Some([1.0, 0.0, 0.0, 1.0]),
+        }];
+        app.world_mut().resource_mut::<Ops>().ops = vec![patch(&mesh)];
+        app.update();
+        assert!(queued_loads(&app).is_empty(), "{:?}", queued_loads(&app));
+        mesh.node_overrides[0].visible = None;
+        app.world_mut().resource_mut::<Ops>().ops = vec![patch(&mesh)];
+        app.update();
+        assert!(
+            queued_loads(&app).iter().any(|(t, _)| *t == Some(e)),
+            "the hidden node stays hidden: no reload {:?}",
+            queued_loads(&app)
+        );
+    }
+
+    /// A file edit that writes a new file takes away an override still
+    /// waiting for the old file's nodes, which would recolour the new one.
+    #[test]
+    fn a_new_file_drops_a_waiting_override() {
+        let (mut app, mut link) = lone_boat("edit-waiting-override");
+        ground_from_file(&mut app, &mut link, "waiting", |_| {});
+        let e = live_named(&app, "ground").unwrap();
+        assert!(
+            app.world()
+                .get::<localgpt_world_bevy::nodes::NodeOverrides>(e)
+                .is_some(),
+            "the world's red override waits for its nodes"
+        );
+        step(
+            &mut app,
+            &mut link,
+            modify(
+                "ground",
+                serde_json::json!({"color": [0.0, 1.0, 0.0, 1.0], "roughness": 0.2}),
+            ),
+        );
+        app.update();
+        let e = live_named(&app, "ground").unwrap();
+        let waiting = app
+            .world()
+            .get::<localgpt_world_bevy::nodes::NodeOverrides>(e)
+            .map(|o| o.0.clone());
+        assert!(
+            waiting
+                .as_ref()
+                .is_none_or(|w| w.iter().all(|o| o.color.is_none())),
+            "{waiting:?}"
+        );
+    }
+
+    /// Two patches of one entity in one apply: a new file, then the old
+    /// file with overrides. The second reads the first's file, not the
+    /// one a query still shows, so the old file is loaded again.
+    #[test]
+    fn two_file_patches_in_one_apply_load_the_last() {
+        let (mut app, mut link) = lone_boat("edit-ops-two");
+        app.init_resource::<Ops>().add_systems(Update, apply_ops);
+        let (name, mesh) = placed_terrain(&mut app, &mut link);
+        let e = live_named(&app, &name).unwrap();
+        let id = record_named(&app, &name).id;
+        let (other, _) = stored_file(&app, &two_material_file());
+        let patch = |mesh: wt::MeshAssetRef| wt::EditOp::ModifyEntity {
+            id,
+            patch: wt::EntityPatch {
+                mesh_asset: Some(Some(mesh)),
+                ..Default::default()
+            },
+        };
+        let mut back = mesh.clone();
+        back.node_overrides = vec![wt::NodeOverride {
+            node: "mesh".into(),
+            visible: None,
+            color: Some([1.0, 0.0, 0.0, 1.0]),
+        }];
+        app.world_mut().resource_mut::<Ops>().ops = vec![
+            patch(wt::MeshAssetRef {
+                path: other.clone(),
+                node: None,
+                sha256: super::super::mesh_file::digest_of(&other).map(str::to_string),
+                node_overrides: Vec::new(),
+            }),
+            patch(back),
+        ];
+        app.update();
+        let loads: Vec<_> = queued_loads(&app)
+            .into_iter()
+            .filter(|(t, _)| *t == Some(e))
+            .collect();
+        assert!(
+            loads.len() == 1 && loads[0].1.ends_with(&mesh.path),
+            "{loads:?}"
+        );
+    }
+
+    /// A material edit that writes a new file keeps a label hung on the
+    /// entity: only the old file's nodes go.
+    #[test]
+    fn a_new_file_keeps_the_entitys_label() {
+        let (mut app, mut link) = lone_boat("edit-label");
+        let (name, _) = placed_terrain(&mut app, &mut link);
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::AddLabel(
+                serde_json::from_value(serde_json::json!({"entity_id": name, "text": "hills"}))
+                    .unwrap(),
+            ),
+        );
+        app.update();
+        let e = live_named(&app, &name).unwrap();
+        let label = |app: &App| {
+            app.world()
+                .get::<Children>(e)
+                .into_iter()
+                .flatten()
+                .find(|c| app.world().get::<crate::ui::EntityLabel>(**c).is_some())
+                .copied()
+        };
+        assert!(label(&app).is_some(), "no label to keep");
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"roughness": 0.2})),
+        );
+        app.update();
+        assert!(label(&app).is_some(), "the label went with the old file");
+    }
+
+    /// A text glTF import takes a colour as an override on its named
+    /// nodes, and refuses anything more with the true reason: only a
+    /// binary glTF can be rewritten.
+    #[test]
+    fn a_text_gltf_takes_a_colour_and_refuses_more() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("edit-text-gltf");
+        let reference = "assets/meshes/boat.gltf";
+        let world = world_naming("text-gltf", reference);
+        std::fs::create_dir_all(world.join("assets/meshes")).unwrap();
+        let text = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "hull"}],
+            "materials": [{}],
+        });
+        std::fs::write(world.join(reference), serde_json::to_vec(&text).unwrap()).unwrap();
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        app.update();
+        let green = [0.0, 1.0, 0.0, 1.0];
+        let r = step(
+            &mut app,
+            &mut link,
+            modify("ground", serde_json::json!({"color": green})),
+        );
+        frame_chk!(v, matches!(r, GenResponse::Modified { .. }), "{r:?}");
+        let mesh = record_named(&app, "ground").mesh_asset.unwrap();
+        frame_chk!(
+            v,
+            mesh.node_overrides
+                .iter()
+                .any(|o| o.node == "hull" && o.color == Some(green)),
+            "{mesh:?}"
+        );
+        let r = link.send(
+            &mut app,
+            modify("ground", serde_json::json!({"roughness": 0.2})),
+        );
+        frame_chk!(
+            v,
+            matches!(&r, GenResponse::Error { message }
+                if message.contains("binary") && !message.contains("0 materials")),
+            "{r:?}"
+        );
+        frame_done(v);
+    }
+
+    /// A file that is neither a binary glTF nor JSON is not called a text
+    /// glTF when an edit is refused.
+    #[test]
+    fn a_broken_glb_is_not_called_a_text_gltf() {
+        let (mut app, mut link) = lone_boat("edit-broken-glb");
+        let reference = "assets/meshes/boat.glb";
+        let world = world_naming("broken-glb", reference);
+        std::fs::create_dir_all(world.join("assets/meshes")).unwrap();
+        std::fs::write(world.join(reference), b"glTF\x02\x00\x00\x00cut short").unwrap();
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        app.update();
+        for edit in [
+            serde_json::json!({"roughness": 0.2}),
+            serde_json::json!({"color": [1.0, 0.0, 0.0, 1.0]}),
+        ] {
+            let r = link.send(&mut app, modify("ground", edit.clone()));
+            assert!(
+                matches!(&r, GenResponse::Error { message }
+                    if message.contains("not a readable binary glTF")
+                        && !message.contains("text glTF")),
+                "{edit}: {r:?}"
+            );
+        }
+    }
+
+    /// Two respawns of one entity in a frame (two undos, an undo and a
+    /// redo), and a role set in the frame of an undo: the entity keeps the
+    /// role and tier it has, as when the commands come a frame apart.
+    #[test]
+    fn marks_survive_two_respawns_in_a_frame() {
+        use crate::worldgen::{PlacementTier::Hero, SemanticRole};
+        let mut v = Vec::new();
+        for case in ["apart", "undo-undo", "undo-redo", "role-then-undo"] {
+            let (mut app, mut link) = lone_boat(&format!("frame-marks-{case}"));
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::SpawnPrimitive(spawn_cmd("crate", None)),
+            );
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::SetRole {
+                    entity_name: "crate".into(),
+                    role: SemanticRole::Ground,
+                },
+            );
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::SetTier {
+                    entity_name: "crate".into(),
+                    tier: Hero,
+                },
+            );
+            app.update();
+            for color in [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]] {
+                step(
+                    &mut app,
+                    &mut link,
+                    modify("crate", serde_json::json!({ "color": color })),
+                );
+            }
+            app.update();
+            let mut want = SemanticRole::Ground;
+            match case {
+                "apart" => {
+                    step(&mut app, &mut link, GenCommand::Undo);
+                    step(&mut app, &mut link, GenCommand::Undo);
+                }
+                "undo-undo" => one_frame(
+                    &mut app,
+                    &mut link,
+                    vec![GenCommand::Undo, GenCommand::Undo],
+                ),
+                "undo-redo" => one_frame(
+                    &mut app,
+                    &mut link,
+                    vec![GenCommand::Undo, GenCommand::Redo],
+                ),
+                _ => {
+                    want = SemanticRole::Prop;
+                    one_frame(
+                        &mut app,
+                        &mut link,
+                        vec![
+                            GenCommand::SetRole {
+                                entity_name: "crate".into(),
+                                role: want,
+                            },
+                            GenCommand::Undo,
+                        ],
+                    )
+                }
+            }
+            app.update();
+            let e = live_named(&app, "crate");
+            let role = e.and_then(|e| app.world().get::<SemanticRole>(e).copied());
+            let tier = e.and_then(|e| {
+                app.world()
+                    .get::<crate::worldgen::PlacementTier>(e)
+                    .copied()
+            });
+            frame_chk!(v, role == Some(want), "{case}: role {role:?}");
+            frame_chk!(v, tier == Some(Hero), "{case}: tier {tier:?}");
+        }
+        frame_done(v);
+    }
+
+    /// The name the registry gives the entity whose name starts with
+    /// `prefix`.
+    fn first_named(app: &App, prefix: &str) -> Option<String> {
+        app.world()
+            .resource::<NameRegistry>()
+            .all_names()
+            .map(|(n, _)| n.to_string())
+            .find(|n| n.starts_with(prefix))
+    }
+
+    fn recolour_by(role: crate::worldgen::SemanticRole, color: [f32; 4]) -> GenCommand {
+        GenCommand::BulkModify {
+            role,
+            region_id: None,
+            action: BulkAction::Recolor { color },
+        }
+    }
+
+    /// An NPC a bulk recolour reached is an NPC again after its undo and
+    /// its redo, as after a single colour edit's.
+    #[test]
+    fn a_bulk_recolour_undo_keeps_an_npc() {
+        use crate::worldgen::SemanticRole::Character;
+        let (mut app, mut link) = lone_boat("bulk-npc");
+        let npc: crate::character::SpawnNpcParams = serde_json::from_value(serde_json::json!({
+            "name": "guard", "position": [4.0, 0.0, 0.0], "behavior": "idle",
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::SpawnNpc(npc));
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SetRole {
+                entity_name: "guard".into(),
+                role: Character,
+            },
+        );
+        app.update();
+        let is_npc = |app: &App| {
+            live_named(app, "guard")
+                .is_some_and(|e| app.world().get::<crate::character::npc::Npc>(e).is_some())
+        };
+        assert!(is_npc(&app), "precondition");
+        let r = step(
+            &mut app,
+            &mut link,
+            recolour_by(Character, [1.0, 0.0, 0.0, 1.0]),
+        );
+        assert!(
+            matches!(r, GenResponse::BulkModified { affected: 1, .. }),
+            "{r:?}"
+        );
+        app.update();
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        assert!(is_npc(&app), "undo: guard is no longer an NPC");
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        assert!(is_npc(&app), "redo: guard is no longer an NPC");
+    }
+
+    /// The undo and redo of a recolour, bulk or single, bring back each
+    /// entity with its role, its tier and its blockout marker, so a second
+    /// recolour by the role finds them again.
+    #[test]
+    fn a_recolour_undo_keeps_roles_and_markers() {
+        use crate::worldgen::SemanticRole::Ground;
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("bulk-role");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [{"id": "small", "bounds": {"center": [0.0, 0.0], "size": [20.0, 20.0]}}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: false,
+                generate_terrain: true,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        let terrain = first_named(&app, "blockout_terrain").expect("a blockout terrain");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnPrimitive(spawn_cmd("crate", None)),
+        );
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SetRole {
+                entity_name: "crate".into(),
+                role: Ground,
+            },
+        );
+        app.update();
+        let crate_e = live_named(&app, "crate").unwrap();
+        app.world_mut()
+            .entity_mut(crate_e)
+            .insert(crate::worldgen::PlacementTier::Hero);
+        let check = |app: &App, v: &mut Vec<String>, when: &str| {
+            for n in [terrain.as_str(), "crate"] {
+                let role = live_named(app, n)
+                    .and_then(|e| app.world().get::<crate::worldgen::SemanticRole>(e));
+                if role != Some(&Ground) {
+                    v.push(format!("{when}: '{n}' has role {role:?}"));
+                }
+            }
+            if !live_named(app, &terrain).is_some_and(|e| {
+                app.world()
+                    .get::<crate::worldgen::BlockoutGenerated>(e)
+                    .is_some()
+            }) {
+                v.push(format!("{when}: '{terrain}' lost its blockout marker"));
+            }
+            let tier = live_named(app, "crate")
+                .and_then(|e| app.world().get::<crate::worldgen::PlacementTier>(e));
+            if tier != Some(&crate::worldgen::PlacementTier::Hero) {
+                v.push(format!("{when}: the crate has tier {tier:?}"));
+            }
+        };
+        let r = step(
+            &mut app,
+            &mut link,
+            recolour_by(Ground, [1.0, 0.0, 0.0, 1.0]),
+        );
+        frame_chk!(
+            v,
+            matches!(r, GenResponse::BulkModified { affected: 2, .. }),
+            "recolour: {r:?}"
+        );
+        app.update();
+        for (when, cmd) in [
+            ("bulk undo", GenCommand::Undo),
+            ("bulk redo", GenCommand::Redo),
+        ] {
+            step(&mut app, &mut link, cmd);
+            app.update();
+            check(&app, &mut v, when);
+        }
+        let r = step(
+            &mut app,
+            &mut link,
+            recolour_by(Ground, [0.0, 0.0, 1.0, 1.0]),
+        );
+        frame_chk!(
+            v,
+            matches!(r, GenResponse::BulkModified { affected: 2, .. }),
+            "a second recolour by the role: {r:?}"
+        );
+        step(
+            &mut app,
+            &mut link,
+            modify("crate", serde_json::json!({"color": [0.0, 1.0, 0.0, 1.0]})),
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        check(&app, &mut v, "single undo");
+        frame_done(v);
+    }
+
+    /// Two material edits of one mesh-file entity in one frame, a
+    /// roughness edit then a colour (by `gen_modify_entity` or by
+    /// `gen_bulk_modify`): the second builds on the first's new file, and
+    /// the entity loads it.
+    #[test]
+    fn two_material_edits_in_one_frame_keep_the_first() {
+        use crate::worldgen::SemanticRole::Ground;
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("edit-twice-frame");
+        let red = [1.0, 0.0, 0.0, 1.0];
+        for (case, bulk) in [("modify", false), ("bulk", true)] {
+            let (name, before) = placed_terrain(&mut app, &mut link);
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::SetRole {
+                    entity_name: name.clone(),
+                    role: Ground,
+                },
+            );
+            app.update();
+            let then = if bulk {
+                recolour_by(Ground, red)
+            } else {
+                modify(&name, serde_json::json!({"color": red}))
+            };
+            one_frame(
+                &mut app,
+                &mut link,
+                vec![modify(&name, serde_json::json!({"roughness": 0.2})), then],
+            );
+            app.update();
+            let Some(e) = live_named(&app, &name) else {
+                v.push(format!("{case}: '{name}' is gone"));
+                continue;
+            };
+            let now = record_named(&app, &name).mesh_asset.unwrap();
+            frame_chk!(
+                v,
+                now.path != before.path,
+                "{case}: the roughness edit's file is lost: {:?}",
+                now.path
+            );
+            frame_chk!(
+                v,
+                now.node_overrides.iter().any(|o| o.color == Some(red)),
+                "{case}: no red override {:?}",
+                now.node_overrides
+            );
+            let src = app.world().get::<GltfSource>(e).map(|g| g.path.clone());
+            frame_chk!(
+                v,
+                src.as_deref() == Some(now.path.as_str()),
+                "{case}: source {src:?}, record {:?}",
+                now.path
+            );
+            let loading = queued_loads(&app)
+                .iter()
+                .any(|(t, p)| *t == Some(e) && p.ends_with(now.path.as_str()));
+            frame_chk!(
+                v,
+                loading,
+                "{case}: the new file is not loading: {:?}",
+                queued_loads(&app)
+            );
+            // The next case's recolour by the role reaches this one alone.
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::SetRole {
+                    entity_name: name.clone(),
+                    role: crate::worldgen::SemanticRole::Untagged,
+                },
+            );
+        }
+        frame_done(v);
+    }
+
+    /// A file edit names only what it sets: a roughness edit on a file
+    /// whose metallic is out of range does not report the metallic, which
+    /// the new file keeps as it was.
+    #[test]
+    fn a_file_edit_notes_only_the_fields_it_sets() {
+        let (mut app, mut link) = lone_boat("edit-notes-own");
+        ground_from_file(&mut app, &mut link, "notes-own", |j| {
+            j["materials"][0]["pbrMetallicRoughness"]["metallicFactor"] = serde_json::json!(1.5);
+        });
+        let r = step(
+            &mut app,
+            &mut link,
+            modify("ground", serde_json::json!({"roughness": 0.3})),
+        );
+        assert!(matches!(r, GenResponse::Modified { .. }), "{r:?}");
+    }
+
+    /// A refused batch says once that nothing was changed.
+    #[test]
+    fn a_refused_batch_says_so_once() {
+        let (mut app, mut link) = lone_boat("edit-batch-once");
+        let (file, _) = stored_file(&app, &two_material_file());
+        let world = world_naming("batch-once", &file);
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        app.update();
+        let r = link.send(
+            &mut app,
+            GenCommand::ModifyBatch {
+                entities: vec![
+                    serde_json::from_value(serde_json::json!({"name": "ground", "roughness": 0.2}))
+                        .unwrap(),
+                ],
+                expected_revision: None,
+            },
+        );
+        let GenResponse::Error { message } = &r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(message.matches("nothing").count(), 1, "{message}");
+    }
+
+    /// On a file with more than one material only the colour can change: a
+    /// roughness edit is refused and changes nothing, and a colour is an
+    /// override on each of its top-level nodes.
+    #[test]
+    fn a_file_with_two_materials_takes_only_a_colour() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("edit-two-materials");
+        let (file, _) = stored_file(&app, &two_material_file());
+        let world = world_naming("two-materials", &file);
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        app.update();
+        let before = record_named(&app, "ground");
+        let r = link.send(
+            &mut app,
+            modify("ground", serde_json::json!({"roughness": 0.2})),
+        );
+        frame_chk!(
+            v,
+            matches!(&r, GenResponse::Error { message } if message.contains("colour")),
+            "{r:?}"
+        );
+        app.update();
+        let unchanged = record_named(&app, "ground");
+        frame_chk!(
+            v,
+            unchanged.mesh_asset == before.mesh_asset,
+            "{unchanged:?}"
+        );
+        let green = [0.0, 1.0, 0.0, 1.0];
+        step(
+            &mut app,
+            &mut link,
+            modify("ground", serde_json::json!({"color": green})),
+        );
+        let mesh = record_named(&app, "ground").mesh_asset.unwrap();
+        frame_chk!(
+            v,
+            mesh.path == file
+                && mesh
+                    .node_overrides
+                    .iter()
+                    .any(|o| o.node == "hull" && o.color == Some(green)),
+            "{mesh:?}"
+        );
+        frame_done(v);
+    }
+
+    // Small readers of mesh files, and the store's sweep.
+
+    /// A screenshot waits its frames, then while a mesh file is loading, for
+    /// at most 120 frames more.
+    #[test]
+    fn a_screenshot_waits_while_a_mesh_file_loads() {
+        let mut frames = 0;
+        let mut waited = 0;
+        // Its own frames first.
+        let mut remaining = 3;
+        while !screenshot_ready(&mut remaining, &mut waited, true) {
+            frames += 1;
+            assert!(frames < 1000, "never ready");
+        }
+        assert_eq!(frames, 3 + SCREENSHOT_LOAD_WAIT_FRAMES as usize);
+        // Nothing loading: ready once its frames are done.
+        let (mut remaining, mut waited) = (3, 0);
+        let mut frames = 0;
+        while !screenshot_ready(&mut remaining, &mut waited, false) {
+            frames += 1;
+        }
+        assert_eq!(frames, 3);
+    }
+
+    /// The HTML export reads mesh files from the world's `assets/`, one
+    /// folder up from the page.
+    #[test]
+    fn the_html_export_reads_assets_beside_its_folder() {
+        let (mut app, mut link) = lone_boat("html-assets");
+        step(&mut app, &mut link, place("terrain", 0.0));
+        let world = save_clear_load(&mut app, &mut link, "html_assets");
+        let r = step(&mut app, &mut link, GenCommand::ExportHtml);
+        let GenResponse::Exported { path } = r else {
+            panic!("{r:?}");
+        };
+        assert!(Path::new(&path).starts_with(world.join("export")), "{path}");
+        let html = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            html.contains("assetBase: \"../assets/\""),
+            "no ../assets/ base"
+        );
+    }
+
+    /// A store file a load draws, or a save copies into a world, is used:
+    /// a sweep at the next start keeps it, however old it was before.
+    #[test]
+    fn a_store_file_loaded_or_saved_is_kept_by_the_sweep() {
+        let month = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 24 * 3600);
+        let age = |file: &Path| {
+            std::fs::File::options()
+                .append(true)
+                .open(file)
+                .unwrap()
+                .set_modified(month)
+                .unwrap();
+        };
+        let (mut app, mut link) = lone_boat("store-touch");
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        // Loaded by a world that names it.
+        let (loaded, loaded_file) = stored_file(&app, b"a file a world loads");
+        age(&loaded_file);
+        let world = world_naming("touch", &loaded);
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        // Copied into a world by a save.
+        let (name, _) = placed_terrain(&mut app, &mut link);
+        let (_, saved_file) = {
+            let mesh = record_named(&app, &name).mesh_asset.unwrap();
+            let path = mesh_store_dir(&workspace).join(&mesh.path);
+            (mesh, path)
+        };
+        age(&saved_file);
+        save_warnings(&mut app, &mut link, "store_touch");
+        drop(app);
+        let (mut next, _link) = command_app(&workspace);
+        next.update();
+        assert!(loaded_file.exists(), "the loaded file was swept");
+        assert!(saved_file.exists(), "the saved file was swept");
+    }
+
+    /// The store sweep at startup removes what nothing has used for 30
+    /// days, and keeps what was used since.
+    #[test]
+    fn the_store_is_swept_of_old_files_at_startup() {
+        use super::super::mesh_file;
+        let workspace =
+            std::env::temp_dir().join(format!("gen-store-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        let store = mesh_store_dir(&workspace);
+        std::fs::create_dir_all(&store).unwrap();
+        let old = mesh_file::store(b"old", &store).unwrap();
+        let new = mesh_file::store(b"new", &store).unwrap();
+        let month = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 24 * 3600);
+        std::fs::File::options()
+            .append(true)
+            .open(store.join(&old.name))
+            .unwrap()
+            .set_modified(month)
+            .unwrap();
+        let (mut app, _link) = command_app(&workspace);
+        app.update();
+        assert!(!store.join(&old.name).exists(), "the old file stayed");
+        assert!(store.join(&new.name).exists(), "the new file went");
+    }
+
+    // A mesh file through Bevy's own glTF loader.
+
+    /// The mesh and material Bevy's glTF loader makes of the file `name` in
+    /// `dir`, as a world load draws it: the loader alone, with the PBR
+    /// crate's own conversion of a glTF material, since no renderer runs
+    /// here.
+    fn loaded_by_bevy(dir: &Path, name: &str) -> (Mesh, StandardMaterial) {
+        use bevy::gltf::{Gltf, GltfMaterial, GltfMesh};
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin {
+                file_path: dir.to_string_lossy().into_owned(),
+                ..default()
+            },
+            bevy::image::ImagePlugin::default(),
+            bevy::mesh::MeshPlugin,
+            bevy::world_serialization::WorldSerializationPlugin,
+            bevy::gltf::GltfPlugin::default(),
+        ))
+        .init_asset::<bevy::animation::AnimationClip>();
+        app.finish();
+        app.cleanup();
+        let handle: Handle<Gltf> = app.world().resource::<AssetServer>().load(name.to_string());
+        for _ in 0..2000 {
+            app.update();
+            let server = app.world().resource::<AssetServer>();
+            if server.is_loaded_with_dependencies(&handle) {
+                break;
+            }
+            if let bevy::asset::LoadState::Failed(e) = server.load_state(&handle) {
+                panic!("'{name}' did not load: {e}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let world = app.world();
+        let gltf = world
+            .resource::<Assets<Gltf>>()
+            .get(&handle)
+            .expect("loaded");
+        let material = world
+            .resource::<Assets<GltfMaterial>>()
+            .get(&gltf.materials[0])
+            .expect("its material");
+        let mesh = world
+            .resource::<Assets<GltfMesh>>()
+            .get(&gltf.meshes[0])
+            .expect("its mesh");
+        let mesh = world
+            .resource::<Assets<Mesh>>()
+            .get(&mesh.primitives[0].mesh)
+            .expect("its primitive")
+            .clone();
+        (
+            mesh,
+            bevy::pbr::gltf::standard_material_from_gltf_material(material),
+        )
+    }
+
+    /// What `name`'s child `mesh` draws now, from memory.
+    fn drawn_now(app: &App, name: &str) -> (Mesh, StandardMaterial) {
+        let e = live_named(app, name).unwrap();
+        let node = drawn_under(app, e)[0];
+        let world = app.world();
+        let mesh = world
+            .resource::<Assets<Mesh>>()
+            .get(&world.get::<Mesh3d>(node).unwrap().0)
+            .unwrap()
+            .clone();
+        let material = world
+            .resource::<Assets<StandardMaterial>>()
+            .get(
+                &world
+                    .get::<MeshMaterial3d<StandardMaterial>>(node)
+                    .unwrap()
+                    .0,
+            )
+            .unwrap()
+            .clone();
+        (mesh, material)
+    }
+
+    /// A terrain and a raw mesh with a full material, placed by Gen, load
+    /// through Bevy's glTF loader as the same mesh and the same material
+    /// Gen drew them with at placement: what a respawn draws is what was
+    /// drawn first, in linear colour.
+    #[test]
+    fn a_mesh_file_loads_through_bevys_gltf_loader_as_gen_drew_it() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("draw-gltf");
+        let terrain = answer_name(&step(&mut app, &mut link, place("terrain", 0.0))).unwrap();
+        let raw: RawMeshCmd = serde_json::from_value(serde_json::json!({
+            "name": "lantern",
+            "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "indices": [0, 1, 2, 0, 2, 3],
+            "normals": [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+            "uvs": [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            "color": [0.9, 0.6, 0.2, 0.5], "metallic": 0.3, "roughness": 0.4,
+            "emissive": [2.0, 1.0, 0.5, 1.0], "alpha_mode": "blend",
+            "double_sided": true, "reflectance": 0.25,
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::SpawnMesh(raw));
+        app.update();
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let store = mesh_store_dir(&workspace);
+        for name in [terrain.as_str(), "lantern"] {
+            let file = record_named(&app, name).mesh_asset.unwrap().path;
+            let (mesh_now, mat_now) = drawn_now(&app, name);
+            let (mesh, mat) = loaded_by_bevy(&store, &file);
+            frame_chk!(
+                v,
+                mesh.count_vertices() == mesh_now.count_vertices(),
+                "'{name}': {} vertices loaded, {} drawn",
+                mesh.count_vertices(),
+                mesh_now.count_vertices()
+            );
+            frame_chk!(
+                v,
+                mesh.indices().map(|i| i.len()) == mesh_now.indices().map(|i| i.len()),
+                "'{name}': the indices differ"
+            );
+            let close = |a: f32, b: f32| (a - b).abs().total_cmp(&1e-4).is_lt();
+            let (a, b) = (mat.base_color.to_linear(), mat_now.base_color.to_linear());
+            frame_chk!(
+                v,
+                close(a.red, b.red)
+                    && close(a.green, b.green)
+                    && close(a.blue, b.blue)
+                    && close(a.alpha, b.alpha),
+                "'{name}': base colour {a:?} loaded, {b:?} drawn"
+            );
+            let (ea, eb) = (mat.emissive, mat_now.emissive);
+            frame_chk!(
+                v,
+                close(ea.red, eb.red) && close(ea.green, eb.green) && close(ea.blue, eb.blue),
+                "'{name}': emissive {ea:?} loaded, {eb:?} drawn"
+            );
+            frame_chk!(
+                v,
+                close(mat.perceptual_roughness, mat_now.perceptual_roughness)
+                    && close(mat.metallic, mat_now.metallic)
+                    && close(mat.reflectance, mat_now.reflectance),
+                "'{name}': roughness, metallic or reflectance: {mat:?} loaded, {mat_now:?} drawn"
+            );
+            frame_chk!(
+                v,
+                mat.alpha_mode == mat_now.alpha_mode
+                    && mat.unlit == mat_now.unlit
+                    && mat.double_sided == mat_now.double_sided
+                    && mat.cull_mode == mat_now.cull_mode,
+                "'{name}': alpha, unlit, sides or culling: {mat:?} loaded, {mat_now:?} drawn"
+            );
+        }
+        frame_done(v);
     }
 }

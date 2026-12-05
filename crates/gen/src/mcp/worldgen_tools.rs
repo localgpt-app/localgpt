@@ -113,7 +113,7 @@ impl Tool for GenApplyBlockoutTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_apply_blockout".to_string(),
-            description: "Generate a 3D blockout scene from a BlockoutSpec. Creates terrain, region debug volumes, hero slot markers, and connecting paths.".to_string(),
+            description: "Generate a 3D blockout scene from a BlockoutSpec. Creates terrain, region debug volumes, hero slot markers, and connecting paths. A box or a flat terrain with a side over 400 m, wider than the format lets a shape be, is placed as a mesh file instead, and the answer names it.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -172,9 +172,13 @@ impl Tool for GenApplyBlockoutTool {
                 entities_spawned,
                 regions,
                 paths,
+                notes,
             } => Ok(format!(
-                "Blockout applied: {} entities spawned ({} regions, {} paths). Use gen_populate_region to fill regions with content.",
-                entities_spawned, regions, paths
+                "Blockout applied: {} entities spawned ({} regions, {} paths).{} Use gen_populate_region to fill regions with content.",
+                entities_spawned,
+                regions,
+                paths,
+                notes.iter().map(|n| format!(" {n}.")).collect::<String>()
             )),
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Blockout applied".to_string()),
@@ -427,7 +431,7 @@ impl Tool for GenBulkModifyTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_bulk_modify".to_string(),
-            description: "Apply a modification to all entities matching a semantic role. Actions: scale, recolor, remove, hide, show. Optionally filter by blockout region.".to_string(),
+            description: "Apply a modification to all entities matching a semantic role. Actions: scale, recolor, remove, hide, show. Optionally filter by blockout region. A recolour is the colour edit gen_modify_entity makes on each entity (an override on a mesh file's nodes), all of it one edit gen_undo takes back, and the answer names each entity whose edit was refused.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -480,10 +484,17 @@ impl Tool for GenBulkModifyTool {
                 role,
                 action,
                 affected,
-            } => Ok(format!(
-                "Bulk {} on role '{}': {} entities affected",
-                action, role, affected
-            )),
+                skipped,
+            } => {
+                let mut answer = format!(
+                    "Bulk {} on role '{}': {} entities affected",
+                    action, role, affected
+                );
+                if !skipped.is_empty() {
+                    answer.push_str(&format!("; left as they were: {}", skipped.join("; ")));
+                }
+                Ok(answer)
+            }
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Bulk modify complete".to_string()),
         }
@@ -513,7 +524,7 @@ impl Tool for GenModifyBlockoutTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_modify_blockout".to_string(),
-            description: "Edit the world blockout layout — add, remove, resize, or move regions. Changes update the blockout spec and affect debug volumes/entities.".to_string(),
+            description: "Edit the world blockout layout — add, remove, resize, or move regions. Changes update the blockout spec and affect debug volumes/entities. A region box with a side over 400 m, wider than the format lets a shape be, is a mesh file, and the answer names it.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -555,6 +566,7 @@ impl Tool for GenModifyBlockoutTool {
                 region_id,
                 entities_removed,
                 entities_spawned,
+                notes,
             } => {
                 let mut msg = format!("Blockout {}: region '{}'", action, region_id);
                 if entities_removed > 0 {
@@ -562,6 +574,9 @@ impl Tool for GenModifyBlockoutTool {
                 }
                 if entities_spawned > 0 {
                     msg.push_str(&format!(", {} entities spawned", entities_spawned));
+                }
+                for note in notes {
+                    msg.push_str(&format!(". {note}"));
                 }
                 Ok(msg)
             }

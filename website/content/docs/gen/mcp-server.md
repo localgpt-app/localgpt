@@ -67,10 +67,10 @@ By area, for game-like world building:
 
 | Tool | Description |
 |------|-------------|
-| `gen_add_terrain` | Generate procedural terrain from Perlin/Simplex noise |
-| `gen_add_water` | Create a transparent animated water plane |
-| `gen_add_path` | Create walkable paths between waypoints |
-| `gen_add_foliage` | Scatter vegetation (trees, bushes, grass, flowers, rocks) |
+| `gen_add_terrain` | Generate procedural terrain from Perlin/Simplex noise, its heights stored as a mesh file (resolution 1 to 512 cells per side); a flat one is a plane, up to 400 m a side |
+| `gen_add_water` | Create a transparent water plane whose waves are two bob behaviors (over 400 m a side, a mesh file) |
+| `gen_add_path` | Create walkable paths between waypoints, stored as a mesh file |
+| `gen_add_foliage` | Scatter vegetation (trees, bushes, grass, flowers, rocks), one mesh file per patch |
 | `gen_set_sky` | Configure sky, sun direction, ambient light, and fog |
 
 #### In-World UI (5 tools)
@@ -98,12 +98,12 @@ By area, for game-like world building:
 | Tool | Description |
 |------|-------------|
 | `gen_plan_layout` | Generate a structured world layout plan from a text description |
-| `gen_apply_blockout` | Apply a blockout spec to create terrain, regions, and paths |
+| `gen_apply_blockout` | Apply a blockout spec to create terrain, regions, and paths (a box or flat terrain over 400 m a side is a mesh file) |
 | `gen_populate_region` | Populate a region with entities using three-tier placement (hero/medium/decorative) |
 | `gen_set_tier` | Set an entity's placement tier (hero, medium, decorative) |
 | `gen_set_role` | Set an entity's semantic role (ground, structure, prop, vegetation, etc.) |
-| `gen_bulk_modify` | Modify multiple entities by role or tier (e.g., recolor all vegetation) |
-| `gen_modify_blockout` | Add, remove, resize, or move blockout regions with incremental regeneration |
+| `gen_bulk_modify` | Modify multiple entities by role or tier (e.g., recolor all vegetation; a recolour is one edit `gen_undo` takes back) |
+| `gen_modify_blockout` | Add, remove, resize, or move blockout regions with incremental regeneration (a region box over 400 m a side is a mesh file) |
 | `gen_evaluate_scene` | Take a screenshot with optional entity highlighting for the agent's own evaluation |
 | `gen_auto_refine` | Automatically evaluate and improve scene quality via screenshot loop |
 | `gen_build_navmesh` | Build a walkability grid for the current terrain |

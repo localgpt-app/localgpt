@@ -1119,6 +1119,13 @@ pub enum GenResponse {
         name: String,
         entity_id: u64,
     },
+    /// A raw mesh, placed as a mesh file: its name and id, and what of its
+    /// material the file kept as something else.
+    MeshSpawned {
+        name: String,
+        entity_id: u64,
+        notes: Vec<String>,
+    },
     /// A foliage patch: the group's name and id, and how many instances
     /// were scattered under it.
     FoliageSpawned {
@@ -1128,6 +1135,12 @@ pub enum GenResponse {
     },
     Modified {
         name: String,
+    },
+    /// A material edit of an entity drawn by a mesh file, whose new file
+    /// keeps some of what was asked as something else: what, in words.
+    MeshModified {
+        name: String,
+        notes: Vec<String>,
     },
     Deleted {
         name: String,
@@ -1234,6 +1247,9 @@ pub enum GenResponse {
         entities_spawned: usize,
         regions: usize,
         paths: usize,
+        /// What was placed otherwise than asked, in words: a box or a flat
+        /// terrain wider than a shape may be, placed as a mesh file.
+        notes: Vec<String>,
     },
     RegionPopulated {
         region_id: String,
@@ -1253,6 +1269,9 @@ pub enum GenResponse {
         role: String,
         action: String,
         affected: usize,
+        /// Each entity a recolour left as it was, with the reason its edit
+        /// was refused.
+        skipped: Vec<String>,
     },
 
     // Blockout edit response
@@ -1261,6 +1280,8 @@ pub enum GenResponse {
         region_id: String,
         entities_removed: usize,
         entities_spawned: usize,
+        /// A region box wider than a shape may be, placed as a mesh file.
+        notes: Vec<String>,
     },
 
     // Navmesh responses

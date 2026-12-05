@@ -1,8 +1,5 @@
-//! Water plane with animated waves.
-//!
-//! Creates transparent water surfaces at specified heights.
+//! Water: a transparent plane at a height, whose waves are two bobs.
 
-use bevy::mesh::{Mesh, PrimitiveTopology};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -62,67 +59,23 @@ impl Default for WaterParams {
     }
 }
 
-/// Marker component for water entities.
-#[derive(Component, Reflect)]
-#[reflect(Component)]
-pub struct Water {
-    /// Wave animation speed.
-    pub wave_speed: f32,
-    /// Wave height amplitude.
-    pub wave_height: f32,
-    /// Base Y position.
-    pub base_height: f32,
-}
-
-/// Generate water plane mesh.
-pub fn generate_water_mesh(params: &WaterParams) -> Mesh {
-    let segments = 32u32;
-    let vertex_count = (segments + 1) * (segments + 1);
-
-    let mut positions = Vec::with_capacity(vertex_count as usize);
-    let mut normals = Vec::with_capacity(vertex_count as usize);
-    let mut uvs = Vec::with_capacity(vertex_count as usize);
-
-    let half_size = params.size / 2.0;
-    let step = params.size / segments as f32;
-    let center = params.position.unwrap_or(Vec3::ZERO);
-
-    for z in 0..=segments {
-        for x in 0..=segments {
-            let x_pos = x as f32 * step.x - half_size.x + center.x;
-            let z_pos = z as f32 * step.y - half_size.y + center.z;
-
-            positions.push([x_pos, params.height + center.y, z_pos]);
-            normals.push([0.0, 1.0, 0.0]);
-            uvs.push([x as f32 / segments as f32, z as f32 / segments as f32]);
-        }
+/// The behaviors a water surface's waves are: two bobs along +Y, the
+/// first of `0.6 × height` at `0.5 × speed` radians a second, the second of
+/// `0.4 × height` at `0.8 × speed`, which the format composes onto the
+/// surface's position. None when the water is still.
+pub fn wave_bobs(speed: f32, height: f32) -> Vec<localgpt_world_types::BehaviorDef> {
+    if speed == 0.0 || height == 0.0 {
+        return Vec::new();
     }
-
-    let mut indices = Vec::with_capacity((segments * segments * 6) as usize);
-    for z in 0..segments {
-        for x in 0..segments {
-            let tl = z * (segments + 1) + x;
-            let tr = tl + 1;
-            let bl = (z + 1) * (segments + 1) + x;
-            let br = bl + 1;
-
-            indices.push(tl);
-            indices.push(bl);
-            indices.push(tr);
-
-            indices.push(tr);
-            indices.push(bl);
-            indices.push(br);
-        }
-    }
-
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, default());
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-    mesh.insert_indices(bevy::mesh::Indices::U32(indices));
-
-    mesh
+    [(0.6, 0.5), (0.4, 0.8)]
+        .into_iter()
+        .map(|(amplitude, rate)| localgpt_world_types::BehaviorDef::Bob {
+            axis: [0.0, 1.0, 0.0],
+            amplitude: amplitude * height,
+            frequency: rate * speed / std::f32::consts::TAU,
+            phase: 0.0,
+        })
+        .collect()
 }
 
 /// Parse hex color string to Color.
@@ -138,42 +91,9 @@ pub fn parse_water_color(hex: &str) -> Option<Color> {
     }
 }
 
-/// System to animate water waves.
-pub fn water_wave_system(time: Res<Time>, mut water_query: Query<(&Water, &mut Transform)>) {
-    let t = time.elapsed_secs();
-
-    for (water, mut transform) in water_query.iter_mut() {
-        // Simple wave animation using sine waves
-        // Wave A: direction (1, 0), frequency 0.5, amplitude 0.6
-        // Wave B: direction (0.7, 0.7), frequency 0.8, amplitude 0.4
-        let wave_a = (t * water.wave_speed * 0.5).sin() * water.wave_height * 0.6;
-        let wave_b = (t * water.wave_speed * 0.8).sin() * water.wave_height * 0.4;
-
-        let wave_offset = wave_a + wave_b;
-        transform.translation.y = water.base_height + wave_offset;
-    }
-}
-
-/// Plugin for water systems.
-pub struct WaterPlugin;
-
-impl Plugin for WaterPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_systems(Update, water_wave_system);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_generate_water_mesh() {
-        let params = WaterParams::default();
-        let mesh = generate_water_mesh(&params);
-        // (33 * 33) = 1089 vertices
-        assert_eq!(mesh.count_vertices(), 1089);
-    }
 
     #[test]
     fn test_parse_water_color() {
@@ -197,25 +117,26 @@ mod tests {
     }
 
     #[test]
-    fn test_water_component() {
-        let water = Water {
-            wave_speed: 2.0,
-            wave_height: 0.5,
-            base_height: 3.0,
-        };
-        assert_eq!(water.wave_speed, 2.0);
-        assert_eq!(water.base_height, 3.0);
-    }
-
-    #[test]
-    fn test_water_mesh_with_position() {
-        let params = WaterParams {
-            position: Some(Vec3::new(10.0, 5.0, 20.0)),
-            size: Vec2::splat(50.0),
-            ..default()
-        };
-        let mesh = generate_water_mesh(&params);
-        assert_eq!(mesh.count_vertices(), 1089);
+    fn waves_are_two_bobs_of_the_old_formula() {
+        let bobs = wave_bobs(1.5, 0.5);
+        // The old system set y = base + sin(t·s·0.5)·h·0.6 + sin(t·s·0.8)·h·0.4.
+        for t in [0.0f32, 0.3, 1.7, 4.2] {
+            let want = (t * 1.5 * 0.5).sin() * 0.5 * 0.6 + (t * 1.5 * 0.8).sin() * 0.5 * 0.4;
+            let got: f32 = bobs
+                .iter()
+                .map(|b| match b {
+                    localgpt_world_types::BehaviorDef::Bob {
+                        amplitude,
+                        frequency,
+                        ..
+                    } => amplitude * (std::f32::consts::TAU * frequency * t).sin(),
+                    _ => unreachable!(),
+                })
+                .sum();
+            assert!((got - want).abs() < 1e-5, "t {t}: {got} vs {want}");
+        }
+        assert!(wave_bobs(0.0, 0.5).is_empty());
+        assert!(wave_bobs(1.0, 0.0).is_empty());
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub struct OpsApplier<'w, 's> {
     ambient_light: Option<ResMut<'w, GlobalAmbientLight>>,
     gen_entities: Query<'w, 's, &'static GenEntity>,
     children: Query<'w, 's, &'static Children>,
+    not_drawn: Query<'w, 's, (), super::generated::NotDrawn>,
+    gltf_sources: Query<'w, 's, &'static super::registry::GltfSource>,
     audio_engine: ResMut<'w, super::audio::AudioEngine>,
     audio_emitters: Query<'w, 's, &'static super::audio::AudioEmitter>,
     pending_world: ResMut<'w, PendingWorldSetup>,
@@ -430,44 +432,22 @@ impl OpsApplier<'_, '_> {
         // it in place once the asset server has it — the same path a world
         // load takes, so the entity keeps its transform, id and components.
         if let Some(mesh) = &patch.mesh_asset {
-            // The old scene's nodes go; world entities parented under this
-            // one are children too, and stay.
-            if let Ok(kids) = self.children.get(bevy_entity) {
-                for kid in kids.iter().filter(|k| !self.gen_entities.contains(*k)) {
-                    self.commands.entity(kid).despawn();
-                }
-            }
-            // With the mesh goes what said it was one, so a save does not
-            // project the old file back.
-            self.commands.entity(bevy_entity).remove::<(
-                Mesh3d,
-                MeshMaterial3d<StandardMaterial>,
-                bevy::world_serialization::WorldAssetRoot,
-                super::registry::GltfSource,
-            )>();
-            if let Some(mesh) = mesh {
-                let path = super::plugin::resolve_mesh_asset_path(None, &mesh.path);
-                if path.exists() {
-                    let asset_path = path.to_string_lossy().trim_start_matches('/').to_string();
-                    let handle = self
-                        .asset_server
-                        .load::<bevy::world_serialization::WorldAsset>(format!(
-                            "{asset_path}#Scene0"
-                        ));
-                    let name = self
-                        .registry
-                        .get_name(bevy_entity)
-                        .unwrap_or("entity")
-                        .to_string();
-                    self.pending_gltf
-                        .fill(handle, &name, &mesh.path, bevy_entity);
-                } else {
-                    tracing::warn!(
-                        "Mesh asset '{}' not found; the entity stays empty",
-                        mesh.path
-                    );
-                }
-            }
+            let name = self
+                .registry
+                .get_name(bevy_entity)
+                .unwrap_or("entity")
+                .to_string();
+            super::plugin::swap_mesh_asset(
+                bevy_entity,
+                &name,
+                mesh.as_ref(),
+                self.gltf_sources.get(bevy_entity).ok(),
+                &mut self.commands,
+                &self.children,
+                &self.not_drawn,
+                &mut self.pending_gltf,
+                &self.asset_server,
+            );
         }
 
         // Modulations: the component is rebuilt from the new list the way a

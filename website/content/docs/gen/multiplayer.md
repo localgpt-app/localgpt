@@ -112,7 +112,7 @@ Nothing a guest sends runs on the host beyond the world's own ops:
 ## Current Limitations
 
 - Native joiners watch and chat but don't edit directly; browser guests edit with `--web-edit`.
-- glTF meshes show as placeholders for guests. Terrain, water, foliage, signs and NPCs aren't in the world format, so they aren't synced; `gen_save_world` saves terrain, water, foliage and signs without the parts that draw them and leaves NPCs out, and warns about each. Sky, HUD elements and labels are not synced, and a save does not keep them.
+- glTF meshes show as placeholders for guests. Terrain with heights, paths, foliage, raw meshes, an import whose material was edited, and water, flat terrain and blockout boxes with a side over 400 m are mesh files that their records name, and they sync as those references, but guests cannot fetch the files yet: a browser guest sees a wireframe box, another Gen sees nothing. `gen_save_world` keeps them whole, with their files. Signs and NPCs aren't in the world format, so they aren't synced; `gen_save_world` saves signs without the parts that draw them and leaves NPCs out, and warns about each. Water and flat terrain up to 400 m a side are the format's planes, so they sync and save whole. Sky, HUD elements and labels are not synced, and a save does not keep them.
 - Guests sync the whole document, which is fine at room scale; a room holds 16 guests.
 - Host and joiners must speak the same protocol version; a session announces its own on the LAN, and browsing skips sessions on another.
 - A guest's own agent building through the room, rather than through the host's window, is a follow-up the protocol is shaped for.

@@ -111,7 +111,6 @@ pub type SaveMarks = (
     (
         Has<Mesh3d>,
         Has<crate::terrain::Terrain>,
-        Has<crate::terrain::Water>,
         Has<crate::terrain::Path>,
         Has<crate::interaction::TeleportAction>,
         Has<crate::terrain::Foliage>,
@@ -131,18 +130,19 @@ pub type SaveMarks = (
 /// save's answer, or none when it comes back whole. An entity drawn by a
 /// mesh warns when it is saved with neither a shape nor a mesh asset, unless
 /// it is a node of a glTF scene saved by its source (`in_gltf`), which
-/// comes back with that scene. Foliage, a sign and the force and gravity
-/// areas are drawn by parts that are not a mesh on the entity, so their
-/// markers warn whatever is saved.
+/// comes back with that scene. A foliage patch is drawn by its mesh file's
+/// nodes, so it warns only when saved without a mesh asset. A sign and the
+/// force and gravity areas are drawn by parts that are not a mesh on the
+/// entity, so their markers warn whatever is saved.
 pub fn loads_empty(
     name: &str,
-    marks: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
+    marks: (bool, bool, bool, bool, bool, bool, bool, bool),
     saved: &wt::WorldEntity,
     in_gltf: bool,
 ) -> Option<String> {
-    let (mesh, terrain, water, path, teleporter, foliage, sign, force, gravity) = marks;
+    let (mesh, terrain, path, teleporter, foliage, sign, force, gravity) = marks;
     let drawn_bare = mesh && saved.shape.is_none() && saved.mesh_asset.is_none() && !in_gltf;
-    let missing = if foliage {
+    let missing = if foliage && saved.mesh_asset.is_none() {
         "its foliage instances"
     } else if sign {
         "its text and background"
@@ -154,8 +154,6 @@ pub fn loads_empty(
         return None;
     } else if terrain {
         "its terrain mesh, material and heights"
-    } else if water {
-        "its water surface, material and waves"
     } else if path {
         "its path mesh and material"
     } else if teleporter {
@@ -186,7 +184,53 @@ pub fn left_out(name: &str, marks: (bool, bool, bool, bool)) -> String {
     format!("'{name}' will not be in the saved world: it is {what}, which the save does not keep")
 }
 
-/// Whether an ancestor of `entity` is a glTF scene saved by its source.
+/// Add the mesh file path of every reference an edit names, op by op
+/// through batches: a spawned entity's, a patch's, and a creation's parts.
+fn op_mesh_paths(op: &wt::EditOp, out: &mut std::collections::BTreeSet<String>) {
+    match op {
+        wt::EditOp::SpawnEntity { entity } => {
+            out.extend(entity.mesh_asset.iter().map(|m| m.path.clone()));
+        }
+        wt::EditOp::ModifyEntity { patch, .. } => {
+            if let Some(Some(mesh)) = &patch.mesh_asset {
+                out.insert(mesh.path.clone());
+            }
+        }
+        wt::EditOp::ModifyWorld { patch } => out.extend(
+            patch
+                .creations
+                .iter()
+                .flatten()
+                .flat_map(|c| &c.parts)
+                .filter_map(|p| p.mesh_asset.as_ref().map(|m| m.path.clone())),
+        ),
+        wt::EditOp::Batch { ops } => ops.iter().for_each(|o| op_mesh_paths(o, out)),
+        _ => {}
+    }
+}
+
+/// Copy the hash-named mesh file `name` into the world's `assets/`, from
+/// wherever this session finds it, unless a copy with its digest is
+/// already there.
+fn carry_mesh_file(
+    name: &str,
+    assets_dir: &Path,
+    pending_gltf: &super::plugin::PendingGltfLoads,
+) -> Result<(), String> {
+    let digest = super::mesh_file::digest_of(name).ok_or("its name is not a digest")?;
+    let to = assets_dir.join(name);
+    let from = pending_gltf.resolve(None, name);
+    if !from.is_file() && !to.is_file() {
+        return Err("no folder this session knows holds it".into());
+    }
+    let from = if from.is_file() { from } else { to.clone() };
+    pending_gltf.used(&from);
+    super::mesh_file::copy_verified(&from, &to, digest).map_err(|e| e.to_string())
+}
+
+/// Whether an ancestor of `entity` is a glTF scene saved by its source. A
+/// mesh file named by its digest (one Gen wrote) holds no entity of the
+/// world: what is parented under it is saved as its own record.
 fn in_saved_gltf(
     entity: Entity,
     parents: &Query<&ChildOf>,
@@ -195,7 +239,10 @@ fn in_saved_gltf(
     let mut at = entity;
     while let Ok(child_of) = parents.get(at) {
         at = child_of.parent();
-        if gltf_sources.get(at).is_ok() {
+        if gltf_sources
+            .get(at)
+            .is_ok_and(|g| !super::mesh_file::is_hash_named(&g.path))
+        {
             return true;
         }
     }
@@ -203,7 +250,7 @@ fn in_saved_gltf(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn handle_save_world(
+pub(crate) fn handle_save_world(
     cmd: SaveWorldCmd,
     workspace: &GenWorkspace,
     registry: &NameRegistry,
@@ -233,6 +280,7 @@ pub fn handle_save_world(
     authored: &Query<&super::extras::Authored>,
     creations: &super::extras::CreationLibrary,
     save_marks: &Query<SaveMarks>,
+    pending_gltf: &super::plugin::PendingGltfLoads,
 ) -> GenResponse {
     // Resolve output directory
     let skill_dir = if let Some(ref path) = cmd.path {
@@ -255,10 +303,13 @@ pub fn handle_save_world(
         };
     }
 
-    // Collect all external mesh paths and build path mapping
+    // Collect all external mesh paths and build path mapping. A hash-named
+    // mesh file keeps its name: it is carried into `assets/` below.
     let mut asset_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (_, entity) in registry.all_names() {
-        if let Ok(gltf_src) = gltf_sources.get(entity) {
+        if let Ok(gltf_src) = gltf_sources.get(entity)
+            && !super::mesh_file::is_hash_named(&gltf_src.path)
+        {
             asset_paths.insert(gltf_src.path.clone());
         }
     }
@@ -332,6 +383,8 @@ pub fn handle_save_world(
     > = std::collections::HashMap::new();
     // Entities saved without the parts that draw them, for the answer.
     let mut loads_empty_warnings: Vec<String> = Vec::new();
+    // Mesh files the save could not carry, for the answer.
+    let mut warnings_carry: Vec<String> = Vec::new();
 
     for (name, bevy_entity) in registry.all_names() {
         // Skip infrastructure entities (camera, default scene objects)
@@ -394,7 +447,7 @@ pub fn handle_save_world(
 
         // Mesh asset (imported glTF source path; localized below)
         if let Ok(gltf_src) = gltf_sources.get(bevy_entity) {
-            we.mesh_asset = Some(wt::MeshAssetRef::new(gltf_src.path.clone()));
+            we.mesh_asset = Some(gltf_src.mesh_asset());
         }
 
         // Material
@@ -568,6 +621,31 @@ pub fn handle_save_world(
             mesh.sha256 = None;
         }
     }
+    // Every hash-named mesh file the world or its history names, carried
+    // into `assets/` under its own name, so history at any revision finds
+    // the bytes it used.
+    {
+        let mut carried = std::collections::BTreeSet::new();
+        for we in world_entities
+            .iter()
+            .chain(instance_parts.values().flatten().map(|(_, we)| we))
+            .chain(library.creations.iter().flat_map(|c| c.parts.iter()))
+        {
+            if let Some(mesh) = &we.mesh_asset {
+                carried.insert(mesh.path.clone());
+            }
+        }
+        for edit in &edit_history.edits {
+            op_mesh_paths(&edit.op, &mut carried);
+            op_mesh_paths(&edit.inverse, &mut carried);
+        }
+        carried.retain(|p| super::mesh_file::is_hash_named(p));
+        for name in carried {
+            if let Err(e) = carry_mesh_file(&name, &assets_dir, pending_gltf) {
+                warnings_carry.push(format!("mesh file '{name}' is not in the saved world: {e}"));
+            }
+        }
+    }
     let mut digests: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
     let mut hash = |mesh: &mut wt::MeshAssetRef| {
@@ -578,6 +656,9 @@ pub fn handle_save_world(
                     Some(&skill_dir),
                     &mesh.path,
                 ))
+                // A hash-named file the save could not carry still says
+                // which bytes it names.
+                .or_else(|| super::mesh_file::digest_of(&mesh.path).map(str::to_string))
             })
             .clone();
     };
@@ -698,6 +779,7 @@ pub fn handle_save_world(
         .collect();
     loads_empty_warnings.sort();
     warnings.extend(loads_empty_warnings);
+    warnings.extend(warnings_carry);
     for issue in &validation_issues {
         match issue.severity {
             wt::Severity::Warning => tracing::warn!("Save validation: {}", issue.message),
