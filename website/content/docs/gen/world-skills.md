@@ -166,7 +166,9 @@ names, under the same name); each entity names its file as its mesh asset, so
 undo, redo and a save keep what it draws. A foliage patch is one file whose
 instances are its nodes, and the trees a region is populated with share one
 file. A terrain's resolution is 1 to 512 cells per side (at most 513
-vertices).
+vertices). A file in the store that nothing has used for 30 days (placed,
+loaded or saved into a world) is removed when Gen starts, never while it runs
+and never from a world's `assets/`: save a world to keep its files.
 
 After a load, an undo or a redo, a terrain, a path and a foliage patch draw
 from their files, but not yet what was made beside the mesh when they were
