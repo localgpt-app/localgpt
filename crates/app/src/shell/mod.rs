@@ -26,6 +26,7 @@ mod terminals;
 mod theme;
 mod tiles;
 mod timeline;
+mod whats_new;
 pub mod world;
 
 pub use drive::LOCALGPT_APP_SHELL_DRIVE;
@@ -261,6 +262,9 @@ struct Shell {
     history: history::History,
     /// Every key, opened from the bar or with `?`.
     keymap: keys::KeyMap,
+    /// The short list of what each release changed, opened from the bar
+    /// and the key map's foot.
+    news: whats_new::WhatsNew,
     /// Where the panels are: the page's columns, until a hand moves them.
     layout: tiles::Layout,
     state: State,
@@ -309,6 +313,7 @@ impl Shell {
             document: document::Document::new(),
             history: history::History::default(),
             keymap: keys::KeyMap::default(),
+            news: whats_new::WhatsNew::default(),
             layout,
             state: State::default(),
             started: Instant::now(),
@@ -389,6 +394,7 @@ impl eframe::App for Shell {
                 &self.end,
                 &mut self.layout,
                 &mut self.keymap,
+                &mut self.news,
             )
         });
         let now = keys::Now::new(holder, &self.state);
@@ -427,7 +433,10 @@ impl eframe::App for Shell {
         if let Some(track) = self.scene.take_reveal() {
             self.timeline.reveal(track);
         }
-        self.keymap.ui(&ctx);
+        if self.keymap.ui(&ctx) && !self.news.open {
+            self.news.toggle();
+        }
+        self.news.ui(&ctx);
         // The world moves on its own: show its newest frame.
         ctx.request_repaint_after(Duration::from_millis(16));
     }

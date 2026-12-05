@@ -108,6 +108,8 @@ Under it, **Join a session** takes an address, or finds the sessions on this net
 
 **Keys** in the bar, or **?** wherever nothing is being typed, opens this list in the app, and a quiet line under the panels shows the few keys that apply to what has the keys now. ⌘ is Command.
 
+**What's new**, beside **Keys** in the top bar (and at the foot of the key list), shows a few lines per release on what changed for a person using the app, newest first; it is opened only when asked.
+
 | Where | Key | What it does |
 |-------|-----|--------------|
 | Anywhere | **?** | Open or close this list of keys (Esc closes it too); not while a field, the document or a terminal has the keys |
