@@ -160,11 +160,13 @@ about each such entity, naming it and what it will load without:
 A raw mesh (`gen_spawn_mesh`), terrain that is not flat, a path, a foliage
 patch and the blockout tools' terrain that is not flat, paths and populated
 trees are written when placed as mesh files, binary glTF named by the SHA-256
-of their bytes, kept in the workspace's `cache/assets/`; each entity names its
-file as its mesh asset, so undo, redo and a save keep what it draws. A foliage
-patch is one file whose instances are its nodes, and the trees a region is
-populated with share one file. A terrain's resolution is 1 to 512 cells
-per side (at most 513 vertices).
+of their bytes, kept in the workspace's `cache/assets/` until a save copies
+them into the world's `assets/` (every file the world or its undo history
+names, under the same name); each entity names its file as its mesh asset, so
+undo, redo and a save keep what it draws. A foliage patch is one file whose
+instances are its nodes, and the trees a region is populated with share one
+file. A terrain's resolution is 1 to 512 cells per side (at most 513
+vertices).
 
 After a load, an undo or a redo, a terrain, a path and a foliage patch draw
 from their files, but not yet what was made beside the mesh when they were
