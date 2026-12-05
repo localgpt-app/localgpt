@@ -26,6 +26,7 @@ use localgpt_gen::gen3d::canvas_edit::{Named, Patched, PersonIntent, PersonPrevi
 use localgpt_gen::gen3d::live::PendingReview;
 use localgpt_gen::gen3d::registry::NameRegistry;
 use localgpt_gen::inspector::{InspectorSelection, PendingFocusEntity};
+use localgpt_world_agent::inventory;
 use localgpt_world_types as wt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,6 +71,11 @@ pub struct SceneView {
     pub proposal: Option<ProposalLines>,
     /// The timeline's track for each of an entity's modulations, in order.
     pub tracks: BTreeMap<u64, Vec<String>>,
+    /// What is in the world, grouped by what the package says each thing
+    /// is, for the outliner's grouped view. The shell's alone: the page
+    /// reads the entities.
+    #[serde(skip)]
+    pub inventory: Vec<inventory::Group>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -130,6 +136,7 @@ pub fn view_of(
                 )
             })
             .collect(),
+        inventory: inventory::inventory(&world.entities, &world.creations),
     }
 }
 

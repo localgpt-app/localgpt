@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
+use localgpt_world_agent::inventory::{Group, Kind};
 use serde_json::{Value, json};
 
 use super::state::State;
@@ -222,6 +223,26 @@ fn kind_of(entity: &Value) -> (&'static str, String) {
     ("○", "group".into())
 }
 
+/// Whether a search finds a thing: in its name or in what it is.
+fn found(entity: &Value, needle: &str) -> bool {
+    let (_, kind) = kind_of(entity);
+    name_of(entity).to_lowercase().contains(needle) || kind.contains(needle)
+}
+
+/// What a group of the grouped view holds, for its tooltip.
+fn group_words(group: &Group) -> String {
+    match &group.kind {
+        Kind::Creation(_) => format!("Copies and parts of the creation {}", group.label),
+        Kind::Mesh(_) => "Things drawing this model file".into(),
+        Kind::Shape(shape) => format!("Things whose shape is a {shape}"),
+        Kind::Light => "Lights with nothing to draw".into(),
+        Kind::Audio => "Sounds with nothing to draw".into(),
+        Kind::Nothing => {
+            "Nothing to draw and nothing carried: what holds other things, cameras, markers".into()
+        }
+    }
+}
+
 /// How a number field shows and takes its value.
 #[derive(Clone, Copy)]
 struct Field {
@@ -284,6 +305,11 @@ struct OtherChange {
 
 pub struct Scene {
     search: String,
+    /// The outliner groups what is in the world rather than drawing its
+    /// tree; in memory only.
+    grouped: bool,
+    /// The groups opened in the grouped view.
+    open_groups: HashSet<Kind>,
     closed: HashSet<u64>,
     hidden: HashSet<u64>,
     held: Option<Held>,
@@ -307,6 +333,8 @@ impl Scene {
     pub fn new() -> Self {
         Self {
             search: String::new(),
+            grouped: false,
+            open_groups: HashSet::new(),
             closed: HashSet::new(),
             hidden: HashSet::new(),
             held: None,
@@ -383,6 +411,16 @@ impl Scene {
         }
         ui.horizontal(|ui| {
             ui.strong(format!("{} things", entities.len()));
+            if ui
+                .selectable_label(self.grouped, "Grouped")
+                .on_hover_text(
+                    "Group the things by what each is — a creation, a model file, a shape, or \
+                     what it carries — counted, with each group's size",
+                )
+                .clicked()
+            {
+                self.grouped = !self.grouped;
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("Find by name or kind")
@@ -406,14 +444,13 @@ impl Scene {
             .max_height(height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if needle.is_empty() {
+                if self.grouped {
+                    self.groups(ui, &view.inventory, &entities, &needle, state, end);
+                } else if needle.is_empty() {
                     self.rows(ui, &entities, &children, None, 0, state, end);
                 } else {
                     for (id, entity) in &entities {
-                        let (_, kind) = kind_of(entity);
-                        if name_of(entity).to_lowercase().contains(&needle)
-                            || kind.contains(&needle)
-                        {
+                        if found(entity, &needle) {
                             self.row(ui, *id, entity, 0, false, state, end);
                         }
                     }
@@ -428,6 +465,83 @@ impl Scene {
             .show(ui, |ui| {
                 self.inspector(ui, &entities, state, view.editable, end)
             });
+    }
+
+    /// The grouped view: a row for each group — its label, its count and
+    /// its size — that opens on its members, each a row as the tree's are.
+    /// A search keeps the members it finds (or every member of a group
+    /// whose label it finds) and opens their groups.
+    fn groups(
+        &mut self,
+        ui: &mut egui::Ui,
+        inventory: &[Group],
+        entities: &BTreeMap<u64, &Value>,
+        needle: &str,
+        state: &State,
+        end: &ShellEnd,
+    ) {
+        if inventory.is_empty() {
+            ui.weak("Nothing in this world.");
+            return;
+        }
+        for group in inventory {
+            let all = !needle.is_empty() && group.label.to_lowercase().contains(needle);
+            let shown: Vec<(u64, &Value)> = group
+                .members
+                .iter()
+                .filter_map(|m| Some((m.id, *entities.get(&m.id)?)))
+                .filter(|(_, entity)| needle.is_empty() || all || found(entity, needle))
+                .collect();
+            if shown.is_empty() {
+                continue;
+            }
+            let open = !needle.is_empty() || self.open_groups.contains(&group.kind);
+            ui.horizontal(|ui| {
+                let arrow = if open { "▾" } else { "▸" };
+                let response = ui
+                    .selectable_label(false, format!("{arrow} {}", group.label))
+                    .on_hover_text(group_words(group));
+                if response.clicked() && needle.is_empty() {
+                    if open {
+                        self.open_groups.remove(&group.kind);
+                    } else {
+                        self.open_groups.insert(group.kind.clone());
+                    }
+                }
+                let count = if shown.len() == group.count() {
+                    format!("× {}", group.count())
+                } else {
+                    format!("× {} of {}", shown.len(), group.count())
+                };
+                let count = ui.label(RichText::new(count).color(theme::MUTED));
+                if let Kind::Creation(_) = group.kind {
+                    let placed = group.instances();
+                    count.on_hover_text(format!(
+                        "{placed} placed, {} part{}",
+                        group.count() - placed,
+                        if group.count() - placed == 1 { "" } else { "s" }
+                    ));
+                }
+                if let Some(size) = group.size {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(size.to_string()).small().color(theme::MUTED))
+                            .on_hover_text(if matches!(group.kind, Kind::Creation(_)) {
+                                "The creation's own bounding box"
+                            } else if size.is_range() {
+                                "Each one's own size, before its scale or its parent's: the \
+                                 smallest to the largest"
+                            } else {
+                                "Each one's own size, before its scale or its parent's"
+                            });
+                    });
+                }
+            });
+            if open {
+                for (id, entity) in shown {
+                    self.row(ui, id, entity, 1, false, state, end);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1566,6 +1680,7 @@ mod tests {
                 ids: vec![7],
             }),
             tracks: BTreeMap::new(),
+            inventory: Vec::new(),
         };
         let panel = Panel {
             scene: Scene::new(),
@@ -1658,5 +1773,113 @@ mod tests {
         }
         harness.run_steps(2);
         let _ = harness.get_by_label("codex · 1 s");
+    }
+
+    #[test]
+    fn grouped_outliner_counts_sizes_opens_and_selects() {
+        use std::sync::mpsc::channel;
+
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use localgpt_world_types as wt;
+
+        use crate::scene::WorldLines;
+
+        struct Panel {
+            scene: Scene,
+            state: State,
+            end: ShellEnd,
+        }
+
+        let boxed = |id: u64, name: &str, x: f32| {
+            let mut e = wt::WorldEntity::new(id, name);
+            e.shape = Some(wt::Shape::Cuboid { x, y: 2.0, z: 0.5 });
+            e
+        };
+        let mut ball = wt::WorldEntity::new(3, "ball");
+        ball.shape = Some(wt::Shape::Sphere { radius: 0.5 });
+        let mut sun = wt::WorldEntity::new(4, "sun");
+        sun.light = Some(wt::LightDef::default());
+        let typed = [
+            boxed(1, "small box", 1.0),
+            boxed(2, "large box", 3.0),
+            ball,
+            sun,
+        ];
+        let view = SceneView {
+            entities: typed
+                .iter()
+                .map(|e| serde_json::to_value(e).unwrap())
+                .collect(),
+            editable: true,
+            world: WorldLines {
+                name: "yard".into(),
+                ..WorldLines::default()
+            },
+            inventory: localgpt_world_agent::inventory::inventory(&typed, &[]),
+            ..SceneView::default()
+        };
+        let (asks, asked) = channel();
+        let (_tell, events) = channel();
+        let panel = Panel {
+            scene: Scene::new(),
+            state: State {
+                scene: Some(Box::new(view)),
+                ..State::default()
+            },
+            end: ShellEnd { events, asks },
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(380.0, 640.0))
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, panel: &mut Panel| {
+                    panel.scene.ui(ui, &panel.state, &panel.end);
+                },
+                panel,
+            );
+        harness.run_steps(2);
+
+        // The flat list first, as it was.
+        let _ = harness.get_by_label("◆ small box");
+        assert!(harness.query_by_label("▸ cuboid").is_none());
+
+        // Grouped: a row for each group, closed, with its count and size.
+        harness.get_by_label("Grouped").click();
+        harness.run_steps(2);
+        let _ = harness.get_by_label("▸ cuboid");
+        let _ = harness.get_by_label("× 2");
+        let _ = harness.get_by_label("1–3 × 2 × 0.5 m");
+        let _ = harness.get_by_label("▸ sphere");
+        let _ = harness.get_by_label("1 × 1 × 1 m");
+        let _ = harness.get_by_label("▸ light");
+        assert!(harness.query_by_label("◆ small box").is_none());
+
+        // Opened, the group lists its members; a click on one selects it.
+        harness.get_by_label("▸ cuboid").click();
+        harness.run_steps(2);
+        let _ = harness.get_by_label("▾ cuboid");
+        let _ = harness.get_by_label("◆ large box");
+        harness.get_by_label("◆ small box").click();
+        harness.run_steps(2);
+        let sent: Vec<FromPage> = asked.try_iter().collect();
+        assert_eq!(sent, [FromPage::Select { ids: vec![1] }]);
+
+        // The search keeps the members it finds, and says how many of the
+        // group they are.
+        harness.state_mut().scene.search = "large".into();
+        harness.run_steps(2);
+        let _ = harness.get_by_label("◆ large box");
+        let _ = harness.get_by_label("× 1 of 2");
+        assert!(harness.query_by_label("◆ small box").is_none());
+        assert!(harness.query_by_label("▸ sphere").is_none());
+
+        // And back to the flat list, unchanged.
+        harness.state_mut().scene.search.clear();
+        harness.get_by_label("Grouped").click();
+        harness.run_steps(2);
+        let _ = harness.get_by_label("◆ small box");
+        let _ = harness.get_by_label("◆ ball");
+        assert!(harness.query_by_label("▾ cuboid").is_none());
     }
 }

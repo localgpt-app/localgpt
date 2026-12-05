@@ -9,6 +9,8 @@
 //!   in it is probably a mistake — arithmetic over the document, no renderer.
 //! - [`find`]: which entities a phrase like "the red chair on the left"
 //!   means, resolved by rule against a view.
+//! - [`inventory`]: what is in a world, grouped by what the package says
+//!   each thing is, counted, with each group's own size.
 //! - [`presentation`]: a world at a second — each entity's track, then its
 //!   behaviors — the one evaluator the timed lint and Gen's canvas share.
 //! - [`session`]: `.world` packages on disk and in their transport form.
@@ -30,6 +32,7 @@
 pub mod agent_env;
 pub mod find;
 pub mod headless;
+pub mod inventory;
 pub mod lint;
 pub mod live;
 #[cfg(feature = "mcp")]
