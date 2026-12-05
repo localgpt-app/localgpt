@@ -87,6 +87,8 @@ pub struct PendingScreenshots {
 #[allow(dead_code)]
 struct PendingScreenshot {
     frames_remaining: u32,
+    /// Frames waited, after its own, for mesh files still loading.
+    load_frames: u32,
     width: u32,
     height: u32,
     /// Optional explicit path; if None, saves to world skill's screenshots folder.
@@ -410,9 +412,35 @@ impl PendingGltfLoads {
         }
     }
 
+    /// Mark a file a load draws or a save copies as used now, when it is in
+    /// the store, so the startup sweep keeps it.
+    pub(crate) fn used(&self, path: &Path) {
+        if !self.store.as_deref().is_some_and(|s| path.starts_with(s)) {
+            return;
+        }
+        super::mesh_file::touch(path);
+        // The bytes are the same: a digest read before the touch holds.
+        if let Ok(meta) = std::fs::metadata(path)
+            && let Ok(mut digests) = self.digests.lock()
+            && let Some(d) = digests.get_mut(path)
+            && d.stamp.0 == meta.len()
+        {
+            d.stamp.1 = meta.modified().ok();
+        }
+    }
+
     /// Drop the loads queued to fill `target`: a newer file replaces them.
     fn cancel_fills(&mut self, target: Entity) {
         self.queue.retain(|l| l.target != Some(target));
+    }
+
+    /// Whether a queued file is still on its way: one that failed to load
+    /// will never arrive, and is not waited for.
+    fn loading(&self, asset_server: &AssetServer) -> bool {
+        self.queue.iter().any(|l| {
+            !asset_server.is_loaded_with_dependencies(&l.handle)
+                && !asset_server.load_state(&l.handle).is_failed()
+        })
     }
 
     /// A world loaded or saved this session: its `assets/` is searched for
@@ -503,9 +531,23 @@ pub(crate) fn mesh_store_dir(workspace: &Path) -> PathBuf {
     workspace.join("cache").join("assets")
 }
 
-/// Point the glTF loads at the workspace's store of mesh files.
+/// How long a mesh file stays in the workspace's store with nothing using
+/// it: a placement not saved within it is gone at the next start.
+const MESH_STORE_KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+/// Point the glTF loads at the workspace's store of mesh files, and sweep
+/// it of files nothing has used for 30 days: at startup only, never while
+/// Gen runs, and never in a world's own `assets/`.
 fn init_mesh_store(workspace: Res<GenWorkspace>, mut pending: ResMut<PendingGltfLoads>) {
-    pending.set_store(mesh_store_dir(&workspace.path));
+    let store = mesh_store_dir(&workspace.path);
+    let removed = super::mesh_file::sweep(&store, MESH_STORE_KEEP);
+    if removed > 0 {
+        tracing::info!(
+            "Removed {removed} mesh file(s) unused for 30 days from {}",
+            store.display()
+        );
+    }
+    pending.set_store(store);
 }
 
 /// Deferred world setup — applied after a world's glTF scene finishes spawning.
@@ -1015,6 +1057,7 @@ fn process_gen_commands(
             } => {
                 params.pending_screenshots.queue.push(PendingScreenshot {
                     frames_remaining: wait_frames,
+                    load_frames: 0,
                     width,
                     height,
                     path: None,
@@ -1515,6 +1558,7 @@ fn process_gen_commands(
             } => {
                 params.pending_screenshots.queue.push(PendingScreenshot {
                     frames_remaining: 3,
+                    load_frames: 0,
                     width,
                     height,
                     path: Some(PathBuf::from(path)),
@@ -5275,6 +5319,24 @@ fn process_gen_commands(
     params.pending_gltf.end_frame();
 }
 
+/// The most frames a screenshot waits for mesh files still loading.
+const SCREENSHOT_LOAD_WAIT_FRAMES: u32 = 120;
+
+/// Whether a screenshot is taken this frame: once its own frames are done
+/// and no mesh file is still loading, or it has waited the most it waits
+/// for one (an undo's respawn loads its file a few frames late).
+fn screenshot_ready(remaining: &mut u32, load_frames: &mut u32, loading: bool) -> bool {
+    if *remaining > 0 {
+        *remaining -= 1;
+        return false;
+    }
+    if loading && *load_frames < SCREENSHOT_LOAD_WAIT_FRAMES {
+        *load_frames += 1;
+        return false;
+    }
+    true
+}
+
 /// Process pending screenshots that need frame delays.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn process_pending_screenshots(
@@ -5289,17 +5351,22 @@ fn process_pending_screenshots(
     mut materials: ResMut<Assets<StandardMaterial>>,
     gen_entities: Query<(&GenEntity, &Transform), Without<Camera>>,
     offscreen: Res<super::offscreen::OffscreenRenderTarget>,
+    pending_gltf: Res<PendingGltfLoads>,
+    asset_server: Res<AssetServer>,
     children: Query<&Children>,
     not_drawn: Query<(), super::generated::NotDrawn>,
 ) {
     use bevy::render::view::screenshot::ScreenshotCaptured;
 
     let mut completed = Vec::new();
+    let loading = pending_gltf.loading(&asset_server);
 
     for (i, screenshot) in pending.queue.iter_mut().enumerate() {
-        if screenshot.frames_remaining > 0 {
-            screenshot.frames_remaining -= 1;
-        } else {
+        if screenshot_ready(
+            &mut screenshot.frames_remaining,
+            &mut screenshot.load_frames,
+            loading,
+        ) {
             completed.push(i);
         }
     }
@@ -7233,6 +7300,7 @@ pub(crate) fn swap_mesh_asset(
     commands.entity(entity).insert(GltfSource::of(mesh));
     let path = pending_gltf.resolve(None, &mesh.path);
     if path.exists() {
+        pending_gltf.used(&path);
         let asset_path = path.to_string_lossy().trim_start_matches('/').to_string();
         let handle = asset_server.load::<WorldAsset>(format!("{asset_path}#Scene0"));
         pending_gltf.fill(handle, name, &mesh.path, entity);
@@ -8346,6 +8414,7 @@ pub(crate) fn spawn_world_entities(
                 let node = super::generated::spawn_drawn(commands, placeholder, &drawn);
                 pending_gltf.drawn_nodes.insert(placeholder, node);
             } else if p.exists() {
+                pending_gltf.used(p);
                 let asset_path = p.to_string_lossy().trim_start_matches('/').to_string();
                 let handle = asset_server.load::<WorldAsset>(format!("{}#Scene0", asset_path));
                 pending_gltf.queue.push(PendingGltfLoad {
@@ -10103,7 +10172,15 @@ fn handle_export_html(workspace: &GenWorkspace, current_world: &CurrentWorld) ->
     };
 
     // Generate HTML with the shared web viewer (localgpt-world-export).
-    let html = localgpt_world_export::generate_html(&manifest);
+    // The page is `<world>/export/index.html`: the world's files are one
+    // folder up, and the viewer puts the base straight before a name.
+    let html = localgpt_world_export::html::generate_html_with(
+        &manifest,
+        &localgpt_world_export::ExportOptions {
+            asset_base: Some("../assets/".to_string()),
+            ..Default::default()
+        },
+    );
 
     // Write to export directory
     let export_dir = world_dir.join("export");
@@ -19135,5 +19212,115 @@ mod tests {
             "{mesh:?}"
         );
         frame_done(v);
+    }
+
+    // Small readers of mesh files, and the store's sweep.
+
+    /// A screenshot waits its frames, then while a mesh file is loading, for
+    /// at most 120 frames more.
+    #[test]
+    fn a_screenshot_waits_while_a_mesh_file_loads() {
+        let mut frames = 0;
+        let mut waited = 0;
+        // Its own frames first.
+        let mut remaining = 3;
+        while !screenshot_ready(&mut remaining, &mut waited, true) {
+            frames += 1;
+            assert!(frames < 1000, "never ready");
+        }
+        assert_eq!(frames, 3 + SCREENSHOT_LOAD_WAIT_FRAMES as usize);
+        // Nothing loading: ready once its frames are done.
+        let (mut remaining, mut waited) = (3, 0);
+        let mut frames = 0;
+        while !screenshot_ready(&mut remaining, &mut waited, false) {
+            frames += 1;
+        }
+        assert_eq!(frames, 3);
+    }
+
+    /// The HTML export reads mesh files from the world's `assets/`, one
+    /// folder up from the page.
+    #[test]
+    fn the_html_export_reads_assets_beside_its_folder() {
+        let (mut app, mut link) = lone_boat("html-assets");
+        step(&mut app, &mut link, place("terrain", 0.0));
+        let world = save_clear_load(&mut app, &mut link, "html_assets");
+        let r = step(&mut app, &mut link, GenCommand::ExportHtml);
+        let GenResponse::Exported { path } = r else {
+            panic!("{r:?}");
+        };
+        assert!(Path::new(&path).starts_with(world.join("export")), "{path}");
+        let html = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            html.contains("assetBase: \"../assets/\""),
+            "no ../assets/ base"
+        );
+    }
+
+    /// A store file a load draws, or a save copies into a world, is used:
+    /// a sweep at the next start keeps it, however old it was before.
+    #[test]
+    fn a_store_file_loaded_or_saved_is_kept_by_the_sweep() {
+        let month = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 24 * 3600);
+        let age = |file: &Path| {
+            std::fs::File::options()
+                .append(true)
+                .open(file)
+                .unwrap()
+                .set_modified(month)
+                .unwrap();
+        };
+        let (mut app, mut link) = lone_boat("store-touch");
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        // Loaded by a world that names it.
+        let (loaded, loaded_file) = stored_file(&app, b"a file a world loads");
+        age(&loaded_file);
+        let world = world_naming("touch", &loaded);
+        link.send(
+            &mut app,
+            GenCommand::LoadWorld {
+                path: world.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        // Copied into a world by a save.
+        let (name, _) = placed_terrain(&mut app, &mut link);
+        let (_, saved_file) = {
+            let mesh = record_named(&app, &name).mesh_asset.unwrap();
+            let path = mesh_store_dir(&workspace).join(&mesh.path);
+            (mesh, path)
+        };
+        age(&saved_file);
+        save_warnings(&mut app, &mut link, "store_touch");
+        drop(app);
+        let (mut next, _link) = command_app(&workspace);
+        next.update();
+        assert!(loaded_file.exists(), "the loaded file was swept");
+        assert!(saved_file.exists(), "the saved file was swept");
+    }
+
+    /// The store sweep at startup removes what nothing has used for 30
+    /// days, and keeps what was used since.
+    #[test]
+    fn the_store_is_swept_of_old_files_at_startup() {
+        use super::super::mesh_file;
+        let workspace =
+            std::env::temp_dir().join(format!("gen-store-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workspace);
+        let store = mesh_store_dir(&workspace);
+        std::fs::create_dir_all(&store).unwrap();
+        let old = mesh_file::store(b"old", &store).unwrap();
+        let new = mesh_file::store(b"new", &store).unwrap();
+        let month = std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 24 * 3600);
+        std::fs::File::options()
+            .append(true)
+            .open(store.join(&old.name))
+            .unwrap()
+            .set_modified(month)
+            .unwrap();
+        let (mut app, _link) = command_app(&workspace);
+        app.update();
+        assert!(!store.join(&old.name).exists(), "the old file stayed");
+        assert!(store.join(&new.name).exists(), "the new file went");
     }
 }
