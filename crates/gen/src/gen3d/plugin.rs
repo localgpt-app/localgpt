@@ -752,6 +752,7 @@ struct GenCommandParams<'w, 's> {
     modulated: Query<'w, 's, &'static localgpt_world_bevy::modulation::Modulated>,
     authored: Query<'w, 's, &'static super::extras::Authored>,
     creation_library: ResMut<'w, super::extras::CreationLibrary>,
+    save_marks: Query<'w, 's, super::world::SaveMarks>,
 }
 
 /// Build a `SnapshotQueries` from `GenCommandParams`. Used in many dispatch arms.
@@ -1773,6 +1774,7 @@ fn process_gen_commands(
                     params.soundtrack.def.as_ref(),
                     &params.authored,
                     &params.creation_library,
+                    &params.save_marks,
                 )
             }
             GenCommand::ExportWorld { format } => handle_export_world(
@@ -14164,5 +14166,231 @@ mod tests {
             "{left} meshes after the redo, want the boat's"
         );
         frame_done(v);
+    }
+
+    /// The warnings `gen_save_world` answers with for the scene as it is.
+    fn save_warnings(app: &mut App, link: &mut CommandLink, name: &str) -> Vec<String> {
+        let resp = link.send(
+            app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: name.into(),
+                description: None,
+                path: None,
+            }),
+        );
+        match resp {
+            GenResponse::WorldSaved { warnings, .. } => warnings,
+            other => panic!("save: {other:?}"),
+        }
+    }
+
+    /// A world with one of each placed kind and a raw mesh warns once for
+    /// each of them, naming it, when it is saved without what draws it.
+    #[test]
+    fn a_save_warns_once_for_each_entity_that_will_load_empty() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("save-warns");
+        let mut names = Vec::new();
+        for kind in PLACED_KINDS {
+            let r = step(&mut app, &mut link, place(kind, 10.0));
+            names.push(answer_name(&r).unwrap_or_else(|| panic!("{kind}: {r:?}")));
+        }
+        let hull: RawMeshCmd = serde_json::from_value(serde_json::json!({
+            "name": "hull",
+            "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "indices": [0, 1, 2],
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::SpawnMesh(hull));
+        names.push("hull".into());
+        let warnings = save_warnings(&mut app, &mut link, "save_warns");
+        for name in &names {
+            let n = warnings
+                .iter()
+                .filter(|w| w.contains(&format!("'{name}'")))
+                .count();
+            frame_chk!(v, n == 1, "'{name}' warned {n} times: {warnings:?}");
+        }
+        frame_chk!(
+            v,
+            warnings.len() == names.len(),
+            "{} warnings for {} entities: {warnings:?}",
+            warnings.len(),
+            names.len()
+        );
+        frame_chk!(
+            v,
+            !warnings.iter().any(|w| w.contains("'boat'")),
+            "the boat warned: {warnings:?}"
+        );
+        frame_done(v);
+    }
+
+    /// A world of primitives saves with no warning.
+    #[test]
+    fn a_save_of_primitives_warns_nothing() {
+        let (mut app, mut link) = lone_boat("save-primitives");
+        let spawn = serde_json::json!({
+            "name": "buoy", "shape": "Sphere", "position": [5.0, 0.0, 0.0],
+        });
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnPrimitive(serde_json::from_value(spawn).unwrap()),
+        );
+        let warnings = save_warnings(&mut app, &mut link, "save_primitives");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// The blockout tools' meshes (region volumes, hero slots, paths and
+    /// populated trees) are saved without what draws them, and the save
+    /// warns about each, as it does for every entity drawn by a mesh it
+    /// saves with neither a shape nor a mesh asset.
+    #[test]
+    fn a_save_warns_for_every_mesh_it_saves_without_its_geometry() {
+        let (mut app, mut link) = lone_boat("save-warns-blockout");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [
+                {"id": "a", "bounds": {"center": [10.0, 0.0], "size": [8.0, 8.0]},
+                 "hero_slots": [{"position": [10.0, 0.0, 0.0], "role": "landmark"}]},
+                {"id": "b", "bounds": {"center": [-10.0, 0.0], "size": [8.0, 8.0]}},
+            ],
+            "paths": [{"from": "a", "to": "b"}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: true,
+                generate_paths: true,
+            },
+        );
+        app.update();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::PopulateRegion {
+                region_id: "a".into(),
+                style_hint: None,
+                replace_existing: false,
+            },
+        );
+        let resp = link.send(
+            &mut app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: "save_warns_blockout".into(),
+                description: None,
+                path: None,
+            }),
+        );
+        let GenResponse::WorldSaved { path, warnings, .. } = resp else {
+            panic!("save: {resp:?}");
+        };
+        let text = std::fs::read_to_string(Path::new(&path).join("world.ron")).unwrap();
+        let saved: wt::WorldManifest = ron::from_str(&text).unwrap();
+        let world = app.world();
+        let registry = world.resource::<NameRegistry>();
+        let bare: Vec<&str> = saved
+            .entities
+            .iter()
+            .filter(|we| we.shape.is_none() && we.mesh_asset.is_none())
+            .filter(|we| {
+                registry
+                    .get_entity(we.name.as_str())
+                    .is_some_and(|e| world.get::<Mesh3d>(e).is_some())
+            })
+            .map(|we| we.name.as_str())
+            .collect();
+        assert!(bare.len() >= 6, "the blockout drew too little: {bare:?}");
+        for name in &bare {
+            let n = warnings
+                .iter()
+                .filter(|w| w.contains(&format!("'{name}'")))
+                .count();
+            assert_eq!(n, 1, "'{name}' warned {n} times: {warnings:?}");
+        }
+    }
+
+    /// An NPC, a spawn point and an imported glTF are left out of the save,
+    /// and the save says so for each; the defaults the scene starts with
+    /// are not warned about.
+    #[test]
+    fn a_save_warns_for_each_placed_entity_it_leaves_out() {
+        let (mut app, mut link) = lone_boat("save-warns-skipped");
+        step(&mut app, &mut link, frame_npc_cmd());
+        let spawn: crate::character::SpawnPointParams = serde_json::from_value(
+            serde_json::json!({"name": "start", "position": [3.0, 0.0, 0.0]}),
+        )
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::SetSpawnPoint(spawn));
+        // What a finished `gen_load_gltf` leaves: the scene, by its source,
+        // registered under its name without an id.
+        let world = app.world_mut();
+        let ship = world
+            .spawn((
+                Name::new("ship"),
+                Transform::default(),
+                GltfSource {
+                    path: "ship.glb".into(),
+                },
+            ))
+            .id();
+        world
+            .resource_mut::<NameRegistry>()
+            .insert("ship".into(), ship);
+        let warnings = save_warnings(&mut app, &mut link, "save_warns_skipped");
+        for name in ["guard", "start", "ship"] {
+            let n = warnings
+                .iter()
+                .filter(|w| w.contains(&format!("'{name}'")) && w.contains("saved world"))
+                .count();
+            assert_eq!(n, 1, "'{name}' warned {n} times: {warnings:?}");
+        }
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+    }
+
+    /// A node of a glTF scene that is saved by its source comes back with
+    /// that scene, so the save does not warn about it.
+    #[test]
+    fn a_save_does_not_warn_for_the_nodes_of_a_saved_gltf() {
+        let (mut app, mut link) = lone_boat("save-gltf-nodes");
+        let world = app.world_mut();
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(Cuboid::default());
+        let root_id = world.resource_mut::<NextEntityId>().alloc();
+        let node_id = world.resource_mut::<NextEntityId>().alloc();
+        let root = world
+            .spawn((
+                Name::new("harbour"),
+                Transform::default(),
+                GltfSource {
+                    path: "harbour.glb".into(),
+                },
+                GenEntity {
+                    entity_type: GenEntityType::Mesh,
+                    world_id: root_id,
+                },
+            ))
+            .id();
+        let node = world
+            .spawn((
+                Name::new("crane"),
+                Transform::default(),
+                Mesh3d(mesh),
+                GenEntity {
+                    entity_type: GenEntityType::Mesh,
+                    world_id: node_id,
+                },
+                ChildOf(root),
+            ))
+            .id();
+        let mut registry = world.resource_mut::<NameRegistry>();
+        registry.insert_with_id("harbour".into(), root, root_id);
+        registry.insert_with_id("crane".into(), node, node_id);
+        let warnings = save_warnings(&mut app, &mut link, "save_gltf_nodes");
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }
