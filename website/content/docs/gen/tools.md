@@ -27,8 +27,8 @@ Gen serves 88 tools over [MCP](/docs/gen/mcp-server), the same set over stdio, t
 
 | Tool | Description |
 |------|-------------|
-| `gen_modify_entity` | Modify entity transform, material, or visibility |
-| `gen_modify_batch` | Modify multiple entities in one call; all or nothing |
+| `gen_modify_entity` | Modify entity transform, material, or visibility (on a mesh file's entity, a colour recolours its nodes and other material fields write a new file) |
+| `gen_modify_batch` | Modify multiple entities in one call; all or nothing, but for a new mesh file that cannot be written, which fails its item alone |
 | `gen_delete_entity` | Remove an entity and its children |
 | `gen_delete_batch` | Delete multiple entities in one call; all or nothing |
 

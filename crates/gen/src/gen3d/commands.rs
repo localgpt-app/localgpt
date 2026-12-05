@@ -1136,6 +1136,12 @@ pub enum GenResponse {
     Modified {
         name: String,
     },
+    /// A material edit of an entity drawn by a mesh file, whose new file
+    /// keeps some of what was asked as something else: what, in words.
+    MeshModified {
+        name: String,
+        notes: Vec<String>,
+    },
     Deleted {
         name: String,
     },
@@ -1263,6 +1269,9 @@ pub enum GenResponse {
         role: String,
         action: String,
         affected: usize,
+        /// Each entity a recolour left as it was, with the reason its edit
+        /// was refused.
+        skipped: Vec<String>,
     },
 
     // Blockout edit response

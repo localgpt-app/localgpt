@@ -102,7 +102,7 @@ By area, for game-like world building:
 | `gen_populate_region` | Populate a region with entities using three-tier placement (hero/medium/decorative) |
 | `gen_set_tier` | Set an entity's placement tier (hero, medium, decorative) |
 | `gen_set_role` | Set an entity's semantic role (ground, structure, prop, vegetation, etc.) |
-| `gen_bulk_modify` | Modify multiple entities by role or tier (e.g., recolor all vegetation) |
+| `gen_bulk_modify` | Modify multiple entities by role or tier (e.g., recolor all vegetation; a recolour is one edit `gen_undo` takes back) |
 | `gen_modify_blockout` | Add, remove, resize, or move blockout regions with incremental regeneration (a region box over 400 m a side is a mesh file) |
 | `gen_evaluate_scene` | Take a screenshot with optional entity highlighting for the agent's own evaluation |
 | `gen_auto_refine` | Automatically evaluate and improve scene quality via screenshot loop |

@@ -431,7 +431,7 @@ impl Tool for GenBulkModifyTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_bulk_modify".to_string(),
-            description: "Apply a modification to all entities matching a semantic role. Actions: scale, recolor, remove, hide, show. Optionally filter by blockout region.".to_string(),
+            description: "Apply a modification to all entities matching a semantic role. Actions: scale, recolor, remove, hide, show. Optionally filter by blockout region. A recolour is the colour edit gen_modify_entity makes on each entity (an override on a mesh file's nodes), all of it one edit gen_undo takes back, and the answer names each entity whose edit was refused.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -484,10 +484,17 @@ impl Tool for GenBulkModifyTool {
                 role,
                 action,
                 affected,
-            } => Ok(format!(
-                "Bulk {} on role '{}': {} entities affected",
-                action, role, affected
-            )),
+                skipped,
+            } => {
+                let mut answer = format!(
+                    "Bulk {} on role '{}': {} entities affected",
+                    action, role, affected
+                );
+                if !skipped.is_empty() {
+                    answer.push_str(&format!("; left as they were: {}", skipped.join("; ")));
+                }
+                Ok(answer)
+            }
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Bulk modify complete".to_string()),
         }
