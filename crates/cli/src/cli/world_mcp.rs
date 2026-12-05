@@ -417,7 +417,18 @@ impl Tool for ShotsTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "world_shots".to_string(),
-            description: "Dialogue shots worked out from where two people stand, so the side                  of the line, the mirror and the lens distances are arithmetic, not guesses.                  `coverage`: five cameras on two subjects — a 24 mm master (WS), an                  over-the-shoulder on each (OTS, 50 mm), a single on each (MCU, 50 mm) — named                  with the five letters after the scene's highest in use. `reverse`: one shot                  mirrored across the line onto its partner, on the same side. A subject with a                  child `<name>.head` is aimed at by its head. Every camera stands on one side of                  the line: `side`'s, else the scene's first shot on either figure's. Returns the                  batch of ordinary SpawnEntity ops (`message`, `ops`) for world_submit; with                  `submit`, commits it and returns the receipt. A refusal is one line naming                  what to change."
+            description: "Dialogue shots worked out from where two people stand, so the side \
+                 of the line, the mirror and the lens distances are arithmetic, not guesses. \
+                 `coverage`: five cameras on two subjects — a 24 mm master (WS), an \
+                 over-the-shoulder on each (OTS, 50 mm), a single on each (MCU, 50 mm) — named \
+                 with the five letters after the scene's highest in use. `reverse`: one shot \
+                 mirrored across the line onto its partner, on the same side and as high above \
+                 the partner as the shot is above its subject. A subject with a child \
+                 `<name>.head` is aimed at by its head. Every camera stands on one side of the \
+                 line: `side`'s, else the scene's first shot on either figure's, else the right \
+                 of `a` looking at `b`. Returns the batch of ordinary SpawnEntity ops \
+                 (`message`, `ops`) for world_submit; with `submit`, commits it and returns the \
+                 receipt. A refusal is one line naming what to change."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -702,6 +713,13 @@ mod tests {
             assert!(
                 schema.description.len() > 40,
                 "{} needs a description an agent can act on",
+                tool.name()
+            );
+            // A line continued without its backslash keeps the next line's
+            // indent, and an agent reads the run of spaces.
+            assert!(
+                !schema.description.contains("  "),
+                "{}'s description has a run of spaces",
                 tool.name()
             );
             assert!(schema.parameters.get("type").is_some());

@@ -288,11 +288,14 @@ pub enum ShotsCommand {
     /// after its highest order. A subject with a child `<name>.head` is aimed
     /// at by its head. The cameras stand on the side of the line that
     /// `--side`'s camera stands on, else the scene's first shot on either
-    /// figure, else the left of A looking at B.
+    /// figure, else the right of A looking at B.
+    #[command(
+        override_usage = "localgpt world shots coverage [DIR] <A> <B> --scene <SCENE> --in <SECONDS> --out <SECONDS> [OPTIONS]"
+    )]
     Coverage {
         /// The world folder (optional), then the two subjects: names, or ids
         /// as `#5`
-        #[arg(required = true, num_args = 2..=3, value_name = "[DIR] A B")]
+        #[arg(required = true, num_args = 2..=3, value_name = "SUBJECT")]
         subjects: Vec<String>,
         /// The scene the shots are of, and named after: letters and digits
         #[arg(long)]
@@ -318,11 +321,13 @@ pub enum ShotsCommand {
     ///
     /// The shot must aim at an entity, carry a shot, and have neither a
     /// parent nor a track. A camera of the scene already standing there on
-    /// the partner is refused, by name.
+    /// the partner is refused, by name. It stands as high above the partner
+    /// as the shot stands above its subject.
+    #[command(override_usage = "localgpt world shots reverse [DIR] <CAMERA> [OPTIONS]")]
     Reverse {
         /// The world folder (optional), then the shot camera: its name, or its
         /// id as `#5`
-        #[arg(required = true, num_args = 1..=2, value_name = "[DIR] CAMERA")]
+        #[arg(required = true, num_args = 1..=2, value_name = "CAMERA")]
         camera: Vec<String>,
         /// Whom the reverse looks at; else the one subject of another figure
         /// the scene's other shots aim at
@@ -345,8 +350,14 @@ pub struct ShotsCommit {
     submit: bool,
     /// Print the batch with the subjects, the side and the line; with
     /// --submit, the receipt as JSON
-    #[command(flatten)]
-    out: Out,
+    #[arg(long)]
+    json: bool,
+}
+
+impl ShotsCommit {
+    fn out(&self) -> Out {
+        Out { json: self.json }
+    }
 }
 
 /// What `undo` and `redo` take back.
@@ -471,7 +482,7 @@ async fn say(command: WorldCommands) -> Result<Said> {
                 Err(reason) => return Ok(Said::failed(vec![reason])),
             };
             if !commit.submit {
-                let printed = if commit.out.json {
+                let printed = if commit.json {
                     proposal.to_json()
                 } else {
                     proposal.batch()
@@ -482,8 +493,9 @@ async fn say(command: WorldCommands) -> Result<Said> {
                 .ok()
                 .filter(|author| !author.is_empty())
                 .unwrap_or_else(|| "cli".to_string());
+            let out = commit.out();
             let batch = envelope(proposal.batch(), &author, None, commit.at, None)?;
-            submitted(&dir, batch, author, commit.out).await?
+            submitted(&dir, batch, author, out).await?
         }
         C::Undo {
             dir,
@@ -3028,7 +3040,7 @@ mod tests {
                 commit: ShotsCommit {
                     at: None,
                     submit,
-                    out: Out { json },
+                    json,
                 },
             },
         }
@@ -3042,7 +3054,7 @@ mod tests {
                 commit: ShotsCommit {
                     at: None,
                     submit,
-                    out: Out::default(),
+                    json: false,
                 },
             },
         }
@@ -3156,7 +3168,7 @@ mod tests {
                 commit: ShotsCommit {
                     at: Some(at.into()),
                     submit,
-                    out: Out::default(),
+                    json: false,
                 },
             },
         };
