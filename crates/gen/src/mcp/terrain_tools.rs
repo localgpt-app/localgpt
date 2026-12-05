@@ -176,7 +176,8 @@ impl Tool for GenAddWaterTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_add_water".to_string(),
-            description: "Create a transparent animated water plane at a specified height."
+            description: "Create a transparent water plane at a specified height. Its waves are \
+                two bob behaviors on the plane, so undo, redo and a saved world keep them."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -215,7 +216,7 @@ impl Tool for GenAddWaterTool {
                     "position": {
                         "type": "array",
                         "items": { "type": "number" },
-                        "description": "Center position [x, y, z]"
+                        "description": "Center position [x, y, z]; the plane is at `height`, so y is not used"
                     }
                 },
                 "required": []

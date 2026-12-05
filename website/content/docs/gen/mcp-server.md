@@ -68,7 +68,7 @@ By area, for game-like world building:
 | Tool | Description |
 |------|-------------|
 | `gen_add_terrain` | Generate procedural terrain from Perlin/Simplex noise |
-| `gen_add_water` | Create a transparent animated water plane |
+| `gen_add_water` | Create a transparent water plane whose waves are two bob behaviors |
 | `gen_add_path` | Create walkable paths between waypoints |
 | `gen_add_foliage` | Scatter vegetation (trees, bushes, grass, flowers, rocks) |
 | `gen_set_sky` | Configure sky, sun direction, ambient light, and fog |
