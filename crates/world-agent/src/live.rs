@@ -2744,13 +2744,16 @@ Do not work out the line, the side or a lens distance by hand:
   on each (`OTS`, 50 mm) and a single on each (`MCU`, 50 mm), named with
   the five letters after the scene's highest in use (`4A`…`4E`), every one on
   one side of the line between the two. A subject with a child
-  `<name>.head` is aimed at by its head. The side is `--side <camera>`'s,
-  else the scene's first shot on either figure's; `--time-s` reads the
-  subjects at that second instead of `--in`.
+  `<name>.head` is aimed at by its head; name entities of this document,
+  not a placed copy's parts. The side is `--side <camera>`'s, else the
+  scene's first shot on either figure's, else the right of the first
+  subject looking at the second; `--time-s` reads the subjects at that
+  second instead of `--in`.
 - `localgpt world shots reverse 4D` — that shot mirrored across the line
   onto its partner (`--partner`, else the one the scene's other shots aim
-  at), on the same side, named with the scene's next letter. Refused, by
-  name, when a camera of the scene already stands there on the partner.
+  at), on the same side and as high above the partner as it stands above
+  its subject, named with the scene's next letter. Refused, by name, when a
+  camera of the scene already stands there on the partner.
 
 Both print a batch of ordinary `SpawnEntity` ops (`{"message", "ops"}`),
 which `localgpt world submit -` takes; read it first, or add `--submit` to
