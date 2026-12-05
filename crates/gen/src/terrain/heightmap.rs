@@ -95,6 +95,22 @@ impl Default for TerrainParams {
         }
     }
 }
+impl TerrainParams {
+    /// These parameters with their seed drawn once, if none was given, so
+    /// the mesh and the `Terrain` that records it use the same one.
+    pub fn with_seed(self) -> Self {
+        Self {
+            seed: Some(self.seed.unwrap_or_else(rand::random::<u32>)),
+            ..self
+        }
+    }
+
+    /// The seed, once [`with_seed`](Self::with_seed) resolved it.
+    pub fn resolved_seed(&self) -> u32 {
+        self.seed.unwrap_or_default()
+    }
+}
+
 /// Marker component for terrain entities.
 #[derive(Component, Reflect)]
 #[reflect(Component)]
@@ -145,7 +161,9 @@ impl Terrain {
 #[reflect(Component)]
 pub struct TerrainFollower;
 
-/// Generate terrain mesh from noise parameters.
+/// Generate terrain mesh from noise parameters, centred on the origin: the
+/// terrain's transform places it at `params.position`. A caller that keeps
+/// the seed resolves it first ([`TerrainParams::with_seed`]).
 pub fn generate_terrain_mesh(params: &TerrainParams) -> Mesh {
     let resolution = params.resolution;
     let size = params.size;
@@ -170,11 +188,8 @@ pub fn generate_terrain_mesh(params: &TerrainParams) -> Mesh {
             let z_pos = z as f32 * step.y - half_size.y;
             let height = heights[(z * (resolution + 1) + x) as usize];
 
-            positions.push([
-                x_pos + params.position.x,
-                height + params.position.y,
-                z_pos + params.position.z,
-            ]);
+            // Local to the terrain's transform, which holds its position.
+            positions.push([x_pos, height, z_pos]);
             uvs.push([x as f32 / resolution as f32, z as f32 / resolution as f32]);
             // Normal will be computed after we have all positions
             normals.push([0.0, 1.0, 0.0]);
@@ -453,6 +468,20 @@ mod tests {
         };
         let mesh = generate_terrain_mesh(&params);
         assert_eq!(mesh.count_vertices(), 25);
+        // The position is the transform's, not the vertices'.
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .unwrap();
+        assert_eq!(positions[0], [-50.0, 0.0, -50.0]);
+        assert_eq!(positions[24], [50.0, 0.0, 50.0]);
+    }
+
+    #[test]
+    fn a_seed_is_drawn_once() {
+        let params = TerrainParams::default().with_seed();
+        assert!(params.seed.is_some());
+        assert_eq!(params.clone().with_seed().seed, params.seed);
     }
 
     #[test]

@@ -2434,6 +2434,7 @@ fn process_gen_commands(
 
             // Tier 12: Terrain & Landscape (P3)
             GenCommand::AddTerrain(p) => {
+                let p = p.with_seed();
                 let (wid, name) =
                     placed_id("Terrain", &params.registry, &mut params.next_entity_id);
                 let mesh = params.meshes.add(crate::terrain::generate_terrain_mesh(&p));
@@ -2468,7 +2469,7 @@ fn process_gen_commands(
                             noise_type: p.noise_type,
                             noise_frequency: p.noise_frequency,
                             noise_octaves: p.noise_octaves,
-                            seed: p.seed.unwrap_or_else(rand::random::<u32>),
+                            seed: p.resolved_seed(),
                         },
                     ))
                     .id();
@@ -2614,12 +2615,13 @@ fn process_gen_commands(
                         Visibility::default(),
                     ))
                     .id();
-                // Spawn each foliage instance as child
+                // Spawn each foliage instance as child, at its point less
+                // the centre the group stands at.
                 for pt in &points {
                     commands.spawn((
                         Mesh3d(foliage_mesh.clone()),
                         MeshMaterial3d(foliage_material.clone()),
-                        Transform::from_translation(*pt),
+                        Transform::from_translation(*pt - p.area.center),
                         Visibility::default(),
                         ChildOf(parent_entity),
                     ));
@@ -3174,7 +3176,7 @@ fn process_gen_commands(
                         _ => crate::terrain::TerrainMaterial::Grass,
                     };
 
-                    let mut tp = terrain_params;
+                    let mut tp = terrain_params.with_seed();
                     tp.material = material;
 
                     let mesh = params
@@ -3214,7 +3216,7 @@ fn process_gen_commands(
                                 noise_type: tp.noise_type,
                                 noise_frequency: tp.noise_frequency,
                                 noise_octaves: tp.noise_octaves,
-                                seed: tp.seed.unwrap_or(0),
+                                seed: tp.resolved_seed(),
                             },
                             crate::worldgen::BlockoutGenerated {
                                 region_id: "_terrain".to_string(),
@@ -14392,5 +14394,116 @@ mod tests {
         registry.insert_with_id("crane".into(), node, node_id);
         let warnings = save_warnings(&mut app, &mut link, "save_gltf_nodes");
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    // Placed geometry is local to the transform that places it.
+
+    /// The positions of the mesh drawn on `e`.
+    fn mesh_positions(app: &App, e: Entity) -> Vec<Vec3> {
+        let world = app.world();
+        let handle = &world.get::<Mesh3d>(e).expect("a mesh").0;
+        let mesh = world
+            .resource::<Assets<Mesh>>()
+            .get(handle)
+            .expect("its asset");
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("positions")
+            .iter()
+            .map(|p| Vec3::from_array(*p))
+            .collect()
+    }
+
+    /// A terrain placed away from the origin keeps its offset in its
+    /// transform alone: its vertices are centred on the origin in X and Z.
+    #[test]
+    fn a_terrain_is_placed_once_at_its_position() {
+        let (mut app, mut link) = lone_boat("terrain-local");
+        let terrain = GenCommand::AddTerrain(
+            serde_json::from_value(serde_json::json!({
+                "size": [8.0, 6.0], "resolution": 4, "seed": 3,
+                "position": [10.0, 2.0, -5.0],
+            }))
+            .unwrap(),
+        );
+        let name = answer_name(&step(&mut app, &mut link, terrain)).unwrap();
+        let e = live_named(&app, &name).unwrap();
+        let at = app.world().get::<Transform>(e).unwrap().translation;
+        assert_eq!(at, Vec3::new(10.0, 2.0, -5.0));
+        let ps = mesh_positions(&app, e);
+        let (lo, hi) = ps.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| {
+            (lo.min(*p), hi.max(*p))
+        });
+        assert_eq!(
+            (lo.x, hi.x, lo.z, hi.z),
+            (-4.0, 4.0, -3.0, 3.0),
+            "{lo} {hi}"
+        );
+        assert!(lo.y >= 0.0 && hi.y <= 20.0, "heights {lo} {hi}");
+    }
+
+    /// Each instance of a foliage patch sits at its point less the
+    /// patch's centre, where the patch itself is placed.
+    #[test]
+    fn foliage_instances_are_placed_once_at_their_points() {
+        let (mut app, mut link) = lone_boat("foliage-local");
+        let params: crate::terrain::FoliageParams = serde_json::from_value(serde_json::json!({
+            "foliage_type": "rock", "area": {"center": [10.0, 1.0, 0.0], "radius": 12.0},
+            "density": 0.5, "seed": 7,
+        }))
+        .unwrap();
+        let r = step(&mut app, &mut link, GenCommand::AddFoliage(params.clone()));
+        let name = answer_name(&r).unwrap();
+        let e = live_named(&app, &name).unwrap();
+        let center = app.world().get::<Transform>(e).unwrap().translation;
+        assert_eq!(center, Vec3::new(10.0, 1.0, 0.0));
+        let want: Vec<Vec3> = crate::terrain::generate_foliage_points(&params)
+            .into_iter()
+            .map(|p| p - center)
+            .collect();
+        let world = app.world_mut();
+        let mut got: Vec<Vec3> = world
+            .query::<(&ChildOf, &Transform, &Mesh3d)>()
+            .iter(world)
+            .filter(|(c, ..)| c.parent() == e)
+            .map(|(_, t, _)| t.translation)
+            .collect();
+        got.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.z.total_cmp(&b.z)));
+        let mut want = want;
+        want.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.z.total_cmp(&b.z)));
+        assert!(want.len() > 1, "{want:?}");
+        assert_eq!(got, want);
+    }
+
+    /// An unseeded terrain records the seed its mesh was drawn with.
+    #[test]
+    fn an_unseeded_terrain_records_the_seed_it_was_drawn_with() {
+        let (mut app, mut link) = lone_boat("terrain-seed");
+        let params: crate::terrain::TerrainParams = serde_json::from_value(serde_json::json!({
+            "size": [8.0, 8.0], "resolution": 4,
+        }))
+        .unwrap();
+        let name = answer_name(&step(
+            &mut app,
+            &mut link,
+            GenCommand::AddTerrain(params.clone()),
+        ))
+        .unwrap();
+        let e = live_named(&app, &name).unwrap();
+        let seed = app.world().get::<crate::terrain::Terrain>(e).unwrap().seed;
+        let again = crate::terrain::generate_terrain_mesh(&crate::terrain::TerrainParams {
+            seed: Some(seed),
+            ..params
+        });
+        let want: Vec<[f32; 3]> = again
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .unwrap()
+            .to_vec();
+        let got: Vec<[f32; 3]> = mesh_positions(&app, e)
+            .iter()
+            .map(|p| p.to_array())
+            .collect();
+        assert_eq!(got, want);
     }
 }
