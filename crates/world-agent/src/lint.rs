@@ -800,7 +800,7 @@ fn holds(solid: &Placed<'_>, p: V3) -> bool {
 /// The figure a name belongs to: `MAYA.head` and `MAYA.face` are parts of
 /// `MAYA`, and an instance's parts are `<instance>/<part>`. Two entities of
 /// one figure do not hide each other, and are one subject.
-fn figure(name: &str) -> &str {
+pub(crate) fn figure(name: &str) -> &str {
     name.split(['.', '/']).next().unwrap_or(name)
 }
 

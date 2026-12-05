@@ -35,7 +35,7 @@ use clap::{Args, Subcommand};
 use localgpt_world_agent::agent_env::{AUTHOR_ENV, WORLD_DIR_ENV};
 use localgpt_world_agent::headless::{self, Command as WorldCommand, HeadlessError};
 use localgpt_world_agent::live::{self, LiveWorld};
-use localgpt_world_agent::{find, lint};
+use localgpt_world_agent::{find, lint, shots};
 use localgpt_world_editor::{Editor, History};
 use serde_json::{Value, json};
 
@@ -253,6 +253,17 @@ pub enum WorldCommands {
         #[command(flatten)]
         out: Out,
     },
+    /// Dialogue shots worked out from where two people stand: coverage, or
+    /// a reverse
+    ///
+    /// Prints a proposed batch of ordinary SpawnEntity ops, ready for
+    /// `localgpt world submit DIR -`; `--submit` commits it the way `submit`
+    /// does. Every camera stands on one side of the line between the two.
+    /// Arithmetic over the document: nothing is rendered.
+    Shots {
+        #[command(subcommand)]
+        kind: ShotsCommand,
+    },
     /// Serve the open world's tools to any MCP agent (stdio)
     Mcp {
         /// The world folder; else $LOCALGPT_WORLD_DIR, else the one you're in
@@ -265,6 +276,88 @@ pub enum WorldCommands {
         /// A branch or revision to walk instead of the current one
         rev: Option<String>,
     },
+}
+
+/// What `localgpt world shots` works out.
+#[derive(Subcommand)]
+pub enum ShotsCommand {
+    /// Five shots of two people talking: a 24 mm master, an over-the-shoulder
+    /// on each, a single on each
+    ///
+    /// Named with the five letters after the scene's highest in use, ordered
+    /// after its highest order. A subject with a child `<name>.head` is aimed
+    /// at by its head. The cameras stand on the side of the line that
+    /// `--side`'s camera stands on, else the scene's first shot on either
+    /// figure, else the right of A looking at B.
+    #[command(
+        override_usage = "localgpt world shots coverage [DIR] <A> <B> --scene <SCENE> --in <SECONDS> --out <SECONDS> [OPTIONS]"
+    )]
+    Coverage {
+        /// The world folder (optional), then the two subjects: names, or ids
+        /// as `#5`
+        #[arg(required = true, num_args = 2..=3, value_name = "SUBJECT")]
+        subjects: Vec<String>,
+        /// The scene the shots are of, and named after: letters and digits
+        #[arg(long)]
+        scene: String,
+        /// When the shots start, in seconds
+        #[arg(long = "in", value_name = "SECONDS", allow_hyphen_values = true)]
+        in_s: f64,
+        /// When they end, in seconds
+        #[arg(long = "out", value_name = "SECONDS", allow_hyphen_values = true)]
+        out_s: f64,
+        /// Stand on this camera's side of the line
+        #[arg(long, value_name = "CAMERA")]
+        side: Option<String>,
+        /// Read where the subjects stand at this second (zero or more), not at
+        /// --in
+        #[arg(long, value_name = "SECONDS", allow_hyphen_values = true)]
+        time_s: Option<f64>,
+        #[command(flatten)]
+        commit: ShotsCommit,
+    },
+    /// The reverse of a shot: its camera mirrored across the line, on the
+    /// partner, on the same side
+    ///
+    /// The shot must aim at an entity, carry a shot, and have neither a
+    /// parent nor a track. A camera of the scene already standing there on
+    /// the partner is refused, by name. It stands as high above the partner
+    /// as the shot stands above its subject.
+    #[command(override_usage = "localgpt world shots reverse [DIR] <CAMERA> [OPTIONS]")]
+    Reverse {
+        /// The world folder (optional), then the shot camera: its name, or its
+        /// id as `#5`
+        #[arg(required = true, num_args = 1..=2, value_name = "CAMERA")]
+        camera: Vec<String>,
+        /// Whom the reverse looks at; else the one subject of another figure
+        /// the scene's other shots aim at
+        #[arg(long, value_name = "ENTITY")]
+        partner: Option<String>,
+        #[command(flatten)]
+        commit: ShotsCommit,
+    },
+}
+
+/// Where the shot helpers read, and whether they commit.
+#[derive(Args)]
+pub struct ShotsCommit {
+    /// The entry to read, and with --submit to commit at: an id, `head` (the
+    /// default), `current` or `base`
+    #[arg(long, value_name = "ENTRY")]
+    at: Option<String>,
+    /// Commit the batch, as `submit` does, and print the receipt
+    #[arg(long)]
+    submit: bool,
+    /// Print the batch with the subjects, the side and the line; with
+    /// --submit, the receipt as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+impl ShotsCommit {
+    fn out(&self) -> Out {
+        Out { json: self.json }
+    }
 }
 
 /// What `undo` and `redo` take back.
@@ -378,21 +471,31 @@ async fn say(command: WorldCommands) -> Result<Said> {
             let dir = world_dir(dir)?;
             let batch = read_batch(batch.as_deref().unwrap_or("-"))?;
             let batch = envelope(batch, &author, message, at, expected_revision)?;
-            match Api::holding(&dir) {
-                Some(api) => answered(api.post("/ops", batch).await?, out, receipt_lines),
-                None => committed(
-                    headless::run(
-                        &dir,
-                        WorldCommand::Submit {
-                            batch,
-                            author,
-                            message: None,
-                            at: None,
-                        },
-                    ),
-                    out,
-                )?,
+            submitted(&dir, batch, author, out).await?
+        }
+        C::Shots { kind } => {
+            let (dir, ask, commit) = shots_asked(kind);
+            let dir = world_dir(dir)?;
+            let proposal = match proposed(&dir, &ask, commit.at.as_deref()).await? {
+                Ok(proposal) => proposal,
+                // One line, exit 1: the reason, for whatever asked to fix.
+                Err(reason) => return Ok(Said::failed(vec![reason])),
+            };
+            if !commit.submit {
+                let printed = if commit.json {
+                    proposal.to_json()
+                } else {
+                    proposal.batch()
+                };
+                return Ok(Said::out(vec![printed.to_string()]));
             }
+            let author = std::env::var(AUTHOR_ENV)
+                .ok()
+                .filter(|author| !author.is_empty())
+                .unwrap_or_else(|| "cli".to_string());
+            let out = commit.out();
+            let batch = envelope(proposal.batch(), &author, None, commit.at, None)?;
+            submitted(&dir, batch, author, out).await?
         }
         C::Undo {
             dir,
@@ -745,6 +848,85 @@ async fn take_back_said(dir: &Path, take_back: TakeBack, redo: bool, out: Out) -
             committed(headless::run(dir, command), out)
         }
     }
+}
+
+/// A batch in the API's envelope, committed by whoever holds the world: the
+/// open app, else here. What `submit` and `shots --submit` share.
+async fn submitted(dir: &Path, batch: Value, author: String, out: Out) -> Result<Said> {
+    Ok(match Api::holding(dir) {
+        Some(api) => answered(api.post("/ops", batch).await?, out, receipt_lines),
+        None => committed(
+            headless::run(
+                dir,
+                WorldCommand::Submit {
+                    batch,
+                    author,
+                    message: None,
+                    at: None,
+                },
+            ),
+            out,
+        )?,
+    })
+}
+
+/// The world folder, the ask and how to commit it, off `shots`'s command
+/// line: the folder is there when one more word is than the ask takes.
+fn shots_asked(kind: ShotsCommand) -> (Option<PathBuf>, shots::Ask, ShotsCommit) {
+    let split = |mut words: Vec<String>, takes: usize| {
+        let dir = (words.len() > takes).then(|| PathBuf::from(words.remove(0)));
+        (dir, words)
+    };
+    match kind {
+        ShotsCommand::Coverage {
+            subjects,
+            scene,
+            in_s,
+            out_s,
+            side,
+            time_s,
+            commit,
+        } => {
+            let (dir, mut subjects) = split(subjects, 2);
+            let b = subjects.pop().unwrap_or_default();
+            let a = subjects.pop().unwrap_or_default();
+            let ask = shots::Ask::Coverage(shots::Coverage {
+                a,
+                b,
+                scene,
+                in_s,
+                out_s,
+                side,
+                time_s,
+            });
+            (dir, ask, commit)
+        }
+        ShotsCommand::Reverse {
+            camera,
+            partner,
+            commit,
+        } => {
+            let (dir, mut camera) = split(camera, 1);
+            let ask = shots::Ask::Reverse(shots::Reverse {
+                camera: camera.pop().unwrap_or_default(),
+                partner,
+            });
+            (dir, ask, commit)
+        }
+    }
+}
+
+/// What the shot helpers propose for the world at an entry (the head when
+/// `None`): the open app's document when one holds it, else the package's.
+/// The outer error is the world not read; the inner one the helpers'
+/// refusal, one line. The command's and the shim's, so both say the same.
+pub(crate) async fn proposed(
+    dir: &Path,
+    ask: &shots::Ask,
+    at: Option<&str>,
+) -> Result<Result<shots::Proposal, String>> {
+    let world = world_read(dir, at).await?;
+    Ok(shots::propose_json(&world, ask))
 }
 
 /// The open app's answer: its lines when it did it, its reasons when not.
@@ -1714,8 +1896,10 @@ mod tests {
         // that this CLI lacks would send an agent after nothing.
         let cli = WorldCommands::augment_subcommands(clap::Command::new("world"));
         let commands: Vec<&str> = cli.get_subcommands().map(|c| c.get_name()).collect();
+        // A command's own subcommands' flags too: `shots coverage --scene`.
         let mut flags: Vec<String> = cli
             .get_subcommands()
+            .flat_map(|c| std::iter::once(c).chain(c.get_subcommands()))
             .flat_map(|c| c.get_arguments())
             .filter_map(|a| a.get_long().map(|long| format!("--{long}")))
             .collect();
@@ -2835,5 +3019,217 @@ mod tests {
             "{refused}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn shots_coverage(
+        dir: &Path,
+        a: &str,
+        b: &str,
+        scene: &str,
+        submit: bool,
+        json: bool,
+    ) -> WorldCommands {
+        WorldCommands::Shots {
+            kind: ShotsCommand::Coverage {
+                subjects: vec![dir.display().to_string(), a.into(), b.into()],
+                scene: scene.into(),
+                in_s: 0.0,
+                out_s: 6.0,
+                side: None,
+                time_s: None,
+                commit: ShotsCommit {
+                    at: None,
+                    submit,
+                    json,
+                },
+            },
+        }
+    }
+
+    fn shots_reverse(dir: &Path, camera: &str, submit: bool) -> WorldCommands {
+        WorldCommands::Shots {
+            kind: ShotsCommand::Reverse {
+                camera: vec![dir.display().to_string(), camera.into()],
+                partner: None,
+                commit: ShotsCommit {
+                    at: None,
+                    submit,
+                    json: false,
+                },
+            },
+        }
+    }
+
+    /// With no app open, `shots` prints a batch `submit` takes, prints the
+    /// same bytes again, refuses in one line, and with `--submit` commits
+    /// through the headless authority.
+    #[tokio::test]
+    async fn shots_print_a_batch_and_commit_it_on_submit() {
+        let dir = package("shots");
+        submit_batch(&dir, SHOTS_STAGE).await;
+        let first = say(shots_coverage(&dir, "MAYA", "KAI", "4", false, false))
+            .await
+            .unwrap();
+        assert!(!first.failed, "{first:?}");
+        assert_eq!(first.out.len(), 1);
+        let batch: Value = serde_json::from_str(&first.out[0]).unwrap();
+        assert_eq!(batch["ops"].as_array().map(Vec::len), Some(5));
+        assert!(
+            batch["message"]
+                .as_str()
+                .unwrap()
+                .contains("MAYA.head (from MAYA)")
+        );
+        let again = say(shots_coverage(&dir, "MAYA", "KAI", "4", false, false))
+            .await
+            .unwrap();
+        assert_eq!(again.out, first.out, "byte-identical");
+
+        let json = say(shots_coverage(&dir, "MAYA", "KAI", "4", false, true))
+            .await
+            .unwrap();
+        let said: Value = serde_json::from_str(&json.out[0]).unwrap();
+        assert_eq!(said["batch"], batch);
+        assert_eq!(said["side"], 1);
+        assert_eq!(said["subjects"], json!(["MAYA.head", "KAI.head"]));
+
+        // Nothing was written by printing.
+        assert_eq!(revision(&dir), 1);
+        let refused = say(shots_coverage(&dir, "MAYA.head", "MAYA", "4", false, false))
+            .await
+            .unwrap();
+        assert!(refused.failed && refused.out.is_empty(), "{refused:?}");
+        assert_eq!(refused.err.len(), 1, "{refused:?}");
+        let refused = say(shots_coverage(&dir, "MAYA", "KAI", "4 x", false, false))
+            .await
+            .unwrap();
+        assert!(
+            refused.failed && refused.err[0].contains("[0-9A-Za-z]+"),
+            "{refused:?}"
+        );
+
+        let committed = say(shots_coverage(&dir, "MAYA", "KAI", "4", true, false))
+            .await
+            .unwrap();
+        assert!(!committed.failed, "{committed:?}");
+        assert_eq!(revision(&dir), 2);
+        let refused = say(shots_reverse(&dir, "4D", false)).await.unwrap();
+        assert!(
+            refused.failed && refused.err[0].contains("4E"),
+            "{refused:?}"
+        );
+        assert_eq!(revision(&dir), 2);
+
+        submit_batch(&dir, r#"[{"DeleteEntity": {"id": "4E"}}]"#).await;
+        let reverse = say(shots_reverse(&dir, "4D", true)).await.unwrap();
+        assert!(!reverse.failed, "{reverse:?}");
+        assert_eq!(revision(&dir), 4);
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(live::MANIFEST)).unwrap())
+                .unwrap();
+        let made = manifest["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "4E")
+            .unwrap();
+        assert_eq!(
+            made["ext-cinematography"]["shot"]["description"],
+            "Reverse of 4D"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// With `--submit` and `--at`, the batch is read at that entry and
+    /// committed there, as `submit --at` does: a branch, the head left where
+    /// it was.
+    #[tokio::test]
+    async fn shots_submitted_at_an_entry_commit_there_as_submit_does() {
+        let dir = package("shots-at");
+        submit_batch(&dir, SHOTS_STAGE).await;
+        let staged = offline_log(&dir).unwrap()["entries"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Main moves on: KAI walks off, so the head's coverage would differ.
+        submit_batch(
+            &dir,
+            r#"[{"ModifyEntity": {"id": "KAI", "patch": {"transform": {"position": [3.0, 0, 0]}}}}]"#,
+        )
+        .await;
+        let at = |at: &str, submit: bool| WorldCommands::Shots {
+            kind: ShotsCommand::Coverage {
+                subjects: vec![dir.display().to_string(), "MAYA".into(), "KAI".into()],
+                scene: "4".into(),
+                in_s: 0.0,
+                out_s: 6.0,
+                side: None,
+                time_s: None,
+                commit: ShotsCommit {
+                    at: Some(at.into()),
+                    submit,
+                    json: false,
+                },
+            },
+        };
+        let printed = say(at(&staged, false)).await.unwrap();
+        let batch: Value = serde_json::from_str(&printed.out[0]).unwrap();
+        // Read at the staged entry: KAI at 0.7, the master at [0, 1.6, 2.7].
+        assert_eq!(
+            batch["ops"][0]["SpawnEntity"]["entity"]["transform"]["position"],
+            json!([0.0, 1.6, 2.7])
+        );
+        let committed = say(at(&staged, true)).await.unwrap();
+        assert!(!committed.failed, "{committed:?}");
+        let live = LiveWorld::open(&dir).unwrap();
+        // Three entries: the stage, KAI's walk on main, the coverage beside it.
+        assert_eq!(live.entries().len(), 3, "{committed:?}");
+        // The head is main's tip, which has no 4A: the coverage is a branch.
+        assert!(
+            !live
+                .head_manifest()
+                .entities
+                .iter()
+                .any(|e| e.name.as_str() == "4A")
+        );
+        let branch = live.entries().last().unwrap();
+        assert_eq!(
+            live::message_of(branch).map(|m| m.contains("coverage")),
+            Some(true)
+        );
+        drop(live);
+
+        // An entry the history does not have is no world to read.
+        let unknown = say(at("sha256:0000", true)).await;
+        assert!(unknown.is_err(), "{unknown:?}");
+        assert_eq!(LiveWorld::open(&dir).unwrap().entries().len(), 3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    const SHOTS_STAGE: &str = r#"[
+      {"SpawnEntity": {"entity": {"name": "ground", "shape": {"Plane": {"x": 20.0, "z": 20.0}}}}},
+      {"SpawnEntity": {"entity": {"name": "MAYA", "transform": {"position": [-0.7, 0, 0]}}}},
+      {"SpawnEntity": {"entity": {"name": "MAYA.head", "parent": "MAYA", "transform": {"position": [0, 1.6, 0]}, "shape": {"Sphere": {"radius": 0.12}}}}},
+      {"SpawnEntity": {"entity": {"name": "KAI", "transform": {"position": [0.7, 0, 0]}}}},
+      {"SpawnEntity": {"entity": {"name": "KAI.head", "parent": "KAI", "transform": {"position": [0, 1.6, 0]}, "shape": {"Sphere": {"radius": 0.12}}}}}
+    ]"#;
+
+    async fn submit_batch(dir: &Path, batch: &str) {
+        let said = say(WorldCommands::Submit {
+            dir: Some(dir.to_path_buf()),
+            batch: Some(batch.to_string()),
+            author: "test".into(),
+            message: None,
+            at: None,
+            expected_revision: None,
+            out: Out::default(),
+        })
+        .await
+        .unwrap();
+        assert!(!said.failed, "{said:?}");
+    }
+
+    fn revision(dir: &Path) -> u64 {
+        LiveWorld::open(dir).unwrap().revision()
     }
 }

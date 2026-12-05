@@ -44,13 +44,16 @@ localgpt world get [<dir>] <entity>…          # entities by name or id, as JSO
 localgpt world verify [<dir>]                 # the fold of the log still equals the head; placed entities' meshes and textures match their hashes
 localgpt world lint [<dir>] [--at <entry>] [--time-s <seconds>] [--strict]   # what each camera sees, in numbers, and what is probably a mistake
 localgpt world find [<dir>] <phrase…> [--camera <entity>]   # which entities "the red chair on the left" means
+localgpt world shots coverage [<dir>] <a> <b> --scene <s> --in <s> --out <s>   # five dialogue shots of two people, as a batch
+    [--side <camera>] [--time-s <seconds>] [--at <entry>] [--submit] [--json]
+localgpt world shots reverse [<dir>] <camera> [--partner <entity>] [--at <entry>] [--submit] [--json]   # a shot mirrored across the line
 localgpt world link [<dir>] [--at <entry>]    # the world as a link that opens in a browser, nothing uploaded
 localgpt world screenshot [<dir>] [--time-s <seconds>] [--camera <entity>]   # a PNG of the open app's view, or of a moment through a camera
 localgpt world selection [<dir>]              # what the person has selected in the open app
 localgpt world goto [<dir>] <entry>           # show an entry in the open app's window; nothing is written
 localgpt world proposals [<dir>]              # with review on, the batches waiting for the person
 localgpt world history [<dir>] [<rev>]        # the git history, when the world is in git
-localgpt world mcp [<dir>]                    # serve the open canvas's tools over stdio (submit, undo, log, tips, goto, verify, lint, find, link, screenshot, selection)
+localgpt world mcp [<dir>]                    # serve the open canvas's tools over stdio (submit, undo, log, tips, goto, verify, lint, find, shots, link, screenshot, selection)
 ```
 
 The folder is the first argument when it's given; else `$LOCALGPT_WORLD_DIR`, which the desktop app sets in its terminals; else the folder you're in, or the nearest one above it that is a world. A batch is JSON: `[op, …]` or `{"ops": [op, …]}`, inline, a file, or stdin, with the op kinds `SpawnEntity`, `ModifyEntity`, `DeleteEntity`, `SetEnvironment`, `SetCamera`, `ModifyWorld` (the world's scene-wide fields: its song, tours, environment) and `Batch`. Names bind wherever the format marks a reference and commit as ids; a refusal names the op and the reason, on stderr with exit status 1. The folder's `AGENTS.md` describes the same rules for an agent.
@@ -123,6 +126,25 @@ not understood: behind — settle it yourself (`localgpt world show` has every e
 ```
 
 Left and right are the person's while the app has the world open; with it closed, the world's opening view; `--camera 1A` reads them through a shot instead, named as for [`screenshot`](#screenshot), and the last line says which shot it was and its id. When a phrase could mean several it asks which, and a phrase it only half understands — a relation like "behind", a pointer like "this", a word it has no rule for where the noun should be — picks nothing and says which word. Both exit 1: a guess would be an edit to the wrong thing. `selection` is what the person clicked; this is what they said.
+
+### `world shots`: coverage and reverses {#shots}
+
+Where two people talk, the cameras' places follow from where they stand: the line between them, which side of it the shots stay on, how far a lens has to be to frame them. `shots` does that arithmetic and prints the result as a proposed batch of ordinary `SpawnEntity` ops, ready for `localgpt world submit <dir> -`; `--submit` commits it through the same authority, the way `submit` does, and prints the receipt. There is no op of its own, and nothing is rendered.
+
+```bash
+$ localgpt world shots coverage scene.world MAYA KAI --scene 4 --in 0 --out 6
+{"message":"coverage of scene 4, 4A to 4E: subjects MAYA.head (from MAYA), KAI.head (from KAI)","ops":[…]}
+$ localgpt world shots reverse scene.world 4D
+4E already stands there, aiming at KAI.head: it is 4D's reverse
+```
+
+- **Subjects.** Two, by name or `#id`, each an entity of the document (a placed copy's part is refused: name the copy). One with a child named `<name>.head` is aimed at by its head; the message says so, and the descriptions name the subjects as given. Two parts of one figure, or two people under 0.2 m apart on the ground, are refused. They are read where they stand at `--in` (or `--time-s`), their tracks and behaviors run.
+- **Coverage** is five cameras, named with the five letters after the scene's highest in use (`4A`…`4E`) and ordered after its highest `order`: a 24 mm master (`WS`), far enough back that each subject is half-way from the frame's centre to its edge, at their mean height, aimed at the middle and focused there; an over-the-shoulder on each (`OTS`, 50 mm), 0.8 m behind the partner and 0.6 m to the side; a single on each (`MCU`, 50 mm), the frame 0.6 m tall at the subject, 30° off the eyeline. The four aim and focus on their subject by entity. All five share `--in` and `--out`.
+- **The side.** Every camera stands on one side of the line between the two: `--side <camera>`'s, else the scene's first shot on either figure's, else the right of A looking at B (the world is +Y up and right-handed: with B along +X from A, the cameras stand toward +Z). A deciding camera on the line is refused, asking for `--side`.
+- **The reverse** mirrors a shot's camera across the line onto the partner, as high above the partner as it stood above its subject (and its aim point likewise): `--partner`, else the one other figure the scene's other shots aim at (a root and its head are one), by its head when it has one. It takes the scene's next letter and order, and its description is `Reverse of <shot>`. A camera that is not a shot, aims at no entity, or has a parent or a track is refused, and so is one whose reverse already stands there (the refusal names it).
+- **Numbers.** Positions, aim points and the master's focus are rounded once, to 1 mm, so a reverse lands within 1 mm on each axis of the shot a coverage would have made for the partner, whatever the subjects' heights; a camera that near it, on the partner, is the duplicate it refuses. The scene is letters and digits; a name already used by any entity is refused, never skipped.
+
+The document is the open app's when one holds the world (the head, or `--at`), else the package's. `--json` prints `{"batch", "subjects", "side", "line"}`; a refusal is one line on stderr with exit status 1. With `--submit` and `--at`, the batch is committed at that entry, as `submit --at` does. Over MCP the tool is `world_shots`.
 
 ### `world link`: a world in a link {#link}
 
