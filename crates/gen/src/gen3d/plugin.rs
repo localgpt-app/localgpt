@@ -19323,4 +19323,161 @@ mod tests {
         assert!(!store.join(&old.name).exists(), "the old file stayed");
         assert!(store.join(&new.name).exists(), "the new file went");
     }
+
+    // A mesh file through Bevy's own glTF loader.
+
+    /// The mesh and material Bevy's glTF loader makes of the file `name` in
+    /// `dir`, as a world load draws it: the loader alone, with the PBR
+    /// crate's own conversion of a glTF material, since no renderer runs
+    /// here.
+    fn loaded_by_bevy(dir: &Path, name: &str) -> (Mesh, StandardMaterial) {
+        use bevy::gltf::{Gltf, GltfMaterial, GltfMesh};
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin {
+                file_path: dir.to_string_lossy().into_owned(),
+                ..default()
+            },
+            bevy::image::ImagePlugin::default(),
+            bevy::mesh::MeshPlugin,
+            bevy::world_serialization::WorldSerializationPlugin,
+            bevy::gltf::GltfPlugin::default(),
+        ))
+        .init_asset::<bevy::animation::AnimationClip>();
+        app.finish();
+        app.cleanup();
+        let handle: Handle<Gltf> = app.world().resource::<AssetServer>().load(name.to_string());
+        for _ in 0..2000 {
+            app.update();
+            let server = app.world().resource::<AssetServer>();
+            if server.is_loaded_with_dependencies(&handle) {
+                break;
+            }
+            if let bevy::asset::LoadState::Failed(e) = server.load_state(&handle) {
+                panic!("'{name}' did not load: {e}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let world = app.world();
+        let gltf = world
+            .resource::<Assets<Gltf>>()
+            .get(&handle)
+            .expect("loaded");
+        let material = world
+            .resource::<Assets<GltfMaterial>>()
+            .get(&gltf.materials[0])
+            .expect("its material");
+        let mesh = world
+            .resource::<Assets<GltfMesh>>()
+            .get(&gltf.meshes[0])
+            .expect("its mesh");
+        let mesh = world
+            .resource::<Assets<Mesh>>()
+            .get(&mesh.primitives[0].mesh)
+            .expect("its primitive")
+            .clone();
+        (
+            mesh,
+            bevy::pbr::gltf::standard_material_from_gltf_material(material),
+        )
+    }
+
+    /// What `name`'s child `mesh` draws now, from memory.
+    fn drawn_now(app: &App, name: &str) -> (Mesh, StandardMaterial) {
+        let e = live_named(app, name).unwrap();
+        let node = drawn_under(app, e)[0];
+        let world = app.world();
+        let mesh = world
+            .resource::<Assets<Mesh>>()
+            .get(&world.get::<Mesh3d>(node).unwrap().0)
+            .unwrap()
+            .clone();
+        let material = world
+            .resource::<Assets<StandardMaterial>>()
+            .get(
+                &world
+                    .get::<MeshMaterial3d<StandardMaterial>>(node)
+                    .unwrap()
+                    .0,
+            )
+            .unwrap()
+            .clone();
+        (mesh, material)
+    }
+
+    /// A terrain and a raw mesh with a full material, placed by Gen, load
+    /// through Bevy's glTF loader as the same mesh and the same material
+    /// Gen drew them with at placement: what a respawn draws is what was
+    /// drawn first, in linear colour.
+    #[test]
+    fn a_mesh_file_loads_through_bevys_gltf_loader_as_gen_drew_it() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("draw-gltf");
+        let terrain = answer_name(&step(&mut app, &mut link, place("terrain", 0.0))).unwrap();
+        let raw: RawMeshCmd = serde_json::from_value(serde_json::json!({
+            "name": "lantern",
+            "vertices": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "indices": [0, 1, 2, 0, 2, 3],
+            "normals": [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+            "uvs": [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            "color": [0.9, 0.6, 0.2, 0.5], "metallic": 0.3, "roughness": 0.4,
+            "emissive": [2.0, 1.0, 0.5, 1.0], "alpha_mode": "blend",
+            "double_sided": true, "reflectance": 0.25,
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::SpawnMesh(raw));
+        app.update();
+        let workspace = app.world().resource::<GenWorkspace>().path.clone();
+        let store = mesh_store_dir(&workspace);
+        for name in [terrain.as_str(), "lantern"] {
+            let file = record_named(&app, name).mesh_asset.unwrap().path;
+            let (mesh_now, mat_now) = drawn_now(&app, name);
+            let (mesh, mat) = loaded_by_bevy(&store, &file);
+            frame_chk!(
+                v,
+                mesh.count_vertices() == mesh_now.count_vertices(),
+                "'{name}': {} vertices loaded, {} drawn",
+                mesh.count_vertices(),
+                mesh_now.count_vertices()
+            );
+            frame_chk!(
+                v,
+                mesh.indices().map(|i| i.len()) == mesh_now.indices().map(|i| i.len()),
+                "'{name}': the indices differ"
+            );
+            let close = |a: f32, b: f32| (a - b).abs().total_cmp(&1e-4).is_lt();
+            let (a, b) = (mat.base_color.to_linear(), mat_now.base_color.to_linear());
+            frame_chk!(
+                v,
+                close(a.red, b.red)
+                    && close(a.green, b.green)
+                    && close(a.blue, b.blue)
+                    && close(a.alpha, b.alpha),
+                "'{name}': base colour {a:?} loaded, {b:?} drawn"
+            );
+            let (ea, eb) = (mat.emissive, mat_now.emissive);
+            frame_chk!(
+                v,
+                close(ea.red, eb.red) && close(ea.green, eb.green) && close(ea.blue, eb.blue),
+                "'{name}': emissive {ea:?} loaded, {eb:?} drawn"
+            );
+            frame_chk!(
+                v,
+                close(mat.perceptual_roughness, mat_now.perceptual_roughness)
+                    && close(mat.metallic, mat_now.metallic)
+                    && close(mat.reflectance, mat_now.reflectance),
+                "'{name}': roughness, metallic or reflectance: {mat:?} loaded, {mat_now:?} drawn"
+            );
+            frame_chk!(
+                v,
+                mat.alpha_mode == mat_now.alpha_mode
+                    && mat.unlit == mat_now.unlit
+                    && mat.double_sided == mat_now.double_sided
+                    && mat.cull_mode == mat_now.cull_mode,
+                "'{name}': alpha, unlit, sides or culling: {mat:?} loaded, {mat_now:?} drawn"
+            );
+        }
+        frame_done(v);
+    }
 }
