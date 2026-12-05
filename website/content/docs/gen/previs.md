@@ -73,7 +73,7 @@ localgpt world submit --author me -m "a 35 for 1B" <<'EOF'
 EOF
 ```
 
-For a new scene's dialogue, the [shot helpers](/docs/cli-commands/#shots) work out the coverage from where two people stand — a master, an over-the-shoulder and a single on each, every camera on one side of the line — and the reverse of any one shot, as a batch to look at before it is sent (`--submit` sends it). Over MCP it is `world_shots`. Unlike the draft, the over-the-shoulders are `OTS`, the master aims at the subjects' mean height, and numbers are rounded to the millimetre:
+For a new scene's dialogue, the [shot helpers](/docs/cli-commands/#shots) work out the coverage from where two people stand — a master, an over-the-shoulder and a single on each, every camera on one side of the line — and the reverse of a shot on one subject, as a batch to look at before it is sent (`--submit` sends it). Over MCP it is `world_shots`. Unlike the draft, the over-the-shoulders are `OTS`, the master aims at the subjects' mean height, and numbers are rounded to the millimetre:
 
 ```bash
 localgpt world shots coverage MAYA KAI --scene 4 --in 0 --out 6 | localgpt world submit -
