@@ -1119,6 +1119,13 @@ pub enum GenResponse {
         name: String,
         entity_id: u64,
     },
+    /// A foliage patch: the group's name and id, and how many instances
+    /// were scattered under it.
+    FoliageSpawned {
+        name: String,
+        entity_id: u64,
+        instances: usize,
+    },
     Modified {
         name: String,
     },

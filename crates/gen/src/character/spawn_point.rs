@@ -77,15 +77,11 @@ impl SpawnPointParams {
     }
 }
 
-pub fn spawn_spawn_point(commands: &mut Commands, params: &SpawnPointParams) -> Entity {
+/// Spawn a spawn point under `name`, which the caller resolves.
+pub fn spawn_spawn_point(commands: &mut Commands, params: &SpawnPointParams, name: &str) -> Entity {
     commands
         .spawn((
-            Name::new(
-                params
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| "SpawnPoint".to_string()),
-            ),
+            Name::new(name.to_string()),
             SpawnPoint {
                 name: params.name.clone(),
                 is_default: params.is_default,

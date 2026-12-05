@@ -189,7 +189,7 @@ impl Tool for GenAddHudTool {
                     },
                     "id": {
                         "type": "string",
-                        "description": "Unique ID for updates"
+                        "description": "Unique ID for updates, and the element's name (default HUD_<type>_<id>)"
                     }
                 },
                 "required": ["element_type"]

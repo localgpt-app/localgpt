@@ -182,7 +182,7 @@ impl Tool for GenSetSpawnPointTool {
                     },
                     "name": {
                         "type": "string",
-                        "description": "Optional name for the spawn point"
+                        "description": "Optional name for the spawn point (default SpawnPoint_<id>)"
                     },
                     "is_default": {
                         "type": "boolean",
