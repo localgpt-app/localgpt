@@ -19,6 +19,14 @@ package flags and always commits the whole workspace. Edit `CHANGELOG.md`
 (Unreleased becomes `## [X.Y.Z] - date`, plus the links at the bottom) in
 its own commit first.
 
+In the same commit, write the release's section of the desktop app's
+what's-new list, `crates/app/whats-new.md`: rename its `## Next` to
+`## X.Y.Z` and keep three to seven plain lines on what a person using the
+app will notice (the file's head says how). The app's tests refuse a
+workspace version with no section of its own, so after `cargo release
+version` CI fails on the release commit until it is written, before
+anything is tagged.
+
 ```bash
 cargo release version X.Y.Z --workspace --execute   # bumps every crate and the internal requirements
 cargo release commit --execute                      # the "chore: Release" commit

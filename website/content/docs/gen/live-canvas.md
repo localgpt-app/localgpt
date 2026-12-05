@@ -105,11 +105,11 @@ The canvas shows the world at one clock's second. In the [desktop app](/docs/app
 
 The person has the same authority as the agents, and uses it through the window:
 
-- **Handles** on the selection: three arrows move along an axis, three rings turn about one (red X, green Y, blue Z), a cube scales uniformly; Alt-drag an arrow to scale along that axis alone. **Y** toggles grid and angle snapping (Cmd/Ctrl held inverts); **L** switches the handles to the entity's own axes. Arrow keys nudge and turn.
-- **Selection:** click; Shift- or Cmd/Ctrl-click adds; a drag from empty space (or a Shift-drag from anywhere) box-selects; Alt + right-drag orbits the camera around the selection.
-- **Keys on the selection:** Cmd+G groups, Cmd+D duplicates, Delete deletes; `,` and `.` turn by the angle step, `=` and `-` scale.
+- **Handles** on the selection: three arrows move along an axis, three rings turn about one (red X, green Y, blue Z), a cube scales uniformly; Alt-drag an arrow to scale along that axis alone. **Y** toggles grid and angle snapping (Cmd/Ctrl held while dragging inverts it); **L** switches the handles to the entity's own axes.
+- **Selection:** click; Shift- or Cmd/Ctrl-click adds a thing to the selection or takes it out; a drag from empty space (or a Shift-drag from anywhere) box-selects; **Esc**, or a click on nothing, deselects; Alt + right-drag orbits the camera around the selection. Dragging a thing moves it along the ground, and with Alt held, up and down.
+- **Keys on the selection:** the arrow keys nudge it one grid step along the axis nearest the view, and Page Up and Page Down up and down; `,` and `.` turn it by the angle step, `=` and `-` scale it; Delete or Backspace deletes it, Cmd+D duplicates it, and Cmd+G groups two or more.
 
-Every gesture is one batch through the same authority, so it lands in the history as one entry, is undone with Cmd+Z, and is rolled back when the authority refuses it. The fly camera descends with **Q** (Shift is the selection's). In the [desktop app](/docs/app/) the window around the world is a page with the history, the [outliner and the inspector](/docs/app/#outliner) and your agents in it; a field let go of in the inspector is one batch the same way.
+Every gesture is one batch through the same authority, so it lands in the history as one entry, is undone with Cmd+Z (your own newest change on the branch on screen; with Alt, anyone's; Cmd+Shift+Z redoes), and is rolled back when the authority refuses it. The fly camera descends with **Q** (Shift is the selection's). In the [desktop app](/docs/app/) the history, the [outliner and the inspector](/docs/app/#outliner) and your agents are panels around the world, and its [keys](/docs/app/#keys) are listed there and in the app (**Keys** in the bar, or `?`); a field let go of in the inspector is one batch the same way.
 
 ## History {#history}
 

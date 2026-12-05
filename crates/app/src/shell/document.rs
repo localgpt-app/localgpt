@@ -26,6 +26,9 @@ pub struct Document {
     caret_line: Option<usize>,
     /// The find bar, while it is open.
     find: Option<Find>,
+    /// The text's editor and the find bar's field, as egui knows them:
+    /// which has the keys.
+    ids: Option<(egui::Id, egui::Id)>,
 }
 
 /// What ⌘F looks for, and which match is shown.
@@ -47,7 +50,22 @@ impl Document {
             rev: None,
             caret_line: None,
             find: None,
+            ids: None,
         }
+    }
+
+    /// The text or its find bar has the keys.
+    pub fn has_keys(&self, ctx: &egui::Context) -> Option<super::keys::Where> {
+        let (editor, field) = self.ids?;
+        ctx.memory(|m| {
+            if m.has_focus(editor) {
+                Some(super::keys::Where::Document)
+            } else if m.has_focus(field) {
+                Some(super::keys::Where::Find)
+            } else {
+                None
+            }
+        })
     }
 
     /// ⌘F's bar over the text, opened from the editor: what is looked for,
@@ -56,6 +74,7 @@ impl Document {
     /// gives the keys back to the text. The matches, as byte ranges.
     fn find_bar(&mut self, ui: &mut egui::Ui, editor: egui::Id) -> Vec<Range<usize>> {
         let field = ui.make_persistent_id("the document's find");
+        self.ids = Some((editor, field));
         let asked = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F))
             && ui.memory(|m| m.has_focus(editor) || m.has_focus(field));
         if asked {
