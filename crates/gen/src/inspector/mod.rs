@@ -143,6 +143,7 @@ pub struct InspectorQueries<'w, 's> {
     pub material_handles: Query<'w, 's, &'static MeshMaterial3d<StandardMaterial>>,
     pub materials: ResMut<'w, Assets<StandardMaterial>>,
     pub original_emissives: Query<'w, 's, &'static mut selection::OriginalEmissive>,
+    pub glow_swaps: Query<'w, 's, &'static selection::GlowSwap>,
     pub point_lights: Query<'w, 's, &'static mut PointLight>,
     pub dir_lights: Query<'w, 's, &'static mut DirectionalLight>,
     pub spot_lights: Query<'w, 's, &'static mut SpotLight>,
@@ -157,6 +158,8 @@ pub struct InspectorQueries<'w, 's> {
     pub mesh_handles: Query<'w, 's, &'static Mesh3d>,
     pub labels: Query<'w, 's, (), With<crate::ui::EntityLabel>>,
     pub mesh_assets: Res<'w, Assets<Mesh>>,
+    /// What below an entity is not one of the nodes that draw it.
+    pub not_drawn: Query<'w, 's, (), crate::gen3d::generated::NotDrawn>,
 }
 
 // ---------------------------------------------------------------------------
@@ -446,21 +449,44 @@ pub fn build_entity_detail(
         .ok()
         .map(|s| format!("{:?}", s.shape));
 
-    let material = params
+    // An entity drawn by the nodes of a file below it shows its first
+    // node's own material (not the selection's glowing copy of it).
+    let handle = params
         .material_handles
         .get(entity)
+        .map(|mh| mh.0.clone())
         .ok()
-        .and_then(|mh| params.materials.get(&mh.0))
-        .map(|mat| protocol::MaterialSection {
-            base_color: mat.base_color.to_linear().to_f32_array(),
-            metallic: mat.metallic,
-            roughness: mat.perceptual_roughness,
-            reflectance: mat.reflectance,
-            emissive: mat.emissive.to_f32_array(),
-            alpha_mode: format!("{:?}", mat.alpha_mode),
-            double_sided: mat.double_sided,
-            unlit: mat.unlit,
+        .or_else(|| {
+            crate::gen3d::generated::drawn_nodes(
+                entity,
+                &params.children_q,
+                |e| params.not_drawn.contains(e),
+                |e| params.material_handles.contains(e),
+            )
+            .into_iter()
+            .min()
+            .and_then(|node| match params.glow_swaps.get(node) {
+                Ok(swap) => Some(swap.original.clone()),
+                Err(_) => params
+                    .material_handles
+                    .get(node)
+                    .ok()
+                    .map(|mh| mh.0.clone()),
+            })
         });
+    let material =
+        handle
+            .and_then(|h| params.materials.get(&h))
+            .map(|mat| protocol::MaterialSection {
+                base_color: mat.base_color.to_linear().to_f32_array(),
+                metallic: mat.metallic,
+                roughness: mat.perceptual_roughness,
+                reflectance: mat.reflectance,
+                emissive: mat.emissive.to_f32_array(),
+                alpha_mode: format!("{:?}", mat.alpha_mode),
+                double_sided: mat.double_sided,
+                unlit: mat.unlit,
+            });
 
     let light = params
         .point_lights

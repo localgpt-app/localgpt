@@ -1429,7 +1429,11 @@ impl Tool for GenSpawnMeshTool {
         ToolSchema {
             name: "gen_spawn_mesh".into(),
             description:
-                "Create custom geometry from raw vertex data. Use when primitives are insufficient."
+                "Create custom geometry from raw vertex data. Use when primitives are insufficient. \
+                 The mesh and its material are stored as a mesh file, which undo, redo and saves \
+                 keep; the answer says what of the material the file keeps as something else \
+                 (alpha mode add or multiply as blend, a reflectance above 0.5 as 0.5, a \
+                 colour, metallic, roughness or reflectance outside 0 to 1 at the nearest end)."
                     .into(),
             parameters: json!({
                 "type": "object",
@@ -1580,10 +1584,20 @@ impl Tool for GenSpawnMeshTool {
         };
 
         match self.bridge.send(GenCommand::SpawnMesh(cmd)).await? {
-            GenResponse::Spawned { name, entity_id } => Ok(format!(
-                "Spawned mesh '{}' (entity_id: {})",
-                name, entity_id
-            )),
+            GenResponse::MeshSpawned {
+                name,
+                entity_id,
+                notes,
+            } => {
+                let mut text = format!(
+                    "Spawned mesh '{}' (entity_id: {}), stored as a mesh file",
+                    name, entity_id
+                );
+                for note in notes {
+                    text.push_str(&format!("\nIts file keeps less than asked: {note}"));
+                }
+                Ok(text)
+            }
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             other => Err(anyhow::anyhow!("Unexpected response: {:?}", other)),
         }
