@@ -154,10 +154,14 @@ something else is saved without the parts that draw it, and the answer warns
 about each such entity, naming it and what it will load without:
 
 - anything drawn by a mesh that is neither a parametric shape nor a mesh asset:
-  a raw mesh (`gen_spawn_mesh`), terrain, water, a path, a teleporter's portal
-  (and its teleport), and the blockout tools' terrain, region volumes, hero
-  slots, paths and populated trees;
+  a raw mesh (`gen_spawn_mesh`), terrain that is not flat, a path, a
+  teleporter's portal (and its teleport), and the blockout tools' terrain that
+  is not flat, paths and populated trees;
 - a foliage patch's instances, a sign's text, a force field and a gravity zone.
+
+Water, flat terrain and the blockout's region volumes and hero slots are the
+format's own shapes (a plane, a box), so they are saved whole; water's waves
+are two `bob` behaviors on its plane.
 
 A node of a glTF scene that is saved by its source comes back with the scene
 and is not warned about. What the save leaves out altogether is warned about

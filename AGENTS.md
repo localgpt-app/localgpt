@@ -194,7 +194,7 @@ Every tool below is Gen's, except the audio models' at the end; the names are wh
 | Tool | Description | Required Params | Optional Params |
 |------|-------------|-----------------|-----------------|
 | `gen_add_terrain` | Generate procedural terrain from noise with collision mesh | -- | `size`, `resolution`, `height_scale`, `noise_type`, `noise_octaves`, `noise_frequency`, `seed`, `material`, `position` |
-| `gen_add_water` | Create animated transparent water plane | -- | `height`, `size`, `color`, `opacity`, `wave_speed`, `wave_height`, `position` |
+| `gen_add_water` | Create a transparent water plane whose waves are two bob behaviors | -- | `height`, `size`, `color`, `opacity`, `wave_speed`, `wave_height`, `position` |
 | `gen_add_path` | Create walkable path between waypoints | `points` | `width`, `material`, `curved`, `raised`, `border` |
 | `gen_add_foliage` | Scatter vegetation via Poisson disk sampling (trees, bushes, grass, flowers, rocks) | `foliage_type` | `center`, `radius`, `density`, `scale_range`, `seed`, `avoid_paths`, `avoid_water`, `max_slope` |
 | `gen_set_sky` | Configure sky, sun direction, ambient light, and fog | -- | `preset`, `sun_altitude`, `sun_azimuth`, `sun_intensity`, `ambient_color`, `ambient_intensity`, `fog_enabled`, `fog_color`, `fog_start`, `fog_end` |

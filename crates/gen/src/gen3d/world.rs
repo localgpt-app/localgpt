@@ -111,7 +111,6 @@ pub type SaveMarks = (
     (
         Has<Mesh3d>,
         Has<crate::terrain::Terrain>,
-        Has<crate::terrain::Water>,
         Has<crate::terrain::Path>,
         Has<crate::interaction::TeleportAction>,
         Has<crate::terrain::Foliage>,
@@ -136,11 +135,11 @@ pub type SaveMarks = (
 /// markers warn whatever is saved.
 pub fn loads_empty(
     name: &str,
-    marks: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
+    marks: (bool, bool, bool, bool, bool, bool, bool, bool),
     saved: &wt::WorldEntity,
     in_gltf: bool,
 ) -> Option<String> {
-    let (mesh, terrain, water, path, teleporter, foliage, sign, force, gravity) = marks;
+    let (mesh, terrain, path, teleporter, foliage, sign, force, gravity) = marks;
     let drawn_bare = mesh && saved.shape.is_none() && saved.mesh_asset.is_none() && !in_gltf;
     let missing = if foliage {
         "its foliage instances"
@@ -154,8 +153,6 @@ pub fn loads_empty(
         return None;
     } else if terrain {
         "its terrain mesh, material and heights"
-    } else if water {
-        "its water surface, material and waves"
     } else if path {
         "its path mesh and material"
     } else if teleporter {

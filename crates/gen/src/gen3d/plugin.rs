@@ -561,7 +561,6 @@ pub fn setup_gen_app(
         // P3: Terrain & landscape plugins
         .add_plugins(crate::terrain::TerrainPlugin)
         .add_plugins(crate::terrain::SkyPlugin)
-        .add_plugins(crate::terrain::WaterPlugin)
         .add_plugins(crate::terrain::FoliagePlugin)
         .add_plugins(crate::terrain::PathPlugin)
         // P4: UI plugins
@@ -2437,7 +2436,6 @@ fn process_gen_commands(
                 let p = p.with_seed();
                 let (wid, name) =
                     placed_id("Terrain", &params.registry, &mut params.next_entity_id);
-                let mesh = params.meshes.add(crate::terrain::generate_terrain_mesh(&p));
                 let color = match p.material {
                     crate::terrain::TerrainMaterial::Grass => Color::srgb(0.3, 0.6, 0.2),
                     crate::terrain::TerrainMaterial::Sand => Color::srgb(0.76, 0.7, 0.5),
@@ -2445,43 +2443,51 @@ fn process_gen_commands(
                     crate::terrain::TerrainMaterial::Rock => Color::srgb(0.5, 0.5, 0.5),
                     crate::terrain::TerrainMaterial::Custom => Color::srgb(0.6, 0.6, 0.6),
                 };
-                let material = params.materials.add(StandardMaterial {
-                    base_color: color,
-                    perceptual_roughness: 0.9,
-                    ..default()
-                });
                 let transform = Transform::from_translation(p.position);
-                let entity = commands
-                    .spawn((
-                        Name::new(name.clone()),
-                        GenEntity {
-                            entity_type: GenEntityType::Primitive,
-                            world_id: wid,
-                        },
-                        Mesh3d(mesh),
-                        MeshMaterial3d(material),
+                let terrain = terrain_component(&p);
+                if matches!(p.noise_type, crate::terrain::NoiseType::Flat) {
+                    // Every height is 0: the format's plane.
+                    let entity = spawn_flat_terrain(
+                        wid,
+                        &name,
+                        &p,
+                        color,
+                        &mut params,
+                        &mut commands,
+                        &mut pending,
+                    );
+                    commands.entity(entity).insert(terrain);
+                } else {
+                    let mesh = params.meshes.add(crate::terrain::generate_terrain_mesh(&p));
+                    let material = params.materials.add(StandardMaterial {
+                        base_color: color,
+                        perceptual_roughness: 0.9,
+                        ..default()
+                    });
+                    let entity = commands
+                        .spawn((
+                            Name::new(name.clone()),
+                            GenEntity {
+                                entity_type: GenEntityType::Primitive,
+                                world_id: wid,
+                            },
+                            Mesh3d(mesh),
+                            MeshMaterial3d(material),
+                            transform,
+                            Visibility::default(),
+                            terrain,
+                        ))
+                        .id();
+                    register_spawned(
+                        &mut params.registry,
+                        &mut pending,
+                        name.clone(),
+                        entity,
+                        wid,
                         transform,
-                        Visibility::default(),
-                        crate::terrain::Terrain {
-                            size: p.size,
-                            resolution: p.resolution,
-                            height_scale: p.height_scale,
-                            noise_type: p.noise_type,
-                            noise_frequency: p.noise_frequency,
-                            noise_octaves: p.noise_octaves,
-                            seed: p.resolved_seed(),
-                        },
-                    ))
-                    .id();
-                register_spawned(
-                    &mut params.registry,
-                    &mut pending,
-                    name.clone(),
-                    entity,
-                    wid,
-                    transform,
-                    None,
-                );
+                        None,
+                    );
+                }
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -2489,52 +2495,26 @@ fn process_gen_commands(
             }
             GenCommand::AddWater(p) => {
                 let (wid, name) = placed_id("Water", &params.registry, &mut params.next_entity_id);
-                let mesh = params.meshes.add(crate::terrain::generate_water_mesh(&p));
-                let hex = p.color.trim_start_matches('#');
-                let (r, g, b) = if hex.len() == 6 {
-                    (
-                        u8::from_str_radix(&hex[0..2], 16).unwrap_or(35) as f32 / 255.0,
-                        u8::from_str_radix(&hex[2..4], 16).unwrap_or(137) as f32 / 255.0,
-                        u8::from_str_radix(&hex[4..6], 16).unwrap_or(218) as f32 / 255.0,
-                    )
-                } else {
-                    (0.14, 0.54, 0.85)
-                };
-                let material = params.materials.add(StandardMaterial {
-                    base_color: Color::srgba(r, g, b, p.opacity),
-                    alpha_mode: AlphaMode::Blend,
-                    perceptual_roughness: 0.1,
-                    ..default()
+                // A plane at its height, whose waves are the format's bobs,
+                // so every reader and every respawn has them.
+                let c = crate::terrain::parse_water_color(&p.color)
+                    .unwrap_or(Color::srgb(0.14, 0.54, 0.85))
+                    .to_srgba();
+                let at = p.position.unwrap_or(Vec3::ZERO);
+                let mut record = wt::WorldEntity::new(wid.0, &name);
+                record.transform.position = [at.x, p.height, at.z];
+                record.shape = Some(wt::Shape::Plane {
+                    x: p.size.x,
+                    z: p.size.y,
                 });
-                let pos = p.position.unwrap_or(Vec3::new(0.0, p.height, 0.0));
-                let transform = Transform::from_translation(pos);
-                let entity = commands
-                    .spawn((
-                        Name::new(name.clone()),
-                        GenEntity {
-                            entity_type: GenEntityType::Primitive,
-                            world_id: wid,
-                        },
-                        crate::terrain::Water {
-                            wave_speed: p.wave_speed,
-                            wave_height: p.wave_height,
-                            base_height: p.height,
-                        },
-                        Mesh3d(mesh),
-                        MeshMaterial3d(material),
-                        transform,
-                        Visibility::default(),
-                    ))
-                    .id();
-                register_spawned(
-                    &mut params.registry,
-                    &mut pending,
-                    name.clone(),
-                    entity,
-                    wid,
-                    transform,
-                    None,
-                );
+                record.material = Some(wt::MaterialDef {
+                    color: [c.red, c.green, c.blue, p.opacity],
+                    roughness: 0.1,
+                    alpha_mode: Some(wt::AlphaModeDef::Blend),
+                    ..Default::default()
+                });
+                record.behaviors = crate::terrain::wave_bobs(p.wave_speed, p.wave_height);
+                spawn_placed(record, &mut params, &mut commands, &mut pending);
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -3179,9 +3159,6 @@ fn process_gen_commands(
                     let mut tp = terrain_params.with_seed();
                     tp.material = material;
 
-                    let mesh = params
-                        .meshes
-                        .add(crate::terrain::generate_terrain_mesh(&tp));
                     let color = match tp.material {
                         crate::terrain::TerrainMaterial::Grass => Color::srgb(0.3, 0.6, 0.2),
                         crate::terrain::TerrainMaterial::Sand => Color::srgb(0.76, 0.7, 0.5),
@@ -3189,51 +3166,62 @@ fn process_gen_commands(
                         crate::terrain::TerrainMaterial::Rock => Color::srgb(0.5, 0.48, 0.45),
                         crate::terrain::TerrainMaterial::Custom => Color::srgb(0.5, 0.5, 0.5),
                     };
-                    let mat = params.materials.add(StandardMaterial {
-                        base_color: color,
-                        perceptual_roughness: 0.9,
-                        ..default()
-                    });
                     let (wid, name) = placed_id(
                         "blockout_terrain",
                         &params.registry,
                         &mut params.next_entity_id,
                     );
                     let transform = Transform::from_translation(tp.position);
-                    let entity = commands
-                        .spawn((
-                            Mesh3d(mesh),
-                            MeshMaterial3d(mat),
-                            transform,
-                            crate::gen3d::registry::GenEntity {
-                                entity_type: crate::gen3d::registry::GenEntityType::Primitive,
-                                world_id: wid,
-                            },
-                            crate::terrain::Terrain {
-                                size: tp.size,
-                                resolution: tp.resolution,
-                                height_scale: tp.height_scale,
-                                noise_type: tp.noise_type,
-                                noise_frequency: tp.noise_frequency,
-                                noise_octaves: tp.noise_octaves,
-                                seed: tp.resolved_seed(),
-                            },
-                            crate::worldgen::BlockoutGenerated {
-                                region_id: "_terrain".to_string(),
-                                pass: "terrain".to_string(),
-                            },
-                            crate::worldgen::SemanticRole::Ground,
-                        ))
-                        .id();
-                    register_spawned(
-                        &mut params.registry,
-                        &mut pending,
-                        name.clone(),
-                        entity,
-                        wid,
-                        transform,
-                        None,
+                    let markers = (
+                        terrain_component(&tp),
+                        crate::worldgen::BlockoutGenerated {
+                            region_id: "_terrain".to_string(),
+                            pass: "terrain".to_string(),
+                        },
+                        crate::worldgen::SemanticRole::Ground,
                     );
+                    if matches!(tp.noise_type, crate::terrain::NoiseType::Flat) {
+                        let entity = spawn_flat_terrain(
+                            wid,
+                            &name,
+                            &tp,
+                            color,
+                            &mut params,
+                            &mut commands,
+                            &mut pending,
+                        );
+                        commands.entity(entity).insert(markers);
+                    } else {
+                        let mesh = params
+                            .meshes
+                            .add(crate::terrain::generate_terrain_mesh(&tp));
+                        let mat = params.materials.add(StandardMaterial {
+                            base_color: color,
+                            perceptual_roughness: 0.9,
+                            ..default()
+                        });
+                        let entity = commands
+                            .spawn((
+                                Mesh3d(mesh),
+                                MeshMaterial3d(mat),
+                                transform,
+                                crate::gen3d::registry::GenEntity {
+                                    entity_type: crate::gen3d::registry::GenEntityType::Primitive,
+                                    world_id: wid,
+                                },
+                                markers,
+                            ))
+                            .id();
+                        register_spawned(
+                            &mut params.registry,
+                            &mut pending,
+                            name.clone(),
+                            entity,
+                            wid,
+                            transform,
+                            None,
+                        );
+                    }
                     entities_spawned += 1;
                 }
 
@@ -3257,104 +3245,63 @@ fn process_gen_commands(
                         let sz = region.bounds.size[1];
                         let height = 10.0;
 
-                        let mesh = params.meshes.add(Cuboid::new(sx, height, sz));
-                        let mat = params.materials.add(StandardMaterial {
-                            base_color: color,
-                            alpha_mode: AlphaMode::Blend,
-                            unlit: true,
-                            ..default()
-                        });
-
                         let (wid, name) = placed_id(
                             &format!("blockout_region_{}", region.id),
                             &params.registry,
                             &mut params.next_entity_id,
                         );
-                        let transform = Transform::from_xyz(cx, height / 2.0, cz);
-                        let entity = commands
-                            .spawn((
-                                Mesh3d(mesh),
-                                MeshMaterial3d(mat),
-                                transform,
-                                crate::gen3d::registry::GenEntity {
-                                    entity_type: crate::gen3d::registry::GenEntityType::Primitive,
-                                    world_id: wid,
-                                },
-                                crate::worldgen::BlockoutVolume {
-                                    region_id: region.id.clone(),
-                                    role: "region".to_string(),
-                                    hint: String::new(),
-                                },
-                                crate::worldgen::BlockoutGenerated {
-                                    region_id: region.id.clone(),
-                                    pass: "volume".to_string(),
-                                },
-                            ))
-                            .id();
-                        register_spawned(
-                            &mut params.registry,
-                            &mut pending,
-                            name.clone(),
-                            entity,
+                        let record = blockout_box(
                             wid,
-                            transform,
-                            None,
+                            &name,
+                            Vec3::new(cx, height / 2.0, cz),
+                            [sx, height, sz],
+                            color,
                         );
+                        let entity = spawn_placed(record, &mut params, &mut commands, &mut pending);
+                        commands.entity(entity).insert((
+                            crate::worldgen::BlockoutVolume {
+                                region_id: region.id.clone(),
+                                role: "region".to_string(),
+                                hint: String::new(),
+                            },
+                            crate::worldgen::BlockoutGenerated {
+                                region_id: region.id.clone(),
+                                pass: "volume".to_string(),
+                            },
+                        ));
                         entities_spawned += 1;
 
                         // Spawn hero slot markers (gold translucent boxes)
                         for slot in &region.hero_slots {
-                            let slot_mesh = params.meshes.add(Cuboid::new(
-                                slot.size[0],
-                                slot.size[1],
-                                slot.size[2],
-                            ));
-                            let slot_mat = params.materials.add(StandardMaterial {
-                                base_color: Color::srgba(1.0, 0.85, 0.3, 0.25),
-                                alpha_mode: AlphaMode::Blend,
-                                unlit: true,
-                                ..default()
-                            });
                             let (slot_wid, slot_name) = placed_id(
                                 &format!("blockout_hero_{}", region.id),
                                 &params.registry,
                                 &mut params.next_entity_id,
                             );
-                            let transform = Transform::from_xyz(
-                                slot.position[0],
-                                slot.position[1] + slot.size[1] / 2.0,
-                                slot.position[2],
-                            );
-                            let slot_entity = commands
-                                .spawn((
-                                    Mesh3d(slot_mesh),
-                                    MeshMaterial3d(slot_mat),
-                                    transform,
-                                    crate::gen3d::registry::GenEntity {
-                                        entity_type:
-                                            crate::gen3d::registry::GenEntityType::Primitive,
-                                        world_id: slot_wid,
-                                    },
-                                    crate::worldgen::BlockoutVolume {
-                                        region_id: region.id.clone(),
-                                        role: slot.role.clone(),
-                                        hint: slot.hint.clone(),
-                                    },
-                                    crate::worldgen::BlockoutGenerated {
-                                        region_id: region.id.clone(),
-                                        pass: "hero".to_string(),
-                                    },
-                                ))
-                                .id();
-                            register_spawned(
-                                &mut params.registry,
-                                &mut pending,
-                                slot_name.clone(),
-                                slot_entity,
+                            let record = blockout_box(
                                 slot_wid,
-                                transform,
-                                None,
+                                &slot_name,
+                                Vec3::new(
+                                    slot.position[0],
+                                    slot.position[1] + slot.size[1] / 2.0,
+                                    slot.position[2],
+                                ),
+                                slot.size,
+                                Color::srgba(1.0, 0.85, 0.3, 0.25),
                             );
+                            let slot_entity =
+                                spawn_placed(record, &mut params, &mut commands, &mut pending);
+                            commands.entity(slot_entity).insert((
+                                crate::worldgen::BlockoutVolume {
+                                    region_id: region.id.clone(),
+                                    role: slot.role.clone(),
+                                    hint: slot.hint.clone(),
+                                },
+                                crate::worldgen::BlockoutGenerated {
+                                    region_id: region.id.clone(),
+                                    pass: "hero".to_string(),
+                                },
+                            ));
                             entities_spawned += 1;
                         }
                     }
@@ -3721,49 +3668,31 @@ fn process_gen_commands(
                                 let sx = region.bounds.size[0];
                                 let sz = region.bounds.size[1];
                                 let height = 10.0;
-                                let mesh = params.meshes.add(Cuboid::new(sx, height, sz));
-                                let mat = params.materials.add(StandardMaterial {
-                                    base_color: Color::srgba(0.2, 0.6, 1.0, 0.15),
-                                    alpha_mode: AlphaMode::Blend,
-                                    unlit: true,
-                                    ..default()
-                                });
                                 let (wid, name) = placed_id(
                                     &format!("blockout_region_{}", region.id),
                                     &params.registry,
                                     &mut params.next_entity_id,
                                 );
-                                let transform = Transform::from_xyz(cx, height / 2.0, cz);
-                                let entity = commands
-                                    .spawn((
-                                        Mesh3d(mesh),
-                                        MeshMaterial3d(mat),
-                                        transform,
-                                        crate::gen3d::registry::GenEntity {
-                                            entity_type:
-                                                crate::gen3d::registry::GenEntityType::Primitive,
-                                            world_id: wid,
-                                        },
-                                        crate::worldgen::BlockoutVolume {
-                                            region_id: region.id.clone(),
-                                            role: "region".to_string(),
-                                            hint: String::new(),
-                                        },
-                                        crate::worldgen::BlockoutGenerated {
-                                            region_id: region.id.clone(),
-                                            pass: "volume".to_string(),
-                                        },
-                                    ))
-                                    .id();
-                                register_spawned(
-                                    &mut params.registry,
-                                    &mut pending,
-                                    name,
-                                    entity,
+                                let record = blockout_box(
                                     wid,
-                                    transform,
-                                    None,
+                                    &name,
+                                    Vec3::new(cx, height / 2.0, cz),
+                                    [sx, height, sz],
+                                    Color::srgba(0.2, 0.6, 1.0, 0.15),
                                 );
+                                let entity =
+                                    spawn_placed(record, &mut params, &mut commands, &mut pending);
+                                commands.entity(entity).insert((
+                                    crate::worldgen::BlockoutVolume {
+                                        region_id: region.id.clone(),
+                                        role: "region".to_string(),
+                                        hint: String::new(),
+                                    },
+                                    crate::worldgen::BlockoutGenerated {
+                                        region_id: region.id.clone(),
+                                        pass: "volume".to_string(),
+                                    },
+                                ));
                                 entities_spawned_count += 1;
                                 ("add_region".to_string(), region.id.clone())
                             }
@@ -3836,9 +3765,18 @@ fn process_gen_commands(
                                         let new_mesh = params
                                             .meshes
                                             .add(Cuboid::new(size[0], height, size[1]));
+                                        // The box's shape too, which its
+                                        // record and a save read.
                                         commands.entity(entity).insert((
                                             Transform::from_xyz(cx, height / 2.0, cz),
                                             Mesh3d(new_mesh),
+                                            ParametricShape {
+                                                shape: wt::Shape::Cuboid {
+                                                    x: size[0],
+                                                    y: height,
+                                                    z: size[1],
+                                                },
+                                            },
                                         ));
                                     }
                                 }
@@ -6276,6 +6214,97 @@ fn placed_id(
             return (id, name);
         }
     }
+}
+
+/// Spawn what a placing tool placed from its record, the way every respawn
+/// spawns it (undo, redo, a load), and return the entity.
+fn spawn_placed(
+    record: wt::WorldEntity,
+    params: &mut GenCommandParams,
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+) -> Entity {
+    let id = record.id;
+    spawn_world_entities(
+        std::slice::from_ref(&record),
+        commands,
+        &mut params.meshes,
+        &mut params.materials,
+        &mut params.registry,
+        &mut params.next_entity_id,
+        &mut params.behavior_state,
+        &params.asset_server,
+        &mut params.pending_gltf,
+        None,
+        Some(pending),
+    );
+    params
+        .registry
+        .get_entity_by_id(&id)
+        .expect("a placed record is spawned under its id")
+}
+
+/// What a terrain's parameters record about it.
+fn terrain_component(p: &crate::terrain::TerrainParams) -> crate::terrain::Terrain {
+    crate::terrain::Terrain {
+        size: p.size,
+        resolution: p.resolution,
+        height_scale: p.height_scale,
+        noise_type: p.noise_type,
+        noise_frequency: p.noise_frequency,
+        noise_octaves: p.noise_octaves,
+        seed: p.resolved_seed(),
+    }
+}
+
+/// A flat terrain: the format's plane at its position, in its colour.
+fn spawn_flat_terrain(
+    id: wt::EntityId,
+    name: &str,
+    p: &crate::terrain::TerrainParams,
+    color: Color,
+    params: &mut GenCommandParams,
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+) -> Entity {
+    let c = color.to_srgba();
+    let mut record = wt::WorldEntity::new(id.0, name);
+    record.transform.position = p.position.to_array();
+    record.shape = Some(wt::Shape::Plane {
+        x: p.size.x,
+        z: p.size.y,
+    });
+    record.material = Some(wt::MaterialDef {
+        color: [c.red, c.green, c.blue, c.alpha],
+        roughness: 0.9,
+        ..Default::default()
+    });
+    spawn_placed(record, params, commands, pending)
+}
+
+/// A blockout volume: the format's box, translucent and unlit.
+fn blockout_box(
+    id: wt::EntityId,
+    name: &str,
+    at: Vec3,
+    size: [f32; 3],
+    color: Color,
+) -> wt::WorldEntity {
+    let c = color.to_srgba();
+    let mut record = wt::WorldEntity::new(id.0, name);
+    record.transform.position = at.to_array();
+    record.shape = Some(wt::Shape::Cuboid {
+        x: size[0],
+        y: size[1],
+        z: size[2],
+    });
+    record.material = Some(wt::MaterialDef {
+        color: [c.red, c.green, c.blue, c.alpha],
+        alpha_mode: Some(wt::AlphaModeDef::Blend),
+        unlit: Some(true),
+        ..Default::default()
+    });
+    record
 }
 
 /// Register a named entity spawned this frame, and record the transform
@@ -14188,14 +14217,21 @@ mod tests {
 
     /// A world with one of each placed kind and a raw mesh warns once for
     /// each of them, naming it, when it is saved without what draws it.
+    /// Water is a plane with its waves as behaviors, which the save keeps.
     #[test]
     fn a_save_warns_once_for_each_entity_that_will_load_empty() {
         let mut v = Vec::new();
         let (mut app, mut link) = lone_boat("save-warns");
         let mut names = Vec::new();
+        let mut kept = Vec::new();
         for kind in PLACED_KINDS {
             let r = step(&mut app, &mut link, place(kind, 10.0));
-            names.push(answer_name(&r).unwrap_or_else(|| panic!("{kind}: {r:?}")));
+            let name = answer_name(&r).unwrap_or_else(|| panic!("{kind}: {r:?}"));
+            if kind == "water" {
+                kept.push(name);
+            } else {
+                names.push(name);
+            }
         }
         let hull: RawMeshCmd = serde_json::from_value(serde_json::json!({
             "name": "hull",
@@ -14220,11 +14256,13 @@ mod tests {
             warnings.len(),
             names.len()
         );
-        frame_chk!(
-            v,
-            !warnings.iter().any(|w| w.contains("'boat'")),
-            "the boat warned: {warnings:?}"
-        );
+        for name in kept.iter().chain([&"boat".to_string()]) {
+            frame_chk!(
+                v,
+                !warnings.iter().any(|w| w.contains(&format!("'{name}'"))),
+                "'{name}' warned: {warnings:?}"
+            );
+        }
         frame_done(v);
     }
 
@@ -14244,8 +14282,8 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    /// The blockout tools' meshes (region volumes, hero slots, paths and
-    /// populated trees) are saved without what draws them, and the save
+    /// The blockout tools' meshes (paths and populated trees) are saved
+    /// without what draws them, and the save
     /// warns about each, as it does for every entity drawn by a mesh it
     /// saves with neither a shape nor a mesh asset.
     #[test]
@@ -14307,7 +14345,21 @@ mod tests {
             })
             .map(|we| we.name.as_str())
             .collect();
-        assert!(bare.len() >= 6, "the blockout drew too little: {bare:?}");
+        assert!(bare.len() >= 2, "the blockout drew too little: {bare:?}");
+        // The flat terrain and the boxes are the format's shapes.
+        for we in &saved.entities {
+            let name = we.name.as_str();
+            if ["blockout_terrain", "blockout_region", "blockout_hero"]
+                .iter()
+                .any(|p| name.starts_with(p))
+            {
+                assert!(we.shape.is_some(), "'{name}' saved without its shape");
+                assert!(
+                    !warnings.iter().any(|w| w.contains(&format!("'{name}'"))),
+                    "'{name}' warned: {warnings:?}"
+                );
+            }
+        }
         for name in &bare {
             let n = warnings
                 .iter()
@@ -14505,5 +14557,330 @@ mod tests {
             .map(|p| p.to_array())
             .collect();
         assert_eq!(got, want);
+    }
+
+    // Shapes the format has are records of those shapes.
+
+    /// The record the entity named `name` carries.
+    fn record_named(app: &App, name: &str) -> wt::WorldEntity {
+        let e = live_named(app, name).unwrap_or_else(|| panic!("no '{name}'"));
+        app.world()
+            .get::<super::super::extras::Authored>(e)
+            .unwrap_or_else(|| panic!("'{name}' has no record"))
+            .entity
+            .clone()
+    }
+
+    /// Save the scene as `world`, clear it and load it back.
+    fn save_clear_load(app: &mut App, link: &mut CommandLink, world: &str) -> PathBuf {
+        let resp = link.send(
+            app,
+            GenCommand::SaveWorld(SaveWorldCmd {
+                name: world.into(),
+                description: None,
+                path: None,
+            }),
+        );
+        let GenResponse::WorldSaved { path, .. } = resp else {
+            panic!("save: {resp:?}");
+        };
+        link.send(
+            app,
+            GenCommand::ClearScene {
+                keep_camera: true,
+                keep_lights: true,
+            },
+        );
+        let resp = link.send(
+            app,
+            GenCommand::LoadWorld {
+                path: path.clone(),
+                clear: true,
+            },
+        );
+        assert!(
+            matches!(resp, GenResponse::WorldLoaded { .. }),
+            "load: {resp:?}"
+        );
+        app.update();
+        PathBuf::from(path)
+    }
+
+    /// `gen_add_water` at (4, 9, 4) with its surface at height 2.
+    fn water_cmd() -> GenCommand {
+        GenCommand::AddWater(
+            serde_json::from_value(serde_json::json!({
+                "size": [6.0, 8.0], "height": 2.0, "position": [4.0, 9.0, 4.0],
+                "wave_speed": 1.5, "wave_height": 0.5, "color": "#2389da", "opacity": 0.7,
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// The record of water at (4, 2, 4): a plane, a blend material and the
+    /// two bobs its waves are.
+    fn assert_water_record(we: &wt::WorldEntity, at: [f32; 3]) {
+        assert_eq!(we.transform.position, at);
+        assert_eq!(we.shape, Some(wt::Shape::Plane { x: 6.0, z: 8.0 }));
+        assert!(we.mesh_asset.is_none());
+        let mat = we.material.as_ref().expect("a material");
+        assert_eq!(mat.alpha_mode, Some(wt::AlphaModeDef::Blend));
+        assert!((mat.color[3] - 0.7).abs() < 1e-6, "{mat:?}");
+        assert!((mat.roughness - 0.1).abs() < 1e-6, "{mat:?}");
+        let tau = std::f32::consts::TAU;
+        let want = [(0.6 * 0.5, 0.5 * 1.5 / tau), (0.4 * 0.5, 0.8 * 1.5 / tau)];
+        assert_eq!(we.behaviors.len(), 2, "{:?}", we.behaviors);
+        for (b, (amp, freq)) in we.behaviors.iter().zip(want) {
+            match b {
+                wt::BehaviorDef::Bob {
+                    axis,
+                    amplitude,
+                    frequency,
+                    phase,
+                } => {
+                    assert_eq!(*axis, [0.0, 1.0, 0.0]);
+                    assert!((amplitude - amp).abs() < 1e-6, "{b:?}");
+                    assert!((frequency - freq).abs() < 1e-6, "{b:?}");
+                    assert_eq!(*phase, 0.0);
+                }
+                other => panic!("not a bob: {other:?}"),
+            }
+        }
+    }
+
+    /// Water is a plane at its height whose waves are two bobs, and it
+    /// stays so through undo, redo, delete and a save and load.
+    #[test]
+    fn water_is_a_plane_with_bobbing_waves() {
+        let (mut app, mut link) = lone_boat("water-plane");
+        let name = answer_name(&step(&mut app, &mut link, water_cmd())).unwrap();
+        app.update();
+        let at = [4.0, 2.0, 4.0];
+        assert_water_record(&record_named(&app, &name), at);
+        let e = live_named(&app, &name).unwrap();
+        assert!(app.world().get::<ParametricShape>(e).is_some());
+
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        assert!(live_named(&app, &name).is_none());
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        assert_water_record(&record_named(&app, &name), at);
+
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity { name: name.clone() },
+        );
+        app.update();
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        assert_water_record(&record_named(&app, &name), at);
+        let e = live_named(&app, &name).unwrap();
+        assert!(app.world().get::<ParametricShape>(e).is_some());
+
+        // A wave's crest in the scene is not what is saved.
+        app.world_mut()
+            .get_mut::<Transform>(e)
+            .unwrap()
+            .translation
+            .y = 2.5;
+        save_clear_load(&mut app, &mut link, "water_plane");
+        assert_water_record(&record_named(&app, &name), at);
+        let e = live_named(&app, &name).unwrap();
+        assert!(app.world().get::<ParametricShape>(e).is_some());
+    }
+
+    /// Moving water moves it, and what its waves bob about.
+    #[test]
+    fn moved_water_stays_moved() {
+        let (mut app, mut link) = lone_boat("water-move");
+        let name = answer_name(&step(&mut app, &mut link, water_cmd())).unwrap();
+        app.update();
+        let modify: ModifyEntityCmd = serde_json::from_value(serde_json::json!({
+            "name": name, "position": [1.0, 5.0, 1.0],
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::ModifyEntity(modify));
+        app.update();
+        assert_water_record(&record_named(&app, &name), [1.0, 5.0, 1.0]);
+        let e = live_named(&app, &name).unwrap();
+        let bases: Vec<Vec3> = app
+            .world()
+            .get::<behaviors::EntityBehaviors>(e)
+            .unwrap()
+            .behaviors
+            .iter()
+            .map(|b| b.base_position)
+            .collect();
+        assert_eq!(bases, vec![Vec3::new(1.0, 5.0, 1.0); 2]);
+    }
+
+    /// Still water has no waves to bob.
+    #[test]
+    fn still_water_has_no_bobs() {
+        let (mut app, mut link) = lone_boat("water-still");
+        let cmd = GenCommand::AddWater(
+            serde_json::from_value(serde_json::json!({"wave_height": 0.0})).unwrap(),
+        );
+        let name = answer_name(&step(&mut app, &mut link, cmd)).unwrap();
+        app.update();
+        assert!(record_named(&app, &name).behaviors.is_empty());
+    }
+
+    /// A flat terrain is a plane at its position, and still a terrain.
+    #[test]
+    fn a_flat_terrain_is_a_plane() {
+        let (mut app, mut link) = lone_boat("terrain-flat");
+        let cmd = GenCommand::AddTerrain(
+            serde_json::from_value(serde_json::json!({
+                "size": [10.0, 12.0], "noise_type": "flat", "position": [3.0, 1.0, 0.0],
+            }))
+            .unwrap(),
+        );
+        let name = answer_name(&step(&mut app, &mut link, cmd)).unwrap();
+        app.update();
+        let we = record_named(&app, &name);
+        assert_eq!(we.shape, Some(wt::Shape::Plane { x: 10.0, z: 12.0 }));
+        assert_eq!(we.transform.position, [3.0, 1.0, 0.0]);
+        assert!(we.material.is_some());
+        let e = live_named(&app, &name).unwrap();
+        assert!(app.world().get::<crate::terrain::Terrain>(e).is_some());
+        step(&mut app, &mut link, GenCommand::Undo);
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        assert_eq!(
+            record_named(&app, &name).shape,
+            Some(wt::Shape::Plane { x: 10.0, z: 12.0 })
+        );
+    }
+
+    /// The blockout's region volumes and hero slots are markers a player
+    /// walks through: no collider, where a box placed by
+    /// `gen_spawn_primitive` gets one.
+    #[cfg(feature = "physics")]
+    #[test]
+    fn blockout_volumes_have_no_collider() {
+        let (mut app, mut link) = lone_boat("blockout-no-collider");
+        app.add_systems(
+            Update,
+            crate::physics::auto_collider_system.after(process_gen_commands),
+        );
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [
+                {"id": "a", "bounds": {"center": [10.0, 0.0], "size": [8.0, 6.0]},
+                 "hero_slots": [{"position": [10.0, 0.0, 0.0], "size": [2.0, 3.0, 4.0],
+                                 "role": "landmark"}]},
+            ],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: false,
+                generate_paths: false,
+            },
+        );
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnPrimitive(spawn_cmd("crate", None)),
+        );
+        app.update();
+        let names: Vec<String> = app
+            .world()
+            .resource::<NameRegistry>()
+            .all_names()
+            .map(|(n, _)| n.to_string())
+            .filter(|n| n.starts_with("blockout_region_a") || n.starts_with("blockout_hero_a"))
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        for name in &names {
+            let e = live_named(&app, name).unwrap();
+            assert!(
+                app.world().get::<avian3d::prelude::Collider>(e).is_none(),
+                "{name} is solid"
+            );
+        }
+        let e = live_named(&app, "crate").unwrap();
+        assert!(app.world().get::<avian3d::prelude::Collider>(e).is_some());
+    }
+
+    /// The blockout's region volumes and hero slots are boxes, and keep
+    /// their shape through an edit and its undo.
+    #[test]
+    fn blockout_volumes_are_boxes() {
+        let (mut app, mut link) = lone_boat("blockout-boxes");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "flat"},
+            "regions": [
+                {"id": "a", "bounds": {"center": [10.0, 0.0], "size": [8.0, 6.0]},
+                 "hero_slots": [{"position": [10.0, 0.0, 0.0], "size": [2.0, 3.0, 4.0],
+                                 "role": "landmark"}]},
+            ],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: true,
+                generate_terrain: false,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        let named = |app: &App, prefix: &str| {
+            app.world()
+                .resource::<NameRegistry>()
+                .all_names()
+                .map(|(n, _)| n.to_string())
+                .find(|n| n.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no {prefix}*"))
+        };
+        let region = named(&app, "blockout_region_a");
+        let hero = named(&app, "blockout_hero_a");
+        let we = record_named(&app, &region);
+        assert_eq!(
+            we.shape,
+            Some(wt::Shape::Cuboid {
+                x: 8.0,
+                y: 10.0,
+                z: 6.0
+            })
+        );
+        assert_eq!(we.transform.position, [10.0, 5.0, 0.0]);
+        let mat = we.material.unwrap();
+        assert_eq!(mat.alpha_mode, Some(wt::AlphaModeDef::Blend));
+        assert_eq!(mat.unlit, Some(true));
+        assert_eq!(
+            record_named(&app, &hero).shape,
+            Some(wt::Shape::Cuboid {
+                x: 2.0,
+                y: 3.0,
+                z: 4.0
+            })
+        );
+        let e = live_named(&app, &region).unwrap();
+        assert!(
+            app.world()
+                .get::<crate::worldgen::BlockoutVolume>(e)
+                .is_some()
+        );
+        let modify: ModifyEntityCmd = serde_json::from_value(serde_json::json!({
+            "name": region, "position": [0.0, 5.0, 0.0],
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::ModifyEntity(modify));
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let we = record_named(&app, &region);
+        assert_eq!(we.transform.position, [10.0, 5.0, 0.0]);
+        assert!(matches!(we.shape, Some(wt::Shape::Cuboid { .. })));
     }
 }
