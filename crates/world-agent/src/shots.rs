@@ -15,7 +15,11 @@
 //! - **The line** runs between the two on the ground and is never stored:
 //!   it is derived from the subjects, as `line-crossed` derives it. Every
 //!   new camera stands on one side of it: a named camera's, else the
-//!   scene's first shot on either figure's, else the left of A → B.
+//!   scene's first shot on either figure's, else the right of A looking at
+//!   B (+Y up, right-handed: with B along +X, the right is +Z).
+//! - **The reverse** mirrors a shot across the perpendicular bisector of
+//!   the line and keeps its height above its subject, so it stands at the
+//!   partner's height: it is the shot a coverage made for the partner.
 //! - **Rounding.** Positions, aim points and the master's focus distance
 //!   are rounded once, at the end, to 1 mm.
 
@@ -100,7 +104,7 @@ pub struct Proposal {
     /// Which side of the line A → B the cameras stand on: 1 or −1 (0 for a
     /// reverse whose source stands on the line).
     pub side: i32,
-    /// The subjects on the ground.
+    /// The subjects on the ground, rounded to 1 mm like the positions.
     pub line: [V3; 2],
 }
 
@@ -189,13 +193,46 @@ fn entity<'a>(
     referenced(world, reference).ok_or_else(|| format!("no entity is named \"{reference}\""))
 }
 
-/// A subject resolved to its figure's head: the child named `<name>.head`.
-fn subject<'a>(world: &'a wt::WorldManifest, given: &'a wt::WorldEntity) -> Subject<'a> {
+/// An entity of the authored document, as the sampled `world` has it. A
+/// placed copy's part exists only once the copies are expanded, and a batch
+/// that names one is refused by the authority: it is refused here first.
+fn authored<'w>(
+    manifest: &wt::WorldManifest,
+    world: &'w wt::WorldManifest,
+    reference: &str,
+) -> Result<&'w wt::WorldEntity, String> {
+    let Some(given) = referenced(manifest, reference) else {
+        return Err(match referenced(world, reference) {
+            Some(part) => format!(
+                "{} is a part of a placed copy, not an entity of the document: name an authored entity, such as the copy itself",
+                part.name.as_str()
+            ),
+            None => format!("no entity is named \"{reference}\""),
+        });
+    };
+    world
+        .entities
+        .iter()
+        .find(|e| e.id == given.id)
+        .ok_or_else(|| format!("no entity is named \"{reference}\""))
+}
+
+/// A subject resolved to its figure's head: the authored child named
+/// `<name>.head`.
+fn subject<'a>(
+    manifest: &wt::WorldManifest,
+    world: &'a wt::WorldManifest,
+    given: &'a wt::WorldEntity,
+) -> Subject<'a> {
     let head = format!("{}.head", given.name.as_str());
     let aimed = world
         .entities
         .iter()
-        .find(|e| e.parent == Some(given.id) && e.name.as_str() == head)
+        .find(|e| {
+            e.parent == Some(given.id)
+                && e.name.as_str() == head
+                && manifest.entities.iter().any(|a| a.id == e.id)
+        })
         .unwrap_or(given);
     Subject {
         given,
@@ -229,7 +266,8 @@ fn line(a: &Subject<'_>, b: &Subject<'_>) -> Result<(V3, V3), String> {
     Ok((u, m))
 }
 
-/// The ground's left of a direction on it: the side `+1` stands on.
+/// The ground's right of a direction on it, +Y up: the side `+1` stands on.
+/// Facing +X, it is +Z.
 fn normal(u: V3) -> V3 {
     [-u[2], 0.0, u[0]]
 }
@@ -353,9 +391,11 @@ fn grid(v: V3) -> [i64; 3] {
 }
 
 /// "Within 1 mm": on the millimetre grid, at most [`SAME_PLACE_MM`] apart on
-/// every axis. A reverse rounds once after reflecting, and so lands at most
-/// that far from the shot a coverage made for the partner, on a line at any
-/// angle (up to 1.414 mm in a straight line).
+/// every axis. A reverse rounds once after reflecting and after moving to
+/// the partner's height, and so lands at most that far from the shot a
+/// coverage made for the partner, on a line at any angle and with the
+/// subjects at any heights (up to 1.414 mm in a straight line: the height
+/// is exact).
 fn within_mm(a: V3, b: V3) -> bool {
     let (a, b) = (grid(a), grid(b));
     (0..3).all(|axis| (a[axis] - b[axis]).abs() <= SAME_PLACE_MM)
@@ -365,13 +405,14 @@ fn name_ref(entity: &wt::WorldEntity) -> wt::EntityRef {
     wt::EntityRef::Name(entity.name.as_str().to_string())
 }
 
-/// A camera entity, spawned: its transform's position, the camera, the shot.
-fn spawn(name: &str, position: V3, camera: &cinema::CameraComponent, shot: Value) -> Value {
+/// A camera entity, spawned: its transform's position, the camera block,
+/// the shot.
+fn spawn(name: &str, position: V3, camera: Value, shot: Value) -> Value {
     json!({"SpawnEntity": {"entity": {
         "name": name,
         "transform": {"position": position, "rotation_degrees": [0.0, 0.0, 0.0]},
         (cinema::EXTENSION_NAME): {
-            "camera": cinema::camera_json(camera),
+            "camera": camera,
             "shot": shot,
         },
     }}})
@@ -396,16 +437,18 @@ fn on_subject(subject: &Subject<'_>) -> cinema::CameraComponent {
 
 fn coverage(manifest: &wt::WorldManifest, ask: &Coverage) -> Result<Proposal, String> {
     valid_scene(&ask.scene)?;
-    let in_s = crate::lint::checked_time(ask.in_s).map_err(|e| format!("in_s: {e}"))?;
-    let out_s = crate::lint::checked_time(ask.out_s).map_err(|e| format!("out_s: {e}"))?;
+    let in_s = crate::lint::checked_time(ask.in_s)
+        .map_err(|_| "in_s is a number of seconds, zero or more".to_string())?;
+    let out_s = crate::lint::checked_time(ask.out_s)
+        .map_err(|_| "out_s is a number of seconds, zero or more".to_string())?;
     if in_s > out_s {
         return Err(format!(
             "in_s ({in_s}) is after out_s ({out_s}): a shot ends after it starts"
         ));
     }
     let world = sampled(manifest, ask.time_s.unwrap_or(in_s))?;
-    let a = subject(&world, entity(&world, &ask.a)?);
-    let b = subject(&world, entity(&world, &ask.b)?);
+    let a = subject(manifest, &world, authored(manifest, &world, &ask.a)?);
+    let b = subject(manifest, &world, authored(manifest, &world, &ask.b)?);
     let (u, m) = line(&a, &b)?;
     let n = normal(u);
     let (a0, b0) = (a.ground(), b.ground());
@@ -415,7 +458,7 @@ fn coverage(manifest: &wt::WorldManifest, ask: &Coverage) -> Result<Proposal, St
     // figure's, else +1.
     let deciding = match &ask.side {
         Some(side) => {
-            let camera = entity(&world, side)?;
+            let camera = authored(manifest, &world, side)?;
             if cinema::CameraComponent::of(camera).is_none() {
                 return Err(format!(
                     "side {} is not a camera: it carries no `{}.camera`",
@@ -517,31 +560,31 @@ fn coverage(manifest: &wt::WorldManifest, ask: &Coverage) -> Result<Proposal, St
         spawn(
             &names[0],
             mm3(master_at),
-            &master,
+            cinema::camera_json(&master),
             shot(0, "WS", format!("Two-shot: {a_given} and {b_given}")),
         ),
         spawn(
             &names[1],
             mm3(over(&a, &b)),
-            &on_subject(&a),
+            cinema::camera_json(&on_subject(&a)),
             shot(1, "OTS", format!("Over {b_given} on {a_given}")),
         ),
         spawn(
             &names[2],
             mm3(over(&b, &a)),
-            &on_subject(&b),
+            cinema::camera_json(&on_subject(&b)),
             shot(2, "OTS", format!("Over {a_given} on {b_given}")),
         ),
         spawn(
             &names[3],
             mm3(single(&a, &b)),
-            &on_subject(&a),
+            cinema::camera_json(&on_subject(&a)),
             shot(3, "MCU", format!("Single on {a_given}")),
         ),
         spawn(
             &names[4],
             mm3(single(&b, &a)),
-            &on_subject(&b),
+            cinema::camera_json(&on_subject(&b)),
             shot(4, "MCU", format!("Single on {b_given}")),
         ),
     ];
@@ -557,7 +600,7 @@ fn coverage(manifest: &wt::WorldManifest, ask: &Coverage) -> Result<Proposal, St
         ops,
         subjects: [a.name().to_string(), b.name().to_string()],
         side: sigma as i32,
-        line: [a0, b0],
+        line: [mm3(a0), mm3(b0)],
     })
 }
 
@@ -621,43 +664,56 @@ fn reverse(manifest: &wt::WorldManifest, ask: &Reverse) -> Result<Proposal, Stri
         at: cinema::world_origin(x_entity, &world),
     };
     let y = match &ask.partner {
-        Some(partner) => subject(&world, entity(&world, partner)?),
+        Some(partner) => subject(manifest, &world, authored(manifest, &world, partner)?),
         None => {
-            // The one subject of another figure the scene's other shots aim at.
-            let others: BTreeSet<u64> = scene_shots(&world, scene)
+            // The one other figure the scene's other shots aim at, by the
+            // lint's rule: a root and its head are one subject.
+            let aimed: Vec<&wt::WorldEntity> = scene_shots(&world, scene)
                 .into_iter()
                 .filter(|shot| shot.id != source.id)
                 .filter_map(|shot| aimed_at(shot, &world))
                 .filter(|s| figure(s.name.as_str()) != figure(x.name()))
-                .map(|s| s.id.0)
                 .collect();
-            if others.len() != 1 {
+            let figures: BTreeSet<&str> = aimed.iter().map(|s| figure(s.name.as_str())).collect();
+            if figures.len() != 1 {
                 return Err(format!(
                     "scene {scene}'s other shots aim at {} subject{} besides {}: name the partner (partner)",
-                    others.len(),
-                    if others.len() == 1 { "" } else { "s" },
+                    figures.len(),
+                    if figures.len() == 1 { "" } else { "s" },
                     x.name()
                 ));
             }
-            let id = others.into_iter().next().unwrap_or_default();
-            let aimed = world
-                .entities
-                .iter()
-                .find(|e| e.id.0 == id)
-                .ok_or("the partner is gone")?;
-            Subject {
-                given: aimed,
-                aimed,
-                at: cinema::world_origin(aimed, &world),
+            // The figure's own entity stands for its head, as a given
+            // partner does; else the one aimed at.
+            let root = figures.first().and_then(|name| {
+                manifest
+                    .entities
+                    .iter()
+                    .find(|e| e.name.as_str() == *name)
+                    .and_then(|e| world.entities.iter().find(|w| w.id == e.id))
+            });
+            match root {
+                Some(root) => subject(manifest, &world, root),
+                None => {
+                    let first = aimed[0];
+                    Subject {
+                        given: first,
+                        aimed: first,
+                        at: cinema::world_origin(first, &world),
+                    }
+                }
             }
         }
     };
     let (u, m) = line(&x, &y)?;
 
-    // The reflection across the perpendicular bisector, height kept.
+    // The reflection across the perpendicular bisector, at the partner's
+    // height: the camera keeps its height above its subject, so the reverse
+    // is the shot a coverage made for the partner.
+    let lift = y.at[1] - x.at[1];
     let reflect = |p: V3| -> V3 {
         let k = 2.0 * dot(sub(p, m), u);
-        [p[0] - k * u[0], p[1], p[2] - k * u[2]]
+        [p[0] - k * u[0], p[1] + lift, p[2] - k * u[2]]
     };
     let c = source.transform.position.map(f64::from);
     let stored = manifest
@@ -680,17 +736,27 @@ fn reverse(manifest: &wt::WorldManifest, ask: &Reverse) -> Result<Proposal, Stri
     }
 
     let (names, order) = next_names(&world, scene, 1)?;
-    let mut camera = component.clone();
-    camera.aim_entity = Some(name_ref(y.aimed));
-    let focus_on_x = camera
+    // S's camera block as written, every key of it kept: only the aim, the
+    // aim entity and (when it was X) the focus entity change.
+    let mut camera = manifest
+        .entities
+        .iter()
+        .find(|e| e.id == source.id)
+        .and_then(|e| e.extra.get(cinema::EXTENSION_NAME)?.get("camera").cloned())
+        .unwrap_or_else(|| cinema::camera_json(&component));
+    let partner = json!(y.aimed.name.as_str());
+    camera["aim_entity"] = partner.clone();
+    let focus_on_x = component
         .focus_entity
         .as_ref()
         .and_then(|reference| cinema::entity_of(reference, &world))
         .is_some_and(|focus| focus.id == x.aimed.id);
     if focus_on_x {
-        camera.focus_entity = Some(name_ref(y.aimed));
+        camera["focus_entity"] = partner;
     }
-    camera.aim = camera.aim.map(|aim| mm3(reflect(aim)));
+    if let Some(aim) = component.aim {
+        camera["aim"] = json!(mm3(reflect(aim)));
+    }
     let mut new_shot = shot.clone();
     new_shot["order"] = json!(order);
     new_shot["description"] = json!(format!("Reverse of {s_name}"));
@@ -709,10 +775,10 @@ fn reverse(manifest: &wt::WorldManifest, ask: &Reverse) -> Result<Proposal, Stri
             x.said(),
             y.said()
         ),
-        ops: vec![spawn(&names[0], at, &camera, new_shot)],
+        ops: vec![spawn(&names[0], at, camera, new_shot)],
         subjects: [x.name().to_string(), y.name().to_string()],
         side,
-        line: [x.ground(), y.ground()],
+        line: [mm3(x.ground()), mm3(y.ground())],
     })
 }
 
@@ -1489,5 +1555,171 @@ mod tests {
         let from_json = propose_json(&world, &Ask::Coverage(covered("MAYA", "KAI"))).unwrap();
         assert_eq!(from_json, coverage_of(&stage(), covered("MAYA", "KAI")));
         assert!(propose_json(&json!([]), &Ask::Coverage(covered("MAYA", "KAI"))).is_err());
+    }
+
+    fn set_position(manifest: &mut wt::WorldManifest, name: &str, at: [f32; 3]) {
+        manifest
+            .entities
+            .iter_mut()
+            .find(|e| e.name.as_str() == name)
+            .unwrap()
+            .transform
+            .position = at;
+    }
+
+    /// With the heads at 1.6 and 1.2 on a line along no axis, each reverse
+    /// stands at its partner's height: it is the coverage's partner shot to
+    /// 1 mm on every axis, aim included, and so that shot is the duplicate it
+    /// refuses.
+    #[test]
+    fn at_different_heights_a_reverse_is_the_partner_shot_and_its_duplicate_is_refused() {
+        let mut manifest = stage();
+        set_position(&mut manifest, "MAYA", [0.31, 0.0, -0.27]);
+        set_position(&mut manifest, "KAI", [1.43, 0.0, 0.94]);
+        set_position(&mut manifest, "KAI.head", [0.0, 1.2, 0.0]);
+        let proposal = coverage_of(&manifest, covered("MAYA", "KAI"));
+        assert_eq!(position(&proposal, "4C")[1], 1.2);
+        assert_eq!(position(&proposal, "4E")[1], 1.2);
+        let covered = applied(&manifest, &proposal);
+        for (source, partner_shot) in [("4B", "4C"), ("4C", "4B"), ("4D", "4E"), ("4E", "4D")] {
+            let said = reverse_of(&covered, source, None).unwrap_err();
+            assert!(said.contains(partner_shot), "{source}: {said}");
+            let reverse = reverse_of(&without(&covered, partner_shot), source, None).unwrap();
+            let made = &reverse.ops[0]["SpawnEntity"]["entity"];
+            let at = v3(&made["transform"]["position"]);
+            let expected = position(&proposal, partner_shot);
+            assert!(
+                within_mm(at, expected),
+                "{source}: {at:?} against {expected:?}"
+            );
+            assert_eq!(at[1], expected[1], "{source}: the height is exact");
+            let aim = v3(&made[cinema::EXTENSION_NAME]["camera"]["aim"]);
+            let partner_aim = v3(&camera(&proposal, partner_shot)["aim"]);
+            assert!(within_mm(aim, partner_aim), "{source}: {aim:?}");
+        }
+    }
+
+    /// A camera raised above its subject stays that far above the partner,
+    /// and so does its aim point.
+    #[test]
+    fn a_reverse_keeps_its_height_above_its_subject() {
+        let mut manifest = stage();
+        set_position(&mut manifest, "KAI.head", [0.0, 1.2, 0.0]);
+        let mut high = shot_camera(30, "4A", [1.795, 1.9, 1.44], "MAYA.head", "4", 1);
+        high.extra.get_mut(cinema::EXTENSION_NAME).unwrap()["camera"]["aim"] =
+            json!([-0.7, 1.9, 0.0]);
+        manifest.entities.push(high);
+        let reverse = reverse_of(&manifest, "4A", Some("KAI")).unwrap();
+        // 0.3 m above MAYA's head at 1.6 is 0.3 m above KAI's at 1.2.
+        assert_eq!(position(&reverse, "4B"), [-1.795, 1.5, 1.44]);
+        assert_eq!(v3(&camera(&reverse, "4B")["aim"]), [0.7, 1.5, 0.0]);
+    }
+
+    /// A placed copy's part is not an entity of the document: a batch that
+    /// names it would be refused, so it is refused as a subject, in a line.
+    #[test]
+    fn a_placed_copys_part_is_refused_as_a_subject() {
+        let manifest: wt::WorldManifest = serde_json::from_value(json!({
+            "version": 3,
+            "meta": {"name": "placed"},
+            "next_entity_id": 10,
+            "creations": [{"id": 1, "name": "person", "bbox_half": [0.3, 0.9, 0.3], "parts": [
+                {"id": 1, "name": "body", "transform": {"position": [0, 0.85, 0]},
+                 "shape": {"Capsule": {"radius": 0.25, "half_length": 0.6}}},
+                {"id": 2, "name": "head", "transform": {"position": [0, 1.6, 0]},
+                 "shape": {"Sphere": {"radius": 0.12}}}
+            ]}],
+            "entities": [
+                {"id": 3, "name": "MAYA", "instance_of": {"creation": 1},
+                 "transform": {"position": [-0.7, 0, 0]}},
+                {"id": 4, "name": "KAI", "instance_of": {"creation": 1},
+                 "transform": {"position": [0.7, 0, 0]}}
+            ]
+        }))
+        .unwrap();
+        let said =
+            propose(&manifest, &Ask::Coverage(covered("MAYA/head", "KAI/head"))).unwrap_err();
+        assert_eq!(
+            said,
+            "MAYA/head is a part of a placed copy, not an entity of the document: name an authored entity, such as the copy itself"
+        );
+        // The copies themselves are authored, and accepted.
+        let proposal = coverage_of(&manifest, covered("MAYA", "KAI"));
+        assert_eq!(camera(&proposal, "4B")["aim_entity"], "MAYA");
+    }
+
+    /// A reverse copies its source's camera block whole: keys the typed
+    /// component does not model are kept, and only the aim, the aim entity
+    /// and the focus entity on X change.
+    #[test]
+    fn a_reverse_keeps_every_key_of_its_sources_camera() {
+        let base = stage();
+        let mut covered = without(
+            &applied(&base, &coverage_of(&base, covered("MAYA", "KAI"))),
+            "4E",
+        );
+        let block = covered
+            .entities
+            .iter_mut()
+            .find(|e| e.name.as_str() == "4D")
+            .unwrap()
+            .extra
+            .get_mut(cinema::EXTENSION_NAME)
+            .unwrap();
+        block["camera"]["lens_note"] = json!("vintage");
+        block["camera"]["f_stop"] = json!(2.8);
+        block["shot"]["take"] = json!(3);
+        let reverse = reverse_of(&covered, "4D", None).unwrap();
+        let made = camera(&reverse, "4E");
+        assert_eq!(made["lens_note"], "vintage");
+        assert_eq!(made["f_stop"], 2.8);
+        assert_eq!(made["aim_entity"], "KAI.head");
+        assert_eq!(made["focus_entity"], "KAI.head");
+        assert_eq!(v3(&made["aim"]), [0.7, 1.6, 0.0]);
+        assert_eq!(shot(&reverse, "4E")["take"], 3);
+    }
+
+    /// The scene's other shots aiming at KAI and at KAI.head aim at one
+    /// subject, as the lint counts them: the partner is KAI's head.
+    #[test]
+    fn a_root_and_its_head_are_one_partner() {
+        let base = stage();
+        let mut gap = without(
+            &applied(&base, &coverage_of(&base, covered("MAYA", "KAI"))),
+            "4E",
+        );
+        gap.entities
+            .push(shot_camera(40, "4F", [0.7, 1.6, 3.0], "KAI", "4", 6));
+        let reverse = reverse_of(&gap, "4D", None).unwrap();
+        assert_eq!(camera(&reverse, "4G")["aim_entity"], "KAI.head");
+        assert_eq!(position(&reverse, "4G"), [-1.795, 1.6, 1.44]);
+        // With only the root aimed at, the partner is still its head.
+        let root_only = without(&gap, "4C");
+        let reverse = reverse_of(&root_only, "4D", None).unwrap();
+        assert_eq!(camera(&reverse, "4G")["aim_entity"], "KAI.head");
+    }
+
+    /// --in and --out are refused in their own names.
+    #[test]
+    fn a_bad_time_is_refused_in_its_own_name() {
+        let refused = |in_s: f64, out_s: f64| {
+            propose(
+                &stage(),
+                &Ask::Coverage(Coverage {
+                    in_s,
+                    out_s,
+                    ..covered("MAYA", "KAI")
+                }),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            refused(-1.0, 6.0),
+            "in_s is a number of seconds, zero or more"
+        );
+        assert_eq!(
+            refused(0.0, f64::NAN),
+            "out_s is a number of seconds, zero or more"
+        );
     }
 }
