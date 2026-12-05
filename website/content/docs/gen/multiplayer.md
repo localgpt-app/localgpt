@@ -76,7 +76,7 @@ Every session is a package under `~/.local/share/localgpt/gen-workspace/sessions
 - `/undo` takes back your own newest batch; undoing an undo redoes it.
 - `localgpt-gen --host --web --resume <session>` restores a session before guests join.
 - `localgpt-gen --replay <session> [--replay-speed 4]` rebuilds it batch by batch in a window, as a time-lapse; so does `localgpt-app --replay`, with the app's panels.
-- `localgpt gen --export-session <name> [--out x.world]` zips the package into the one-file `.world` other software reads (`localgpt` does this itself, with no window); `--resume` and `--replay` take those archives back.
+- `localgpt gen --export-session <name> [--out x.world]` zips the package into the one-file `.world` other software reads (`localgpt` does this itself, with no window), leaving out the package's own `.live/` (an open app's API token, its screenshots), and any `.git` folder or file and any `.DS_Store` at any depth; every other file goes in, hidden or not; `--resume` and `--replay` take those archives back.
 - A session hosted under a name that already has a package gets a folder of its own (`<name>-2`, …), so one session never writes into another's history; `--resume` of a session under its own name continues it.
 
 ## Beyond the LAN {#beyond-the-lan}

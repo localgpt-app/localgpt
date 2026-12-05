@@ -151,9 +151,14 @@ they never drive the fold.
   newest one, not from `world.ron`.
 - **`--export-session <name> [--out x.world]`** zips the directory as it
   is (entries stored, the walk sorted, so one package zips to one
-  archive); `--resume` and `--replay` extract such an archive to a
-  temporary directory. The archive holds this layout, not the format's: a
-  reader of Open World Format packages finds no `manifest.json` in it.
+  archive), less the package's own `.live/` (an open app's files, never
+  transported), and any `.git` folder or file and any `.DS_Store` at any
+  depth; every other file goes in, hidden or not. `--resume` and `--replay` extract such an archive to
+  a temporary directory. A session's archive holds this layout, not the
+  format's: a reader of Open World Format packages finds no
+  `manifest.json` in it. A format package (a `.world` folder made by
+  `localgpt world init` or opened live), exported the same way, keeps its
+  own layout, `manifest.json` included.
 
 ## Not built
 
