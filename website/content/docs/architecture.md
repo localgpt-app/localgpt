@@ -27,7 +27,7 @@ crates/
 ├── world-export/ # localgpt-world-export — the three.js viewer and HTML export, no Bevy
 ├── world-sync/   # localgpt-world-sync — collaborative rooms: shared document, ops, wire protocol, authority
 ├── world-editor/ # localgpt-world-editor — the non-linear editing model: tips, forks, folds, deltas
-├── world-agent/  # localgpt-world-agent — the live authority, packages, the headless commands, the lint and the phrase resolver, a world at a second, the MCP servers, the shared paths
+├── world-agent/  # localgpt-world-agent — the live authority, packages, the headless commands, the lint and the phrase resolver, the inventory of what a world holds, a world at a second, the MCP servers, the shared paths
 └── relay/        # localgpt-relay — internet reach for collaborative rooms
 
 apps/
@@ -76,7 +76,7 @@ xtask/            # cargo xtask fetch-assets — the one download every app shar
 | `localgpt-world-export` | lib | The three.js viewer (vendored from the format's npm package) and `generate_html`; no Bevy |
 | `localgpt-world-sync` | lib | Shared world document, validated `EditOp`s, the wire protocol, the room authority; no Bevy, no I/O |
 | `localgpt-world-editor` | lib | History as a tree: a branch index, a fold cache fast enough to scrub, deltas between tips |
-| `localgpt-world-agent` | lib | `LiveWorld` (the live authority), packages, the headless commands behind `localgpt world`, `presentation` (a world at a second: its tracks, then its behaviors, which the lint and Gen both draw on), the `Tool` trait and MCP servers (`mcp`, `mcp-http`), the agent's environment, the shared directories |
+| `localgpt-world-agent` | lib | `LiveWorld` (the live authority), packages, the headless commands behind `localgpt world`, `inventory` (what a world holds, grouped by what each thing is, counted, with sizes), `presentation` (a world at a second: its tracks, then its behaviors, which the lint and Gen both draw on), the `Tool` trait and MCP servers (`mcp`, `mcp-http`), the agent's environment, the shared directories |
 | `localgpt-relay` | bin | Forwards WebSocket frames between a host and its guests by room code; never holds world state (not published) |
 
 ## The world format is shared

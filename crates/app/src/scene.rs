@@ -423,6 +423,16 @@ mod tests {
     }
 
     #[test]
+    fn the_view_carries_the_inventory_and_the_page_never_sees_it() {
+        let view = view_of(&harbour(), false, None);
+        let labels: Vec<&str> = view.inventory.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels, ["cylinder", "nothing to draw", "plane"]);
+        let page = serde_json::to_value(&view).unwrap();
+        assert!(page.get("entities").is_some());
+        assert!(page.get("inventory").is_none(), "the shell's alone");
+    }
+
+    #[test]
     fn the_page_gets_the_documents_entities_and_the_world_in_a_few_lines() {
         let world = harbour();
         let view = view_of(&world, true, None);
