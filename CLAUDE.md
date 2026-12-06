@@ -147,7 +147,7 @@ crates/
 ├── world-export/ # localgpt-world-export — the web viewer (three.js) and HTML export, no Bevy
 ├── world-sync/   # localgpt-world-sync — room authority: shared doc, EditOps, presence
 ├── world-editor/ # localgpt-world-editor — the non-linear editing model: tips, forks, folds, deltas (no engine, no I/O)
-├── world-agent/  # localgpt-world-agent — the live authority, headless commands, packages, `lint` and `find` (what an agent checks a world with), `presentation` (a world at a second: tracks, then behaviors), `mcp` (Tool trait + stdio/HTTP servers), `agent_env`, `paths`
+├── world-agent/  # localgpt-world-agent — the live authority, headless commands, packages, `lint` and `find` (what an agent checks a world with), `inventory` (what is in a world, grouped and counted, with sizes), `presentation` (a world at a second: tracks, then behaviors), `mcp` (Tool trait + stdio/HTTP servers), `agent_env`, `paths`
 ├── audio-models/ # localgpt-audio-models — the optional audio models: catalog, installer, stems/notes/tags/match over ONNX Runtime, their MCP tools
 └── relay/        # localgpt-relay — internet reach for collaborative rooms
 

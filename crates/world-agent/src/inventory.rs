@@ -413,17 +413,58 @@ mod tests {
 
     #[test]
     fn most_members_first_then_by_label() {
+        // Light, audio and nothing at one member each: the kinds' own order
+        // is light, audio, nothing; by label it is audio, light, nothing.
+        let mut lamp = WorldEntity::new(4, "lamp");
+        lamp.light = Some(wt::LightDef::default());
+        let mut speaker = WorldEntity::new(5, "speaker");
+        speaker.audio = Some(wind());
         let entities = [
             shaped(1, "s", Shape::Sphere { radius: 1.0 }),
-            shaped(2, "c", cuboid(1.0, 1.0, 1.0)),
-            shaped(3, "t", Shape::Sphere { radius: 1.0 }),
-            WorldEntity::new(4, "empty"),
+            shaped(2, "t", Shape::Sphere { radius: 1.0 }),
+            lamp,
+            speaker,
+            WorldEntity::new(6, "empty"),
         ];
         let labels: Vec<String> = inventory(&entities, &[])
             .into_iter()
             .map(|g| g.label)
             .collect();
-        assert_eq!(labels, ["sphere", "cuboid", "nothing to draw"]);
+        assert_eq!(labels, ["sphere", "audio", "light", "nothing to draw"]);
+    }
+
+    #[test]
+    fn instance_of_wins_over_a_different_creation_id() {
+        let mut copy = WorldEntity::new(1, "copy");
+        copy.instance_of = Some(wt::InstanceOf {
+            creation: CreationId(2),
+            overrides: Vec::new(),
+        });
+        copy.creation_id = Some(CreationId(3));
+        let rows = inventory([&copy], &[creation(2, "lamp_post", [0.0; 3])]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, Kind::Creation(2));
+        assert_eq!(rows[0].instances(), 1);
+    }
+
+    #[test]
+    fn a_creation_wins_over_a_mesh_and_a_shape_over_a_light() {
+        let mut part = WorldEntity::new(1, "part");
+        part.creation_id = Some(CreationId(4));
+        part.mesh_asset = Some(MeshAssetRef::new("statue.glb"));
+        let mut lantern = shaped(2, "lantern", cuboid(0.2, 0.3, 0.2));
+        lantern.light = Some(wt::LightDef::default());
+        let rows = inventory([&part, &lantern], &[]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(kind_of(&part), Kind::Creation(4));
+        assert_eq!(kind_of(&lantern), Kind::Shape("cuboid"));
+        assert!(rows.iter().all(|g| g.kind != Kind::Light));
+        assert!(rows.iter().all(|g| !matches!(g.kind, Kind::Mesh(_))));
+    }
+
+    #[test]
+    fn an_empty_world_has_no_groups() {
+        assert!(inventory(std::iter::empty(), &[]).is_empty());
     }
 
     #[test]
