@@ -7940,12 +7940,14 @@ fn handle_define_creation(
             None => return error(format!("Entity '{name}' not found")),
         }
     }
+    // Under a listed entity as of this frame: a parent an edit earlier in
+    // the frame gave it counts.
     let under_listed = |mut e: Entity| {
         for _ in 0..64 {
-            let Ok(child_of) = params.parent_query.get(e) else {
+            let Some(parent) = parent_now(e, pending, &params.parent_query) else {
                 return false;
             };
-            e = child_of.parent();
+            e = parent;
             if listed.contains(&e) {
                 return true;
             }
@@ -7981,9 +7983,11 @@ fn handle_define_creation(
         ));
     }
 
+    // As the frame has them: one spawned this frame is what its spawn set,
+    // its mesh file included, which the scene does not hold yet.
     let snapshots: Vec<wt::WorldEntity> = members
         .iter()
-        .map(|(name, e, id)| snapshot_entity(name, *e, *id, &snap_queries!(params)))
+        .map(|(name, e, id)| snapshot_now(name, *e, *id, params, pending))
         .collect();
     let id = params.creation_library.next_id();
     let (def, origin) =
@@ -17878,6 +17882,207 @@ mod tests {
             want,
             "after it"
         );
+    }
+
+    /// A creation that replaces a terrain placed in the same frame keeps the
+    /// terrain's mesh file for the undo that brings it back.
+    #[test]
+    fn a_creation_replacing_a_terrain_in_its_frame_keeps_its_file() {
+        let (mut app, mut link) = lone_boat("terrain-define-frame");
+        app.world_mut()
+            .resource_mut::<NextEntityId>()
+            .ensure_at_least(3000);
+        let name = "Terrain_3000";
+        let define: DefineCreationCmd = serde_json::from_value(serde_json::json!({
+            "name": "hill", "entities": [name], "replace": true,
+        }))
+        .unwrap();
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![place("terrain", 0.0), GenCommand::DefineCreation(define)],
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let we = record_named(&app, name);
+        assert!(we.mesh_asset.is_some(), "{we:?}");
+        assert!(runtime_of(&app, name).starts_with("Some"));
+    }
+
+    /// `gen_define_creation` with `replace` takes its members as the frame
+    /// has them: one placed that frame with what it draws, one moved that
+    /// frame where it now is, one moved out from under a listed entity
+    /// that frame not at all, and one put under a listed entity that frame
+    /// once; and its undo brings each back as it was.
+    #[test]
+    fn a_creation_takes_its_members_as_the_frame_has_them() {
+        let mut v = Vec::new();
+        let prim = |spec: serde_json::Value| {
+            GenCommand::SpawnPrimitive(serde_json::from_value(spec).unwrap())
+        };
+        let define = |entities: &[&str]| {
+            GenCommand::DefineCreation(
+                serde_json::from_value(serde_json::json!({
+                    "name": "thing", "entities": entities, "replace": true,
+                }))
+                .unwrap(),
+            )
+        };
+        let spheres = |app: &mut App| {
+            app.world_mut()
+                .query::<&crate::gen3d::registry::ParametricShape>()
+                .iter(app.world())
+                .filter(|p| matches!(p.shape, wt::Shape::Sphere { .. }))
+                .count()
+        };
+        let parent_of = |app: &App, name: &str| {
+            live_named(app, name).and_then(|e| app.world().get::<ChildOf>(e).map(|c| c.parent()))
+        };
+
+        // Placed in the frame: drawn in the creation and after its undo.
+        let (mut app, mut link) = lone_boat("define-placed-frame");
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![
+                prim(
+                    serde_json::json!({"name": "A", "shape": "Sphere", "position": [3.0, 0.0, 0.0]}),
+                ),
+                define(&["A"]),
+            ],
+        );
+        app.update();
+        frame_chk!(
+            v,
+            spheres(&mut app) == 1,
+            "placed: {} spheres in the creation",
+            spheres(&mut app)
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let shape = record_named(&app, "A").shape;
+        frame_chk!(v, shape.is_some(), "placed: after the undo A has no shape");
+
+        // Moved in the frame: where it now is, after the undo too.
+        let (mut app, mut link) = lone_boat("define-moved-frame");
+        step(
+            &mut app,
+            &mut link,
+            prim(serde_json::json!({"name": "A", "shape": "Sphere", "position": [3.0, 0.0, 0.0]})),
+        );
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![
+                modify("A", serde_json::json!({"position": [7.0, 0.0, 1.0]})),
+                define(&["A"]),
+            ],
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let at = live_named(&app, "A")
+            .and_then(|e| app.world().get::<Transform>(e))
+            .map(|t| t.translation);
+        frame_chk!(
+            v,
+            at == Some(Vec3::new(7.0, 0.0, 1.0)),
+            "moved: after the undo A at {at:?}"
+        );
+
+        // Moved out from under a listed entity in the frame: not taken.
+        let (mut app, mut link) = lone_boat("define-out-frame");
+        step(
+            &mut app,
+            &mut link,
+            prim(serde_json::json!({"name": "A", "shape": "Cuboid", "position": [0.0, 0.0, 0.0]})),
+        );
+        step(
+            &mut app,
+            &mut link,
+            prim(
+                serde_json::json!({"name": "B", "shape": "Sphere", "position": [3.0, 0.0, 0.0],
+                                    "parent": "A"}),
+            ),
+        );
+        let mut out = modify_cmd("B");
+        out.parent = Some(None);
+        let answers = frame_answers(
+            &mut app,
+            &mut link,
+            vec![GenCommand::ModifyEntity(out), define(&["A"])],
+        );
+        app.update();
+        let parts = match &answers[1] {
+            GenResponse::CreationDefined { parts, .. } => parts.clone(),
+            other => vec![format!("{other:?}")],
+        };
+        frame_chk!(
+            v,
+            !parts.contains(&"B".to_string()) && live_named(&app, "B").is_some(),
+            "out: parts {parts:?}, B live {}",
+            live_named(&app, "B").is_some()
+        );
+        frame_chk!(
+            v,
+            spheres(&mut app) == 1,
+            "out: {} spheres",
+            spheres(&mut app)
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        frame_chk!(
+            v,
+            live_named(&app, "B").is_some() && parent_of(&app, "B").is_none(),
+            "out: after the undo B under {:?}",
+            parent_of(&app, "B")
+        );
+
+        // Put under a listed entity in the frame: taken once, brought back.
+        let (mut app, mut link) = lone_boat("define-in-frame");
+        step(
+            &mut app,
+            &mut link,
+            prim(serde_json::json!({"name": "A", "shape": "Cuboid", "position": [0.0, 0.0, 0.0]})),
+        );
+        step(
+            &mut app,
+            &mut link,
+            prim(serde_json::json!({"name": "B", "shape": "Sphere", "position": [3.0, 0.0, 0.0]})),
+        );
+        let mut into = modify_cmd("B");
+        into.parent = Some(Some("A".into()));
+        let answers = frame_answers(
+            &mut app,
+            &mut link,
+            vec![GenCommand::ModifyEntity(into), define(&["A"])],
+        );
+        app.update();
+        let parts = match &answers[1] {
+            GenResponse::CreationDefined { parts, .. } => parts.clone(),
+            other => vec![format!("{other:?}")],
+        };
+        let named = app.world().resource::<NameRegistry>().contains_name("B");
+        frame_chk!(
+            v,
+            parts.contains(&"B".to_string()) && !named,
+            "in: parts {parts:?}, B still named {named}"
+        );
+        frame_chk!(
+            v,
+            spheres(&mut app) == 1,
+            "in: {} spheres",
+            spheres(&mut app)
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let a = live_named(&app, "A");
+        frame_chk!(
+            v,
+            a.is_some() && parent_of(&app, "B") == a,
+            "in: after the undo B under {:?}, A is {a:?}",
+            parent_of(&app, "B")
+        );
+        frame_done(v);
     }
 
     /// The other edits whose undo and redo respawn what a placing tool made
