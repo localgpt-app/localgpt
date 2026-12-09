@@ -134,6 +134,116 @@ pub struct UndoStack {
     /// Per edit, by its place in the history: the NPCs its undo brings
     /// back, then those its redo does.
     npcs: std::collections::HashMap<usize, (NpcRestores, NpcRestores)>,
+    /// Per edit, by its place in the history: what a placing tool made the
+    /// entities its undo brings back beside their mesh, then its redo's.
+    placed: std::collections::HashMap<usize, (PlacedRestores, PlacedRestores)>,
+}
+
+/// What a placing tool made an entity beside the mesh its record names:
+/// the parameters its behaviour reads, with the seed resolved, never its
+/// vertices, which the mesh file draws. An undo or redo that brings the
+/// entity back puts this on it again ([`insert_runtime`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Placed {
+    /// What the height query and a terrain follower read.
+    Terrain(crate::terrain::Terrain),
+    Path(crate::terrain::Path),
+    Foliage(crate::terrain::Foliage),
+}
+
+type PlacedRestores = std::collections::HashMap<wt::EntityId, Placed>;
+
+/// Put what a placing tool made on `entity`, and keep it for the rest of
+/// the frame, whose reads of the scene do not see a deferred insert: the
+/// placing tools call this after their spawn, and an undo or redo after
+/// its respawn.
+fn insert_runtime(
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+    entity: Entity,
+    placed: &Placed,
+) {
+    let mut e = commands.entity(entity);
+    match placed {
+        Placed::Terrain(t) => e.insert(t.clone()),
+        Placed::Path(p) => e.insert(p.clone()),
+        Placed::Foliage(f) => e.insert(f.clone()),
+    };
+    pending.placed.insert(entity, placed.clone());
+}
+
+/// What a placing tool made `entity`, as this frame has it.
+fn placed_now(params: &GenCommandParams, pending: &PendingEdits, entity: Entity) -> Option<Placed> {
+    if let Some(placed) = pending.placed.get(&entity) {
+        return Some(placed.clone());
+    }
+    if let Ok((terrain, _)) = params.terrain_q.get(entity) {
+        return Some(Placed::Terrain(terrain.clone()));
+    }
+    if let Ok(path) = params.path_q.get(entity) {
+        return Some(Placed::Path(path.clone()));
+    }
+    params
+        .foliage_q
+        .get(entity)
+        .ok()
+        .map(|f| Placed::Foliage(f.clone()))
+}
+
+/// [`placed_now`] for each of `entities` a placing tool made, by id.
+fn placed_restores(
+    params: &GenCommandParams,
+    pending: &PendingEdits,
+    entities: impl IntoIterator<Item = (wt::EntityId, Entity)>,
+) -> PlacedRestores {
+    entities
+        .into_iter()
+        .filter_map(|(id, entity)| Some((id, placed_now(params, pending, entity)?)))
+        .collect()
+}
+
+/// Record, for an edit just recorded that leaves its entities in the scene
+/// (an edit of them, which its undo and its redo each delete and respawn),
+/// what a placing tool made each entity its undo or redo respawns.
+fn record_placed_kept(params: &mut GenCommandParams, pending: &PendingEdits) {
+    let Some(edit) = params.undo_stack.history.edits.last() else {
+        return;
+    };
+    let (_, mut ids) = deleted_and_spawned(&edit.op);
+    ids.extend(deleted_and_spawned(&edit.inverse).1);
+    let entities: Vec<(wt::EntityId, Entity)> = ids
+        .into_iter()
+        .filter_map(|id| Some((id, params.registry.get_entity_by_id(&id)?)))
+        .collect();
+    let placed = placed_restores(params, pending, entities);
+    params.undo_stack.record_placed(placed.clone(), placed);
+}
+
+/// Put back what a placing tool made each entity the undone or redone op
+/// spawned, where the edit recorded it: the op's records hold the mesh
+/// file, not what was made beside it.
+fn restore_placed(
+    op: &wt::EditOp,
+    placed: &PlacedRestores,
+    registry: &NameRegistry,
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+) {
+    match op {
+        wt::EditOp::Batch { ops } => {
+            for op in ops {
+                restore_placed(op, placed, registry, commands, pending);
+            }
+        }
+        wt::EditOp::SpawnEntity { entity: we } => {
+            if let Some(restore) = placed.get(&we.id)
+                && let Some(entity) = registry.get_entity_by_id(&we.id)
+            {
+                insert_runtime(commands, pending, entity, restore);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What makes an entity an NPC, which its record does not hold: an undo or
@@ -258,6 +368,7 @@ impl UndoStack {
         // Pushing drops the edits after the cursor; their NPCs go with them.
         let cursor = self.history.cursor;
         self.npcs.retain(|&index, _| index < cursor);
+        self.placed.retain(|&index, _| index < cursor);
         self.history.push(op, inverse, author);
         self.revision += 1;
     }
@@ -271,11 +382,40 @@ impl UndoStack {
         }
     }
 
+    /// What a placing tool made the entities the edit just recorded brings
+    /// back, on undo and on redo.
+    fn record_placed(&mut self, undo: PlacedRestores, redo: PlacedRestores) {
+        if let Some(index) = self.history.edits.len().checked_sub(1)
+            && !(undo.is_empty() && redo.is_empty())
+        {
+            self.placed.insert(index, (undo, redo));
+        }
+    }
+
     /// Replace the whole history (world load / clear) and advance the revision.
     pub fn reset(&mut self, history: wt::EditHistory) {
         self.history = history;
         self.npcs.clear();
+        self.placed.clear();
         self.revision += 1;
+    }
+
+    /// What the edit just undone brings back of the placing tools'.
+    fn undone_placed(&self) -> PlacedRestores {
+        self.placed
+            .get(&self.history.cursor)
+            .map(|(undo, _)| undo.clone())
+            .unwrap_or_default()
+    }
+
+    /// What the edit just redone brings back of the placing tools'.
+    fn redone_placed(&self) -> PlacedRestores {
+        self.history
+            .cursor
+            .checked_sub(1)
+            .and_then(|index| self.placed.get(&index))
+            .map(|(_, redo)| redo.clone())
+            .unwrap_or_default()
     }
 
     /// The NPCs the edit just undone brings back.
@@ -923,6 +1063,8 @@ struct GenCommandParams<'w, 's> {
     player_scheme_configs: ResMut<'w, Assets<crate::character::player::PlayerSchemeConfig>>,
     player_camera_query: Query<'w, 's, &'static mut crate::character::PlayerCamera>,
     terrain_q: Query<'w, 's, (&'static crate::terrain::Terrain, &'static Transform)>,
+    path_q: Query<'w, 's, &'static crate::terrain::Path>,
+    foliage_q: Query<'w, 's, &'static crate::terrain::Foliage>,
     npc_behaviors: Query<'w, 's, &'static mut crate::character::npc::NpcBehavior>,
     npcs: Query<'w, 's, &'static crate::character::npc::Npc>,
     dialogues: Query<'w, 's, &'static crate::character::DialogueTree>,
@@ -1098,6 +1240,7 @@ fn process_gen_commands(
                             .undo_stack
                             .record_npcs([(id, before)].into(), [(id, after)].into());
                     }
+                    record_placed_kept(&mut params, &pending);
                 }
                 resp
             }
@@ -1142,7 +1285,7 @@ fn process_gen_commands(
                     ) {
                         Ok(added) => {
                             let entity_id = added[0].id.0;
-                            record_replace(&mut params, Vec::new(), added, NpcRestores::new());
+                            record_replace(&mut params, Vec::new(), added, Removed::default());
                             GenResponse::Spawned {
                                 name: cmd.name,
                                 entity_id,
@@ -1157,9 +1300,9 @@ fn process_gen_commands(
                     message: format!("Entity '{}' not found", name),
                 },
                 Some(root) => {
-                    let (removed, npcs) =
+                    let (removed, kept) =
                         delete_subtree(root, &mut params, &mut commands, &pending);
-                    record_replace(&mut params, removed, Vec::new(), npcs);
+                    record_replace(&mut params, removed, Vec::new(), kept);
                     GenResponse::Deleted { name }
                 }
             },
@@ -1311,6 +1454,7 @@ fn process_gen_commands(
                         None,
                     );
                     params.undo_stack.record_npcs(undo_npcs, redo_npcs);
+                    record_placed_kept(&mut params, &pending);
                 }
 
                 GenResponse::BatchResult {
@@ -1331,20 +1475,20 @@ fn process_gen_commands(
                 }
                 let mut results = Vec::with_capacity(names.len());
                 let mut removed = Vec::new();
-                let mut removed_npcs = NpcRestores::new();
+                let mut kept = Removed::default();
                 for name in names {
                     // Already gone with an entity it was under.
                     let Some(root) = params.registry.get_entity(&name) else {
                         results.push(format!("Deleted: {} (with its parent)", name));
                         continue;
                     };
-                    let (records, npcs) =
+                    let (records, also) =
                         delete_subtree(root, &mut params, &mut commands, &pending);
                     removed.extend(records);
-                    removed_npcs.extend(npcs);
+                    kept.extend(also);
                     results.push(format!("Deleted: {}", name));
                 }
-                record_replace(&mut params, removed, Vec::new(), removed_npcs);
+                record_replace(&mut params, removed, Vec::new(), kept);
 
                 GenResponse::BatchResult {
                     results,
@@ -1884,6 +2028,7 @@ fn process_gen_commands(
                     );
                     let npcs = npc_restores(&params, &pending, [(id, e)]);
                     params.undo_stack.record_npcs(npcs.clone(), npcs);
+                    record_placed_kept(&mut params, &pending);
                 }
                 resp
             }
@@ -1934,6 +2079,7 @@ fn process_gen_commands(
                     );
                     let npcs = npc_restores(&params, &pending, [(id, e)]);
                     params.undo_stack.record_npcs(npcs.clone(), npcs);
+                    record_placed_kept(&mut params, &pending);
                 }
                 resp
             }
@@ -2199,6 +2345,7 @@ fn process_gen_commands(
                         cleared.push((id, *ent));
                     }
                 }
+                let cleared_placed = placed_restores(&params, &pending, cleared.iter().copied());
                 let cleared_npcs = npc_restores(&params, &pending, cleared);
 
                 let resp = handle_clear_scene(
@@ -2232,6 +2379,9 @@ fn process_gen_commands(
                     params
                         .undo_stack
                         .record_npcs(cleared_npcs, NpcRestores::new());
+                    params
+                        .undo_stack
+                        .record_placed(cleared_placed, PlacedRestores::new());
                 }
 
                 // Tours are world-level metadata (not individual entities),
@@ -2727,7 +2877,12 @@ fn process_gen_commands(
                         &mut pending,
                     )
                 };
-                commands.entity(entity).insert(terrain);
+                insert_runtime(
+                    &mut commands,
+                    &mut pending,
+                    entity,
+                    &Placed::Terrain(terrain),
+                );
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -2816,9 +2971,12 @@ fn process_gen_commands(
                     &mut commands,
                     &mut pending,
                 );
-                commands
-                    .entity(entity)
-                    .insert(crate::terrain::Path { width: p.width });
+                insert_runtime(
+                    &mut commands,
+                    &mut pending,
+                    entity,
+                    &Placed::Path(crate::terrain::Path { width: p.width }),
+                );
                 GenResponse::Spawned {
                     name,
                     entity_id: wid.0,
@@ -2864,9 +3022,14 @@ fn process_gen_commands(
                     &mut commands,
                     &mut pending,
                 );
-                commands.entity(entity).insert(crate::terrain::Foliage {
-                    foliage_type: p.foliage_type,
-                });
+                insert_runtime(
+                    &mut commands,
+                    &mut pending,
+                    entity,
+                    &Placed::Foliage(crate::terrain::Foliage {
+                        foliage_type: p.foliage_type,
+                    }),
+                );
                 // A history entry like any spawn's; its record names the
                 // file, so an undo, a redo and a save keep every instance.
                 GenResponse::FoliageSpawned {
@@ -3423,8 +3586,8 @@ fn process_gen_commands(
                         &params.registry,
                         &mut params.next_entity_id,
                     );
+                    let terrain = Placed::Terrain(terrain_component(&tp));
                     let markers = (
-                        terrain_component(&tp),
                         crate::worldgen::BlockoutGenerated {
                             region_id: "_terrain".to_string(),
                             pass: "terrain".to_string(),
@@ -3444,6 +3607,7 @@ fn process_gen_commands(
                             &mut pending,
                         );
                         commands.entity(entity).insert(markers);
+                        insert_runtime(&mut commands, &mut pending, entity, &terrain);
                         entities_spawned += 1;
                     } else {
                         let material = StandardMaterial {
@@ -3469,6 +3633,7 @@ fn process_gen_commands(
                                     &mut pending,
                                 );
                                 commands.entity(entity).insert(markers);
+                                insert_runtime(&mut commands, &mut pending, entity, &terrain);
                                 entities_spawned += 1;
                             }
                             Err(e) => {
@@ -3981,6 +4146,7 @@ fn process_gen_commands(
                         None,
                     );
                     params.undo_stack.record_npcs(npcs_undo, npcs_redo);
+                    record_placed_kept(&mut params, &pending);
                 }
 
                 GenResponse::BulkModified {
@@ -5275,6 +5441,10 @@ fn process_gen_commands(
                         );
                         let npcs = npc_restores(&params, &pending, [(id, bevy_ent)]);
                         params.undo_stack.record_npcs(NpcRestores::new(), npcs);
+                        let placed = placed_restores(&params, &pending, [(id, bevy_ent)]);
+                        params
+                            .undo_stack
+                            .record_placed(PlacedRestores::new(), placed);
                     }
                 }
             }
@@ -6868,6 +7038,10 @@ pub(crate) struct PendingEdits {
     /// `gen_set_tier`, or a respawn putting them back), whose inserts are
     /// deferred.
     marks: std::collections::HashMap<Entity, KeptMarks>,
+    /// What a placing tool made an entity this frame, by its spawn or by a
+    /// respawn putting it back ([`insert_runtime`]), whose insert is
+    /// deferred.
+    placed: std::collections::HashMap<Entity, Placed>,
 }
 
 impl PendingEdits {
@@ -7799,8 +7973,9 @@ fn handle_define_creation(
         if params.registry.contains_name(&name) && !members.iter().any(|(n, _, _)| *n == name) {
             return error(format!("An entity named '{name}' already exists"));
         }
-        let removed_npcs =
-            npc_restores(params, pending, members.iter().map(|(_, e, id)| (*id, *e)));
+        let entities: Vec<(wt::EntityId, Entity)> =
+            members.iter().map(|(_, e, id)| (*id, *e)).collect();
+        let kept = Removed::of(params, pending, &entities);
         for (name, _, id) in &members {
             params.registry.remove_by_name(name);
             params.dirty_tracker.mark_dirty(*id);
@@ -7818,7 +7993,7 @@ fn handle_define_creation(
             Err(message) => return error(message),
         };
         // Undo puts the originals back (the creation stays defined).
-        record_replace(params, snapshots, added, removed_npcs);
+        record_replace(params, snapshots, added, kept);
         instance = Some(name);
     }
     GenResponse::CreationDefined {
@@ -7903,6 +8078,33 @@ fn subtree(
         .collect()
 }
 
+/// What an edit took out of the scene beside the records: the NPCs among
+/// them and what a placing tool made them, for its undo to put back.
+#[derive(Default)]
+struct Removed {
+    npcs: NpcRestores,
+    placed: PlacedRestores,
+}
+
+impl Removed {
+    /// What `entities` hold beside their records, as this frame has it.
+    fn of(
+        params: &GenCommandParams,
+        pending: &PendingEdits,
+        entities: &[(wt::EntityId, Entity)],
+    ) -> Self {
+        Self {
+            npcs: npc_restores(params, pending, entities.iter().copied()),
+            placed: placed_restores(params, pending, entities.iter().copied()),
+        }
+    }
+
+    fn extend(&mut self, other: Removed) {
+        self.npcs.extend(other.npcs);
+        self.placed.extend(other.placed);
+    }
+}
+
 /// Delete `root` with everything under it (names included), returning
 /// their records, parents first, for undo.
 fn delete_subtree(
@@ -7910,19 +8112,21 @@ fn delete_subtree(
     params: &mut GenCommandParams,
     commands: &mut Commands,
     pending: &PendingEdits,
-) -> (Vec<wt::WorldEntity>, NpcRestores) {
+) -> (Vec<wt::WorldEntity>, Removed) {
     let members = subtree(root, &params.registry, &params.parent_query, pending);
     let records: Vec<wt::WorldEntity> = members
         .iter()
         .map(|(name, e, id)| snapshot_now(name, *e, *id, params, pending))
         .collect();
-    let npcs = npc_restores(params, pending, members.iter().map(|(_, e, id)| (*id, *e)));
+    let entities: Vec<(wt::EntityId, Entity)> =
+        members.iter().map(|(_, e, id)| (*id, *e)).collect();
+    let removed = Removed::of(params, pending, &entities);
     for (name, _, id) in &members {
         params.registry.remove_by_name(name);
         params.dirty_tracker.mark_dirty(*id);
     }
     commands.entity(root).despawn();
-    (records, npcs)
+    (records, removed)
 }
 
 /// Update an entity's authored record through `edit`. An entity without a
@@ -7971,12 +8175,13 @@ fn update_record(
 
 /// Record an edit that took `removed` out of the scene and put `added` in
 /// (each parents first): undo takes `added` out and restores `removed`,
-/// making the NPCs among them (`removed_npcs`) NPCs again.
+/// making the NPCs among them NPCs again and putting back what a placing
+/// tool made them (`kept`).
 fn record_replace(
     params: &mut GenCommandParams,
     removed: Vec<wt::WorldEntity>,
     added: Vec<wt::WorldEntity>,
-    removed_npcs: NpcRestores,
+    kept: Removed,
 ) {
     if removed.is_empty() && added.is_empty() {
         return;
@@ -8002,9 +8207,10 @@ fn record_replace(
         wt::EditOp::Batch { ops: inverse },
         None,
     );
+    params.undo_stack.record_npcs(kept.npcs, NpcRestores::new());
     params
         .undo_stack
-        .record_npcs(removed_npcs, NpcRestores::new());
+        .record_placed(kept.placed, PlacedRestores::new());
 }
 
 fn handle_set_camera(
@@ -9484,6 +9690,13 @@ fn handle_undo(
         asset_server,
         pending,
     );
+    restore_placed(
+        &op,
+        &undo_stack.undone_placed(),
+        registry,
+        commands,
+        pending,
+    );
     GenResponse::Undone { description }
 }
 
@@ -9543,6 +9756,13 @@ fn handle_redo(
         materials,
         registry,
         asset_server,
+        pending,
+    );
+    restore_placed(
+        &op,
+        &undo_stack.redone_placed(),
+        registry,
+        commands,
         pending,
     );
     GenResponse::Redone { description }
@@ -16816,6 +17036,437 @@ mod tests {
         );
     }
 
+    /// What a placing tool made `name` beside its mesh, as the scene has it.
+    fn runtime_of(app: &App, name: &str) -> String {
+        let Some(e) = live_named(app, name) else {
+            return format!("'{name}' gone");
+        };
+        let w = app.world();
+        format!(
+            "{:?} {:?} {:?}",
+            w.get::<crate::terrain::Terrain>(e),
+            w.get::<crate::terrain::Path>(e),
+            w.get::<crate::terrain::Foliage>(e),
+        )
+    }
+
+    /// A terrain, a path and a foliage patch keep what they do beside their
+    /// mesh (the height query's terrain, a path's width, a patch's kind)
+    /// through every respawn an undo or a redo makes: of a spawn, a delete,
+    /// a move and a batch delete, and two in one frame.
+    #[test]
+    fn a_respawn_keeps_what_a_placing_tool_made() {
+        let mut v = Vec::new();
+        for kind in ["terrain", "path", "foliage"] {
+            let (mut app, mut link) = lone_boat(&format!("placed-runtime-{kind}"));
+            let name = answer_name(&step(&mut app, &mut link, place(kind, 10.0))).unwrap();
+            app.update();
+            let want = runtime_of(&app, &name);
+            assert!(want.contains("Some"), "{kind}: {want}");
+            let mut check = |app: &mut App, when: &str| {
+                app.update();
+                let now = runtime_of(app, &name);
+                frame_chk!(v, now == want, "{kind} {when}: {now}, not {want}");
+            };
+            let move_to = |x: f32| modify(&name, serde_json::json!({"position": [x, 0.0, 1.0]}));
+            step(&mut app, &mut link, GenCommand::Undo);
+            step(&mut app, &mut link, GenCommand::Redo);
+            check(&mut app, "after its spawn's undo and redo");
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::DeleteEntity { name: name.clone() },
+            );
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, "after a delete's undo");
+            step(&mut app, &mut link, move_to(3.0));
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, "after a move's undo");
+            step(&mut app, &mut link, GenCommand::Redo);
+            check(&mut app, "after a move's redo");
+            step(&mut app, &mut link, move_to(5.0));
+            one_frame(
+                &mut app,
+                &mut link,
+                vec![GenCommand::Undo, GenCommand::Undo],
+            );
+            check(&mut app, "after two undos in a frame");
+            one_frame(
+                &mut app,
+                &mut link,
+                vec![GenCommand::Redo, GenCommand::Redo],
+            );
+            check(&mut app, "after two redos in a frame");
+            one_frame(
+                &mut app,
+                &mut link,
+                vec![GenCommand::Undo, GenCommand::Redo],
+            );
+            check(&mut app, "after an undo and a redo in a frame");
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::DeleteBatch {
+                    names: vec![name.clone(), "boat".into()],
+                    expected_revision: None,
+                },
+            );
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, "after a batch delete's undo");
+            step(&mut app, &mut link, GenCommand::Redo);
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, "after a batch delete's redo and undo");
+            let define: DefineCreationCmd = serde_json::from_value(serde_json::json!({
+                "name": format!("kept_{kind}"), "entities": [name.clone()], "replace": true,
+            }))
+            .unwrap();
+            step(&mut app, &mut link, GenCommand::DefineCreation(define));
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, "after a creation's replace undone");
+        }
+        frame_done(v);
+    }
+
+    /// Placed and edited in one frame, its parts still deferred: the
+    /// edit's undo, and the spawn's undo and redo in that frame, keep what
+    /// the tool made.
+    #[test]
+    fn a_respawn_keeps_what_a_placing_tool_made_in_its_frame() {
+        let mut v = Vec::new();
+        for kind in ["terrain", "path", "foliage"] {
+            let (mut app, mut link) = lone_boat(&format!("placed-runtime-frame-{kind}"));
+            app.world_mut()
+                .resource_mut::<NextEntityId>()
+                .ensure_at_least(1000);
+            let name = match kind {
+                "terrain" => "Terrain_1000",
+                "path" => "Path_1000",
+                _ => "Foliage_1000",
+            };
+            one_frame(
+                &mut app,
+                &mut link,
+                vec![
+                    place(kind, 10.0),
+                    modify(name, serde_json::json!({"position": [3.0, 0.0, 1.0]})),
+                ],
+            );
+            let want = runtime_of(&app, name);
+            assert!(want.contains("Some"), "{kind}: {want}");
+            step(&mut app, &mut link, GenCommand::Undo);
+            app.update();
+            let now = runtime_of(&app, name);
+            frame_chk!(v, now == want, "{kind} after the move's undo: {now}");
+            step(&mut app, &mut link, GenCommand::Undo);
+            one_frame(
+                &mut app,
+                &mut link,
+                vec![
+                    GenCommand::Redo,
+                    GenCommand::Redo,
+                    GenCommand::Undo,
+                    GenCommand::Redo,
+                ],
+            );
+            let now = runtime_of(&app, name);
+            frame_chk!(v, now == want, "{kind} after a frame of redos: {now}");
+        }
+        // Placed, undone and redone in one frame.
+        let (mut app, mut link) = lone_boat("placed-runtime-one-frame");
+        one_frame(
+            &mut app,
+            &mut link,
+            vec![place("terrain", 4.0), GenCommand::Undo, GenCommand::Redo],
+        );
+        let name = first_named(&app, "Terrain_").expect("the terrain, redone");
+        let now = runtime_of(&app, &name);
+        frame_chk!(v, now.starts_with("Some"), "placed, undone, redone: {now}");
+        frame_done(v);
+    }
+
+    /// The heights `gen_query_terrain_height` answers for `points`.
+    fn terrain_heights(app: &mut App, link: &mut CommandLink, points: &[[f32; 2]]) -> Vec<f32> {
+        match step(
+            app,
+            link,
+            GenCommand::QueryTerrainHeight {
+                points: points.to_vec(),
+            },
+        ) {
+            GenResponse::TerrainHeights { heights } => heights.iter().map(|h| h[1]).collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// With two terrains that overlap, a point both hold is the later
+    /// one's, and a point only the earlier holds is the earlier one's;
+    /// that stays so after an undo or a redo respawns either of them.
+    #[test]
+    fn the_height_query_keeps_two_terrains_through_respawns() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("placed-runtime-two-terrains");
+        let terrain = |x: f32, seed: u32, height: f32| {
+            GenCommand::AddTerrain(
+                serde_json::from_value(serde_json::json!({
+                    "size": [20.0, 20.0], "resolution": 8, "seed": seed,
+                    "height_scale": height, "position": [x, 1.0, 0.0],
+                }))
+                .unwrap(),
+            )
+        };
+        let early = answer_name(&step(&mut app, &mut link, terrain(0.0, 1, 30.0))).unwrap();
+        let late = answer_name(&step(&mut app, &mut link, terrain(10.0, 2, 4.0))).unwrap();
+        app.update();
+        // Only the early one, both, only the late one.
+        let points = [[-8.0, 2.0], [5.0, -3.0], [18.0, 4.0]];
+        let sample = |app: &App, name: &str, [x, z]: [f32; 2]| {
+            let e = live_named(app, name).unwrap();
+            let w = app.world();
+            let t = w.get::<crate::terrain::Terrain>(e).unwrap();
+            t.sample_height(Vec3::new(x, 0.0, z), w.get::<Transform>(e).unwrap())
+        };
+        let want = terrain_heights(&mut app, &mut link, &points);
+        assert_eq!(
+            want,
+            vec![
+                sample(&app, &early, points[0]),
+                sample(&app, &late, points[1]),
+                sample(&app, &late, points[2]),
+            ]
+        );
+        assert_ne!(sample(&app, &early, points[1]), want[1], "the two differ");
+        let mut check = |app: &mut App, link: &mut CommandLink, when: &str| {
+            app.update();
+            let now = terrain_heights(app, link, &points);
+            frame_chk!(v, now == want, "{when}: {now:?}, not {want:?}");
+        };
+        for name in [&early, &late] {
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::DeleteEntity { name: name.clone() },
+            );
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, &mut link, &format!("{name}'s delete undone"));
+            step(
+                &mut app,
+                &mut link,
+                modify(name, serde_json::json!({"color": [0.4, 0.3, 0.2, 1.0]})),
+            );
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, &mut link, &format!("{name}'s recolour undone"));
+            step(&mut app, &mut link, GenCommand::Redo);
+            check(&mut app, &mut link, &format!("{name}'s recolour redone"));
+        }
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteBatch {
+                names: vec![early.clone(), late.clone()],
+                expected_revision: None,
+            },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        check(&mut app, &mut link, "both deleted in a batch, undone");
+        frame_done(v);
+    }
+
+    /// The blockout's hilly terrain is the height query's after a delete's
+    /// undo and a move's undo and redo.
+    #[test]
+    fn a_respawn_keeps_the_blockout_terrain() {
+        let (mut app, mut link) = lone_boat("placed-runtime-blockout");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "hills", "noise_seed": 5},
+            "regions": [{"id": "a", "bounds": {"center": [0.0, 0.0], "size": [24.0, 24.0]}}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: false,
+                generate_terrain: true,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        let name = first_named(&app, "blockout_terrain").expect("a terrain");
+        let want = runtime_of(&app, &name);
+        assert!(want.starts_with("Some"), "{want}");
+        let heights = terrain_heights(&mut app, &mut link, &[[2.0, 3.0]]);
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity { name: name.clone() },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        assert_eq!(runtime_of(&app, &name), want, "after a delete's undo");
+        assert_eq!(terrain_heights(&mut app, &mut link, &[[2.0, 3.0]]), heights);
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"position": [1.0, 0.0, 0.0]})),
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        assert_eq!(runtime_of(&app, &name), want, "after a move's undo");
+        assert_eq!(terrain_heights(&mut app, &mut link, &[[2.0, 3.0]]), heights);
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        assert_eq!(runtime_of(&app, &name), want, "after a move's redo");
+    }
+
+    /// The other edits whose undo and redo respawn what a placing tool made
+    /// keep it: a material edit that writes a new mesh file, a modify batch,
+    /// a behavior added and removed, and a bulk recolour by role.
+    #[test]
+    fn every_edit_that_respawns_keeps_what_a_placing_tool_made() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("placed-runtime-edits");
+        let name = answer_name(&step(&mut app, &mut link, place("terrain", 10.0))).unwrap();
+        app.update();
+        let want = runtime_of(&app, &name);
+        let check = |v: &mut Vec<String>, app: &mut App, when: &str| {
+            app.update();
+            let now = runtime_of(app, &name);
+            frame_chk!(v, now == want, "{when}: {now}, not {want}");
+        };
+        let undo_redo = |v: &mut Vec<String>, app: &mut App, link: &mut CommandLink, what: &str| {
+            step(app, link, GenCommand::Undo);
+            check(v, app, &format!("after {what}'s undo"));
+            step(app, link, GenCommand::Redo);
+            check(v, app, &format!("after {what}'s redo"));
+        };
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"metallic": 0.7})),
+        );
+        undo_redo(&mut v, &mut app, &mut link, "a metallic edit");
+        let item: ModifyEntityCmd = serde_json::from_value(
+            serde_json::json!({"name": name.clone(), "position": [4.0, 0.0, 0.0]}),
+        )
+        .unwrap();
+        let boat: ModifyEntityCmd = serde_json::from_value(
+            serde_json::json!({"name": "boat", "position": [2.0, 1.0, 0.0]}),
+        )
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ModifyBatch {
+                entities: vec![item, boat],
+                expected_revision: None,
+            },
+        );
+        undo_redo(&mut v, &mut app, &mut link, "a modify batch");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::AddBehavior(AddBehaviorCmd {
+                entity: name.clone(),
+                behavior_id: None,
+                behavior: BehaviorDef::Bob {
+                    axis: [0.0, 1.0, 0.0],
+                    amplitude: 0.5,
+                    frequency: 1.0,
+                    phase: 0.0,
+                },
+            }),
+        );
+        undo_redo(&mut v, &mut app, &mut link, "a behavior added");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::RemoveBehavior {
+                entity: name.clone(),
+                behavior_id: None,
+            },
+        );
+        undo_redo(&mut v, &mut app, &mut link, "a behavior removed");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SetRole {
+                entity_name: name.clone(),
+                role: crate::worldgen::SemanticRole::Ground,
+            },
+        );
+        step(
+            &mut app,
+            &mut link,
+            recolour_by(crate::worldgen::SemanticRole::Ground, [0.4, 0.3, 0.2, 1.0]),
+        );
+        undo_redo(&mut v, &mut app, &mut link, "a bulk recolour");
+        frame_done(v);
+    }
+
+    /// What a placing tool made stays on it under a parent: through the
+    /// reparent, and the parent's delete, move, batch delete and creation
+    /// replace, each undone.
+    #[test]
+    fn what_a_placing_tool_made_stays_under_a_parent() {
+        let mut v = Vec::new();
+        for kind in ["terrain", "path", "foliage"] {
+            let (mut app, mut link) = lone_boat(&format!("placed-runtime-group-{kind}"));
+            let name = answer_name(&step(&mut app, &mut link, place(kind, 10.0))).unwrap();
+            app.update();
+            let want = runtime_of(&app, &name);
+            let group: SpawnPrimitiveCmd =
+                serde_json::from_value(serde_json::json!({"name": "grp", "shape": "Cuboid"}))
+                    .unwrap();
+            step(&mut app, &mut link, GenCommand::SpawnPrimitive(group));
+            step(
+                &mut app,
+                &mut link,
+                modify(&name, serde_json::json!({"parent": "grp"})),
+            );
+            let mut check = |app: &mut App, when: &str| {
+                app.update();
+                let now = runtime_of(app, &name);
+                frame_chk!(v, now == want, "{kind} {when}: {now}, not {want}");
+            };
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, "after the reparent's undo");
+            step(&mut app, &mut link, GenCommand::Redo);
+            check(&mut app, "after the reparent's redo");
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::DeleteEntity { name: "grp".into() },
+            );
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, "after the parent's delete undone");
+            step(
+                &mut app,
+                &mut link,
+                modify("grp", serde_json::json!({"position": [1.0, 0.0, 0.0]})),
+            );
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, "after the parent's move undone");
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::DeleteBatch {
+                    names: vec!["grp".into(), name.clone()],
+                    expected_revision: None,
+                },
+            );
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, "after a batch delete of both undone");
+            let define: DefineCreationCmd = serde_json::from_value(serde_json::json!({
+                "name": format!("group_{kind}"), "entities": ["grp"], "replace": true,
+            }))
+            .unwrap();
+            step(&mut app, &mut link, GenCommand::DefineCreation(define));
+            step(&mut app, &mut link, GenCommand::Undo);
+            check(&mut app, "after the parent's creation replace undone");
+        }
+        frame_done(v);
+    }
     /// The blockout's hilly terrain, its paths and the trees a region is
     /// populated with are mesh files too; the trees share one.
     #[test]

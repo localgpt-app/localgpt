@@ -64,7 +64,7 @@ impl Default for PathParams {
 }
 
 /// Marker component for path entities.
-#[derive(Component, Reflect)]
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
 #[reflect(Component)]
 pub struct Path {
     /// Path width.
