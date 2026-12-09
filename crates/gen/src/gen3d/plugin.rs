@@ -576,6 +576,13 @@ impl PendingGltfLoads {
         self.store.as_deref()
     }
 
+    /// Where [`Self::resolve`] looks for a hash-named file beyond its
+    /// world's own folder, in order: the store, then the `assets/` of every
+    /// world loaded or saved this session, the latest first.
+    pub(crate) fn mesh_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.store.iter().chain(&self.worlds).map(PathBuf::as_path)
+    }
+
     /// Have the next spawn of entity `id` draw `drawn` instead of loading
     /// its file: the file's own mesh and material, already in memory.
     pub(crate) fn draw_now(&mut self, id: wt::EntityId, drawn: super::generated::Drawn) {

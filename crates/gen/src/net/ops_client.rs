@@ -370,6 +370,10 @@ fn handle_server_msg(client: &mut OpsClient, log: &mut ClientPanelLog, msg: Serv
         }
         ServerMsg::Error { reason } => log.push(ClientEntry::Error(reason)),
         ServerMsg::Pong { .. } => {}
+        // Answers to a `fetch_asset`, which this client does not send yet.
+        ServerMsg::AssetChunk { .. }
+        | ServerMsg::AssetQueued { .. }
+        | ServerMsg::AssetUnavailable { .. } => {}
     }
 }
 

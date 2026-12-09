@@ -140,6 +140,67 @@ the invite token. Local LAN guests and relay guests share the same room.
   guests can't edit the document directly unless they're editors. Nothing a
   guest sends runs a model or a tool on the host: a prompt is refused, and
   only ops change the world.
+- Mesh files go to guests over the same socket, only to a peer the room
+  let in (`fetch_asset` → `asset_chunk`s, acknowledged with `asset_ack`;
+  `net/asset_serve.rs`). A guest names a digest and nothing else; the host
+  answers only for one that a record of the document names as
+  `<digest>.glb` with that `sha256`, checked before any disk access, and
+  reads `<digest>.glb` only from where its own scene finds hash-named files
+  (the workspace store, every world loaded or saved) and the open world's
+  `assets/`: a regular file (no link, folder or device), checked by name
+  and again on a handle opened with `O_NOFOLLOW | O_NONBLOCK`, read through
+  a 64 MiB + 1 bound, and sent only if its bytes hash to the digest. A
+  refusal names the digest, or `""` for a name that is not one. An editor
+  can name any digest in a record, so a digest is a capability: a guest
+  who knows one of the host's files can have it.
+- What the host holds for files is bounded by its own measure, never by a
+  guest's acknowledgements. Four reads run at once (four files of at most
+  64 MiB in memory). A reader hands chunks to its connection's file channel,
+  which holds eight (a window of four for each of the guest's two files)
+  and goes after the room's own frames; a full channel makes the reader
+  wait, never drop a chunk. Through a relay, a guest's chunks pass one at a
+  time into the relay link's chunk queue, four for every guest together,
+  which the link's writer sends only when no room frame waits; a guest
+  keeps its turn for a place there while its room frames go. A relay
+  deployed with this change drops a guest with more than 16 MiB waiting
+  for it (both of a slow guest's windows and a burst of large room frames
+  fit); the public relay has not been redeployed, and still queues for a
+  guest without bound. Within those bounds `asset_ack` paces an honest
+  guest: at most four chunks past its last acknowledgement are out. A guest
+  that acknowledges what it was sent rather than what it received gains
+  nothing but a full channel.
+- A read holds its place until the guest acknowledges the whole file (the
+  acknowledgement frees it, before the reader wakes, so the request a guest
+  sends right behind it is never `busy`), cancels it (`asset_cancel`) or
+  leaves. A guest with a file on its way that makes no progress on any of
+  its files for 90 s (an acknowledgement of a whole chunk more, or of the
+  end, of any of them), counted from when a reader first had one of them
+  read and ready to send, has each of them ended with `timed out`; one
+  file's progress keeps the other alive while its first chunk waits behind
+  the first file's window. A guest one of whose
+  transfers has gone on for twice those 90 s for each of its chunks, its
+  window and one more, counted from the same moment and kept when the file
+  is asked again, has them all ended the same way, whatever its progress on
+  its other files. No speed floor: a slow link is slow but loses no file,
+  as long as it carries a chunk every 90 s. An admitted guest can hold
+  each of its two readers for at most about `(chunks + 5) × 3` minutes,
+  about 6.6 h for a 64 MiB file. The host can end the session. Further
+  requests wait in a first-come queue (at most 64), told `asset_queued`
+  when queued and every 20 s until their first chunk goes (while queued,
+  read, or behind another file's window); two per guest under way or
+  waiting, and a reader whose ask was cancelled counts against its guest
+  until it stops, so a guest past its two hears `busy` and no guest can
+  hold the line or run more readers by asking and cancelling. Every ask
+  carries the guest's number (`req`), echoed on its chunks, queue notes and
+  refusals and carried by its acknowledgements and cancels, so a stale
+  answer never ends a later ask and a stale acknowledgement or cancel
+  changes nothing; a guest asking again for a file on its way takes over
+  that ask, which starts over from its first chunk without a second read
+  and keeps the transfer's progress and clock, so asking again buys no
+  time.
+  A stopped room or a lost relay link ends every transfer and drops the
+  queue at once, and a request whose connection has gone is dropped
+  unread.
 - The authority validates every op from anyone: roles, schema, limits,
   revision. A full room (16 guests) declines joins.
 
