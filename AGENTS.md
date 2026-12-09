@@ -198,7 +198,7 @@ Every tool below is Gen's, except the audio models' at the end; the names are wh
 | `gen_add_water` | Create a transparent water plane whose waves are two bob behaviors; over 400 m a side, a mesh file | -- | `height`, `size`, `color`, `opacity`, `wave_speed`, `wave_height`, `position` |
 | `gen_add_path` | Create walkable path between waypoints, stored as a mesh file | `points` | `width`, `material`, `curved`, `raised`, `border` |
 | `gen_add_foliage` | Scatter vegetation via Poisson disk sampling (trees, bushes, grass, flowers, rocks), one mesh file per patch | `foliage_type` | `center`, `radius`, `density`, `scale_range`, `seed`, `avoid_paths`, `avoid_water`, `max_slope` |
-| `gen_set_sky` | Configure sky, sun direction, ambient light, and fog | -- | `preset`, `sun_altitude`, `sun_azimuth`, `sun_intensity`, `ambient_color`, `ambient_intensity`, `fog_enabled`, `fog_color`, `fog_start`, `fog_end` |
+| `gen_set_sky` | Configure sky, sun direction, ambient light, and fog; a preset sets all of them (sunset and overcast with fog), and a value given replaces the preset's | -- | `preset`, `sun_altitude`, `sun_azimuth`, `sun_intensity`, `ambient_color`, `ambient_intensity`, `fog_enabled`, `fog_color`, `fog_start`, `fog_end` |
 | `gen_query_terrain_height` | Query terrain Y height at (x, z) coordinates | -- | `x`, `z`, `points` (several at once) |
 
 ### Gen: In-World UI (P4)

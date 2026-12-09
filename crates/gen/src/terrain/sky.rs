@@ -39,28 +39,18 @@ pub struct SkyParams {
     /// Ambient light brightness.
     #[serde(default)]
     pub ambient_intensity: Option<f32>,
-    /// Enable distance fog.
+    /// Enable distance fog; the preset's when not given.
     #[serde(default)]
-    pub fog_enabled: bool,
-    /// Fog color (hex).
-    #[serde(default = "default_fog_color")]
-    pub fog_color: String,
-    /// Fog start distance.
-    #[serde(default = "default_fog_start")]
-    pub fog_start: f32,
-    /// Fog end distance.
-    #[serde(default = "default_fog_end")]
-    pub fog_end: f32,
-}
-
-fn default_fog_color() -> String {
-    "#c8d0d8".to_string()
-}
-fn default_fog_start() -> f32 {
-    50.0
-}
-fn default_fog_end() -> f32 {
-    200.0
+    pub fog_enabled: Option<bool>,
+    /// Fog color (hex); the preset's when not given.
+    #[serde(default)]
+    pub fog_color: Option<String>,
+    /// Fog start distance; the preset's when not given.
+    #[serde(default)]
+    pub fog_start: Option<f32>,
+    /// Fog end distance; the preset's when not given.
+    #[serde(default)]
+    pub fog_end: Option<f32>,
 }
 
 impl Default for SkyParams {
@@ -72,10 +62,10 @@ impl Default for SkyParams {
             sun_intensity: None,
             ambient_color: None,
             ambient_intensity: None,
-            fog_enabled: false,
-            fog_color: default_fog_color(),
-            fog_start: default_fog_start(),
-            fog_end: default_fog_end(),
+            fog_enabled: None,
+            fog_color: None,
+            fog_start: None,
+            fog_end: None,
         }
     }
 }
@@ -200,12 +190,18 @@ impl SkyConfig {
         if let Some(int) = params.ambient_intensity {
             self.ambient_intensity = int;
         }
-        self.fog_enabled = params.fog_enabled;
-        if let Some(rgb) = parse_hex_color_to_rgb(&params.fog_color) {
+        if let Some(on) = params.fog_enabled {
+            self.fog_enabled = on;
+        }
+        if let Some(rgb) = params.fog_color.as_deref().and_then(parse_hex_color_to_rgb) {
             self.fog_color = rgb;
         }
-        self.fog_start = params.fog_start;
-        self.fog_end = params.fog_end;
+        if let Some(start) = params.fog_start {
+            self.fog_start = start;
+        }
+        if let Some(end) = params.fog_end {
+            self.fog_end = end;
+        }
         self
     }
 
@@ -380,7 +376,7 @@ mod tests {
     fn test_with_overrides() {
         let config = SkyConfig::from_preset(SkyPreset::Day).with_overrides(&SkyParams {
             sun_altitude: Some(45.0),
-            fog_enabled: true,
+            fog_enabled: Some(true),
             ..Default::default()
         });
         assert_eq!(config.sun_altitude, 45.0);
@@ -401,10 +397,10 @@ mod tests {
         assert!(matches!(params.preset, SkyPreset::Day));
         assert!(params.sun_altitude.is_none());
         assert!(params.sun_azimuth.is_none());
-        assert!(!params.fog_enabled);
-        assert_eq!(params.fog_color, "#c8d0d8");
-        assert_eq!(params.fog_start, 50.0);
-        assert_eq!(params.fog_end, 200.0);
+        assert!(params.fog_enabled.is_none());
+        assert!(params.fog_color.is_none());
+        assert!(params.fog_start.is_none());
+        assert!(params.fog_end.is_none());
     }
 
     #[test]

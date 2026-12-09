@@ -71,7 +71,7 @@ By area, for game-like world building:
 | `gen_add_water` | Create a transparent water plane whose waves are two bob behaviors (over 400 m a side, a mesh file) |
 | `gen_add_path` | Create walkable paths between waypoints, stored as a mesh file |
 | `gen_add_foliage` | Scatter vegetation (trees, bushes, grass, flowers, rocks), one mesh file per patch |
-| `gen_set_sky` | Configure sky, sun direction, ambient light, and fog |
+| `gen_set_sky` | Configure sky, sun direction, ambient light, and fog; a preset sets all of them (sunset and overcast with fog), and a value given replaces the preset's |
 
 #### In-World UI (5 tools)
 

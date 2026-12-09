@@ -608,7 +608,7 @@ impl Tool for GenSetSkyTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_set_sky".to_string(),
-            description: "Configure sky, sun direction, ambient light, and fog.".to_string(),
+            description: "Configure sky, sun direction, ambient light, and fog. A preset sets all of them; a value given here replaces the preset's.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -640,23 +640,19 @@ impl Tool for GenSetSkyTool {
                     },
                     "fog_enabled": {
                         "type": "boolean",
-                        "default": false,
-                        "description": "Enable distance fog"
+                        "description": "Enable distance fog (default: the preset's; sunset and overcast have fog)"
                     },
                     "fog_color": {
                         "type": "string",
-                        "default": "#c8d0d8",
-                        "description": "Fog color (hex)"
+                        "description": "Fog color (hex; default: the preset's)"
                     },
                     "fog_start": {
                         "type": "number",
-                        "default": 50.0,
-                        "description": "Fog start distance"
+                        "description": "Fog start distance (default: the preset's)"
                     },
                     "fog_end": {
                         "type": "number",
-                        "default": 200.0,
-                        "description": "Fog end distance"
+                        "description": "Fog end distance (default: the preset's)"
                     }
                 },
                 "required": []
@@ -682,10 +678,10 @@ impl Tool for GenSetSkyTool {
             sun_intensity: args["sun_intensity"].as_f64().map(|v| v as f32),
             ambient_color: args["ambient_color"].as_str().map(|s| s.to_string()),
             ambient_intensity: args["ambient_intensity"].as_f64().map(|v| v as f32),
-            fog_enabled: args["fog_enabled"].as_bool().unwrap_or(false),
-            fog_color: args["fog_color"].as_str().unwrap_or("#c8d0d8").to_string(),
-            fog_start: args["fog_start"].as_f64().unwrap_or(50.0) as f32,
-            fog_end: args["fog_end"].as_f64().unwrap_or(200.0) as f32,
+            fog_enabled: args["fog_enabled"].as_bool(),
+            fog_color: args["fog_color"].as_str().map(|s| s.to_string()),
+            fog_start: args["fog_start"].as_f64().map(|v| v as f32),
+            fog_end: args["fog_end"].as_f64().map(|v| v as f32),
         };
 
         let preset_name = format!("{:?}", params.preset);
@@ -914,5 +910,52 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(seed, Some(terrain::MAX_SEED));
+    }
+
+    /// The config the handler builds from what the tool sent: the preset's,
+    /// with the caller's values over it.
+    async fn sky_from(args: &str) -> terrain::SkyConfig {
+        let (bridge, sent) = stand_in();
+        GenSetSkyTool::new(bridge).execute(args).await.unwrap();
+        match &sent.lock().unwrap()[0] {
+            GenCommand::SetSky(p) => terrain::SkyConfig::from_preset(p.preset).with_overrides(p),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn fog(c: &terrain::SkyConfig) -> (bool, [f32; 3], f32, f32) {
+        (c.fog_enabled, c.fog_color, c.fog_start, c.fog_end)
+    }
+
+    /// A fog setting the caller leaves out is the preset's; one the caller
+    /// gives wins; with no preset, the day's applies.
+    #[tokio::test]
+    async fn a_sky_preset_keeps_its_own_fog_unless_told_otherwise() {
+        use terrain::SkyPreset::*;
+        for (name, preset) in [
+            ("day", Day),
+            ("sunset", Sunset),
+            ("night", Night),
+            ("overcast", Overcast),
+            ("custom", Custom),
+        ] {
+            let stated = terrain::SkyConfig::from_preset(preset);
+            let got = sky_from(&format!(r#"{{"preset": "{name}"}}"#)).await;
+            assert_eq!(fog(&got), fog(&stated), "{name}, fog left out");
+            let got = sky_from(&format!(r#"{{"preset": "{name}", "fog_enabled": true}}"#)).await;
+            assert_eq!(
+                fog(&got),
+                (true, stated.fog_color, stated.fog_start, stated.fog_end),
+                "{name}, fog turned on"
+            );
+        }
+        let got =
+            sky_from(r##"{"preset": "sunset", "fog_color": "#000000", "fog_end": 80}"##).await;
+        assert_eq!(fog(&got), (true, [0.0; 3], 30.0, 80.0));
+        let got = sky_from(r#"{"preset": "overcast", "fog_enabled": false}"#).await;
+        assert!(!got.fog_enabled);
+        let day = terrain::SkyConfig::from_preset(Day);
+        let got = sky_from(r#"{"fog_enabled": true}"#).await;
+        assert_eq!(fog(&got), (true, day.fog_color, day.fog_start, day.fog_end));
     }
 }
