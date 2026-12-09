@@ -267,7 +267,7 @@ The agent then works on the loaded scene.
 
 ## The world's own shim
 
-For a `.world` package an app has open, `localgpt world mcp` serves the package's tools — `submit`, `undo`, `log`, `tips`, `goto`, `verify`, `lint`, `find`, `shots`, `link`, `screenshot`, `selection` — over stdio to any MCP client, with no window of its own; see [CLI Commands](/docs/cli-commands/#world). `submit`, `undo` and `shots` with `submit` hand back the commit's receipt, whose `next_steps` name `world_lint` and, when the window shows the commit and nothing warned, `world_screenshot`.
+For a `.world` package an app has open, `localgpt world mcp` serves the package's tools — `submit`, `undo`, `log`, `tips`, `show`, `goto`, `verify`, `lint`, `find`, `shots`, `link`, `screenshot`, `selection` — over stdio to any MCP client, with no window of its own; see [CLI Commands](/docs/cli-commands/#world). `submit`, `undo` and `shots` with `submit` hand back the commit's receipt, whose `next_steps` name `world_lint` and, when the window shows the commit and nothing warned, `world_screenshot`.
 
 ```bash
 claude mcp add world -- localgpt world mcp

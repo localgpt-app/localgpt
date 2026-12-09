@@ -35,7 +35,7 @@ use clap::{Args, Subcommand};
 use localgpt_world_agent::agent_env::{AUTHOR_ENV, WORLD_DIR_ENV};
 use localgpt_world_agent::headless::{self, Command as WorldCommand, HeadlessError};
 use localgpt_world_agent::live::{self, LiveWorld};
-use localgpt_world_agent::{find, lint, next, shots};
+use localgpt_world_agent::{find, inventory, lint, next, shots};
 use localgpt_world_editor::{Editor, History};
 use serde_json::{Value, json};
 
@@ -115,6 +115,11 @@ pub enum WorldCommands {
         out: Out,
     },
     /// The world at an entry, a line per entity (`get` for its fields)
+    ///
+    /// With --grouped, the entities grouped by what the package says they
+    /// are, as the app's outliner groups them: each group's count and size,
+    /// then its members' lines beneath it. With --json too, the groups as
+    /// JSON instead of the manifest.
     Show {
         /// The world folder; else $LOCALGPT_WORLD_DIR, else the one you're in
         dir: Option<PathBuf>,
@@ -122,6 +127,10 @@ pub enum WorldCommands {
         /// window shows) or `base`
         #[arg(long, value_name = "ENTRY")]
         at: Option<String>,
+        /// Group the entities: a line a group with its count and size, its
+        /// members beneath
+        #[arg(long)]
+        grouped: bool,
         #[command(flatten)]
         out: Out,
     },
@@ -541,14 +550,12 @@ async fn say(command: WorldCommands) -> Result<Said> {
                 Said::out(tips_lines(&tips, &log))
             }
         }
-        C::Show { dir, at, out } => {
-            let (world, which) = world_at(&world_dir(dir)?, at.as_deref()).await?;
-            if out.json {
-                Said::json(&world, false)
-            } else {
-                Said::out(outline(&world, &which))
-            }
-        }
+        C::Show {
+            dir,
+            at,
+            grouped,
+            out,
+        } => Said::out(shown(&world_dir(dir)?, at.as_deref(), grouped, out.json).await?),
         C::Get { names, at } => {
             // The world folder first, when it's given: a first name that is
             // a world, with names after it.
@@ -1285,6 +1292,98 @@ fn tips_lines(tips: &Value, log: &Value) -> Vec<String> {
     lines
 }
 
+/// What `show` prints, a line an element: the command's stdout and the
+/// shim's `world_show` text, so the two never differ.
+pub(crate) async fn shown(
+    dir: &Path,
+    at: Option<&str>,
+    grouped: bool,
+    json: bool,
+) -> Result<Vec<String>> {
+    let (world, which) = world_at(dir, at).await?;
+    Ok(match (grouped, json) {
+        (false, false) => outline(&world, &which),
+        (false, true) => vec![world.to_string()],
+        (true, false) => grouped_outline(&world, &which)?,
+        (true, true) => vec![grouped_json(&world)?.to_string()],
+    })
+}
+
+/// The world's groups, as [`inventory`] makes them of the package.
+fn groups(world: &Value) -> Result<Vec<inventory::Group>> {
+    inventory::inventory_json(world).map_err(|e| anyhow!("{e}"))
+}
+
+/// The world grouped: the header `outline` prints with the group count
+/// added, then a line a group (its label, count and size, as the outliner
+/// writes them) with its members' lines beneath it, indented.
+fn grouped_outline(world: &Value, which: &str) -> Result<Vec<String>> {
+    let groups = groups(world)?;
+    let entities = world["entities"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let names: HashMap<u64, &str> = entities
+        .iter()
+        .filter_map(|e| Some((e["id"].as_u64()?, e["name"].as_str()?)))
+        .collect();
+    let by_id: HashMap<u64, &Value> = entities
+        .iter()
+        .filter_map(|e| Some((e["id"].as_u64()?, e)))
+        .collect();
+    let mut lines = outline_head(world, which, entities.len());
+    lines[0] += &format!(
+        " in {} {}",
+        groups.len(),
+        if groups.len() == 1 { "group" } else { "groups" }
+    );
+    for group in &groups {
+        let mut line = format!("{} × {}", group.label, group.count());
+        if let Some(size) = group.size {
+            line += &format!("  {size}");
+        }
+        lines.push(line);
+        for member in &group.members {
+            if let Some(entity) = by_id.get(&member.id) {
+                lines.push(format!("  {}", entity_line(entity, &names)));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+/// The world's groups as JSON: each one's kind, label and count, its
+/// smallest and largest size per axis in metres when it has a size, and its
+/// members' ids and names.
+fn grouped_json(world: &Value) -> Result<Value> {
+    use inventory::Kind;
+    let groups: Vec<Value> = groups(world)?
+        .into_iter()
+        .map(|group| {
+            let mut row = json!({
+                "kind": match &group.kind {
+                    Kind::Creation(_) => "creation",
+                    Kind::Mesh(_) => "mesh",
+                    Kind::Shape(_) => "shape",
+                    Kind::Light => "light",
+                    Kind::Audio => "audio",
+                    Kind::Nothing => "nothing",
+                },
+                "label": group.label,
+                "count": group.count(),
+                "members": group.members.iter()
+                    .map(|m| json!({"id": m.id, "name": m.name}))
+                    .collect::<Vec<_>>(),
+            });
+            if let Some(size) = group.size {
+                row["size"] = json!({"min": size.min, "max": size.max});
+            }
+            row
+        })
+        .collect();
+    Ok(json!({ "groups": groups }))
+}
+
 /// The world in a line per entity: its id and name, what it is, where, and
 /// what it's in.
 fn outline(world: &Value, which: &str) -> Vec<String> {
@@ -1296,15 +1395,20 @@ fn outline(world: &Value, which: &str) -> Vec<String> {
         .iter()
         .filter_map(|e| Some((e["id"].as_u64()?, e["name"].as_str()?)))
         .collect();
+    let mut lines = outline_head(world, which, entities.len());
+    for entity in entities {
+        lines.push(entity_line(entity, &names));
+    }
+    lines
+}
+
+/// The world's name, the entry and how many entities, then its song when it
+/// has one.
+fn outline_head(world: &Value, which: &str, count: usize) -> Vec<String> {
     let mut lines = vec![format!(
-        "{}, at {which}: {} {}",
+        "{}, at {which}: {count} {}",
         world["meta"]["name"].as_str().unwrap_or("this world"),
-        entities.len(),
-        if entities.len() == 1 {
-            "entity"
-        } else {
-            "entities"
-        }
+        if count == 1 { "entity" } else { "entities" }
     )];
     if let Some(song) = world["soundtrack"].as_object() {
         let mut line = match song.get("title").and_then(Value::as_str) {
@@ -1318,9 +1422,6 @@ fn outline(world: &Value, which: &str) -> Vec<String> {
             line += &format!(", {} s", number(duration));
         }
         lines.push(line);
-    }
-    for entity in entities {
-        lines.push(entity_line(entity, &names));
     }
     lines
 }
@@ -2088,6 +2189,132 @@ mod tests {
         }
     }
 
+    /// A package with two cuboids of different sizes, a sphere, a light
+    /// and an entity with nothing, committed here.
+    fn mixed(name: &str) -> PathBuf {
+        let dir = package(name);
+        headless::run(
+            &dir,
+            WorldCommand::Submit {
+                batch: json!({"ops": [
+                    {"SpawnEntity": {"entity": {"name": "crate", "transform": {"position": [1, 0, 0]},
+                        "shape": {"Cuboid": {"x": 1, "y": 2, "z": 0.5}}}}},
+                    {"SpawnEntity": {"entity": {"name": "chest", "transform": {"position": [-1, 0, 0]},
+                        "shape": {"Cuboid": {"x": 3, "y": 2, "z": 0.5}}}}},
+                    {"SpawnEntity": {"entity": {"name": "ball", "shape": {"Sphere": {"radius": 0.25}}}}},
+                    {"SpawnEntity": {"entity": {"name": "lamp", "light": {}}}},
+                    {"SpawnEntity": {"entity": {"name": "marker"}}}
+                ]}),
+                author: "test".into(),
+                message: None,
+                at: None,
+            },
+        )
+        .expect("mixed");
+        dir
+    }
+
+    fn show(dir: &Path, grouped: bool, json: bool) -> WorldCommands {
+        WorldCommands::Show {
+            dir: Some(dir.to_path_buf()),
+            at: None,
+            grouped,
+            out: Out { json },
+        }
+    }
+
+    #[tokio::test]
+    async fn show_grouped_counts_and_sizes_each_group_with_its_members_beneath() {
+        let dir = mixed("grouped");
+        let plain = lines(show(&dir, false, false)).await;
+        let grouped = lines(show(&dir, true, false)).await;
+        // Each member's line is the one `show` prints for it, indented.
+        let member = |name: &str| {
+            let line = plain
+                .iter()
+                .find(|l| l.split_whitespace().nth(1) == Some(name))
+                .unwrap_or_else(|| panic!("no {name} in {plain:?}"));
+            format!("  {line}")
+        };
+        let name = dir.file_name().unwrap().to_str().unwrap().to_string();
+        let header = plain[0].clone();
+        assert!(header.ends_with(": 5 entities"), "{header}");
+        assert_eq!(
+            grouped,
+            [
+                format!("{header} in 4 groups"),
+                "cuboid × 2  1–3 × 2 × 0.5 m".to_string(),
+                member("crate"),
+                member("chest"),
+                "light × 1".to_string(),
+                member("lamp"),
+                "nothing to draw × 1".to_string(),
+                member("marker"),
+                "sphere × 1  0.5 × 0.5 × 0.5 m".to_string(),
+                member("ball"),
+            ],
+            "{name}"
+        );
+        // At an entry: the base holds nothing.
+        let base = lines(WorldCommands::Show {
+            dir: Some(dir.clone()),
+            at: Some("base".into()),
+            grouped: true,
+            out: Out::default(),
+        })
+        .await;
+        assert_eq!(base.len(), 1, "{base:?}");
+        assert!(
+            base[0].ends_with("at the base: 0 entities in 0 groups"),
+            "{base:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn show_grouped_json_agrees_with_the_text_and_plain_json_is_the_manifest() {
+        let dir = mixed("grouped-json");
+        let text = lines(show(&dir, true, false)).await;
+        let said = lines(show(&dir, true, true)).await;
+        assert_eq!(said.len(), 1);
+        let groups: Value = serde_json::from_str(&said[0]).unwrap();
+        let groups = groups["groups"].as_array().unwrap();
+        // A group line in the text is one not indented, after the header.
+        let heads: Vec<&String> = text[1..].iter().filter(|l| !l.starts_with(' ')).collect();
+        assert_eq!(groups.len(), heads.len());
+        let mut members = text[1..].iter().filter(|l| l.starts_with("  "));
+        for (group, head) in groups.iter().zip(heads) {
+            let count = group["count"].as_u64().unwrap();
+            assert!(
+                head.starts_with(&format!("{} × {count}", group["label"].as_str().unwrap())),
+                "{head} / {group}"
+            );
+            let ids = group["members"].as_array().unwrap();
+            assert_eq!(ids.len() as u64, count);
+            for id in ids {
+                let line = members.next().unwrap();
+                assert!(
+                    line.starts_with(&format!("  #{} {}", id["id"], id["name"].as_str().unwrap())),
+                    "{line} / {id}"
+                );
+            }
+        }
+        let cuboid = &groups[0];
+        assert_eq!(cuboid["kind"], "shape");
+        assert_eq!(
+            cuboid["size"],
+            json!({"min": [1.0, 2.0, 0.5], "max": [3.0, 2.0, 0.5]})
+        );
+        let light = groups.iter().find(|g| g["kind"] == "light").unwrap();
+        assert!(light.get("size").is_none(), "{light}");
+        // Without --grouped, --json is the manifest, as it was.
+        let manifest = lines(show(&dir, false, true)).await;
+        let manifest: Value = serde_json::from_str(&manifest[0]).unwrap();
+        assert_eq!(manifest["entities"].as_array().unwrap().len(), 5);
+        assert!(manifest.get("groups").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_receipt_reads_the_same_whoever_committed() {
         let receipt = json!({"result": "committed", "revision": 4, "id": "sha256:0123456789abcdef0123",
@@ -2300,6 +2527,58 @@ mod tests {
         assert_eq!(reply["proposal"], 2);
         let sent = app.sent.lock().unwrap();
         assert_eq!(sent[1].body, json!({"author": "claude", "own": true}));
+    }
+
+    /// With an app open, the groups are made of the app's `/world` answer:
+    /// the manifest as an app serializes it, here a real package's, which
+    /// must read as a world. `--at current` asks the app for what its
+    /// window shows; `shown` is what the shim's `world_show` returns.
+    #[tokio::test]
+    async fn show_grouped_reads_the_apps_world_when_one_is_open() {
+        let package = mixed("grouped-app");
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(package.join(live::MANIFEST)).unwrap())
+                .unwrap();
+        std::fs::remove_dir_all(&package).ok();
+        let app = fake_app(vec![("GET", "/world", 200, manifest)]);
+        let dir = app.dir.path().to_path_buf();
+        let ask = |at: Option<&str>| WorldCommands::Show {
+            dir: Some(dir.clone()),
+            at: at.map(str::to_string),
+            grouped: true,
+            out: Out::default(),
+        };
+        let bounded = std::time::Duration::from_secs(5);
+        let head = tokio::time::timeout(bounded, lines(ask(None)))
+            .await
+            .expect("answered in time");
+        assert!(
+            head[0].ends_with("at the head: 5 entities in 4 groups"),
+            "{head:?}"
+        );
+        assert_eq!(head[1], "cuboid × 2  1–3 × 2 × 0.5 m");
+        assert!(head.contains(&"sphere × 1  0.5 × 0.5 × 0.5 m".to_string()));
+
+        let current = tokio::time::timeout(bounded, lines(ask(Some("current"))))
+            .await
+            .expect("answered in time");
+        assert!(
+            current[0].ends_with("at the entry on screen: 5 entities in 4 groups"),
+            "{current:?}"
+        );
+        assert_eq!(current[1..], head[1..]);
+        let tool = tokio::time::timeout(bounded, shown(&dir, Some("current"), true, false))
+            .await
+            .expect("answered in time")
+            .unwrap();
+        assert_eq!(tool, current);
+
+        let sent = app.sent.lock().unwrap();
+        let asked: Vec<&str> = sent.iter().map(|s| s.target.as_str()).collect();
+        assert_eq!(
+            asked,
+            ["/world", "/world?tip=current", "/world?tip=current"]
+        );
     }
 
     #[tokio::test]
@@ -3058,6 +3337,7 @@ mod tests {
         let shown = lines(WorldCommands::Show {
             dir: Some(dir.clone()),
             at: None,
+            grouped: false,
             out: Out { json: true },
         })
         .await;

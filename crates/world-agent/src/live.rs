@@ -2783,7 +2783,9 @@ the lint holds the result to `line-crossed` like any shot.
   what it is, where, and what it's in. `--at current` for the entry the
   window shows, `--at <id>` for any entry, `--at base` for the base — an
   unknown entry is an error, never the head by mistake. `--json` prints the
-  manifest.
+  manifest. `--grouped` groups them as the app's outliner does: a line a
+  group with its count and size in metres, its members' lines beneath
+  (`--json` then prints the groups); over MCP it is `world_show`.
 - `localgpt world get lantern 12` — those entities, by name or id, as the
   world holds them: one JSON object a line, `--at` as for `show`. Read the
   one you change here rather than all of `manifest.json`, before a patch

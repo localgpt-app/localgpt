@@ -16,8 +16,8 @@
 //! and the largest over its members, per axis.
 //!
 //! Pure: entities and creations in, groups out, most members first. The
-//! desktop outliner draws it; it reads the package and adds no rule of its
-//! own.
+//! desktop outliner draws it and `localgpt world show --grouped` prints it;
+//! it reads the package and adds no rule of its own.
 
 use std::collections::BTreeMap;
 
@@ -157,6 +157,14 @@ pub fn kind_of(entity: &wt::WorldEntity) -> Kind {
 
 fn full(half: [f32; 3]) -> [f32; 3] {
     half.map(|h| h * 2.0)
+}
+
+/// [`inventory`] of a world as JSON, the shape `manifest.json` has, or why
+/// it is not one.
+pub fn inventory_json(world: &serde_json::Value) -> Result<Vec<Group>, String> {
+    let manifest: wt::WorldManifest = serde_json::from_value(world.clone())
+        .map_err(|e| format!("that is not a world manifest: {e}"))?;
+    Ok(inventory(&manifest.entities, &manifest.creations))
 }
 
 /// The world's entities grouped, most members first, then by label.

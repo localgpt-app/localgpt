@@ -62,6 +62,7 @@ fn tools(api: Api) -> Vec<Box<dyn Tool>> {
         Box::new(UndoTool(api.clone())),
         Box::new(LogTool(api.clone())),
         Box::new(TipsTool(api.clone())),
+        Box::new(ShowTool(api.clone())),
         Box::new(GotoTool(api.clone())),
         Box::new(VerifyTool(api.clone())),
         Box::new(LintTool(api.clone())),
@@ -251,6 +252,53 @@ impl Tool for ScreenshotTool {
             Some(path) if inline => ToolOutput::text(reply).with_png(&path),
             _ => ToolOutput::text(reply),
         })
+    }
+}
+
+struct ShowTool(Api);
+
+#[async_trait]
+impl Tool for ShowTool {
+    fn name(&self) -> &str {
+        "world_show"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "world_show".to_string(),
+            description: "What is in this world, as `localgpt world show` prints it: a line per \
+                 entity with its id, name, what it is, where it stands and what it is in. With \
+                 `grouped`, the entities grouped by what the package says they are (the creation \
+                 they belong to, their mesh, their shape kind, else a light, audio or nothing), as \
+                 the app's outliner groups them: a line a group with its count and its size in \
+                 metres (the smallest to the largest where members differ), its members beneath. \
+                 With `json`, the manifest itself; with both, the groups as JSON."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "at": {"type": "string", "description": format!("{AT} Leave it out for the head.")},
+                    "grouped": {"type": "boolean", "description": "Group the entities, with each group's count and size, its members beneath."},
+                    "json": {"type": "boolean", "description": "The manifest as JSON; with `grouped`, the groups as JSON: each one's kind, label, count, size (`min` and `max` per axis in metres, absent where it has none) and members' ids and names."}
+                }
+            }),
+        }
+    }
+
+    fn annotations(&self) -> Option<Value> {
+        Some(json!({"readOnlyHint": true}))
+    }
+
+    async fn execute(&self, arguments: &str) -> Result<String> {
+        let args = self::arguments(arguments)?;
+        let lines = super::world::shown(
+            self.0.dir(),
+            args["at"].as_str(),
+            args["grouped"] == true,
+            args["json"] == true,
+        )
+        .await?;
+        Ok(lines.join("\n"))
     }
 }
 
@@ -727,6 +775,7 @@ mod tests {
                 "world_screenshot",
                 "world_selection",
                 "world_shots",
+                "world_show",
                 "world_submit",
                 "world_tips",
                 "world_undo",
@@ -1254,6 +1303,66 @@ mod tests {
         let nulls =
             ShotsTool::ask(&json!({"kind": "reverse", "camera": "4B", "a": null, "scene": null}));
         assert!(nulls.is_ok(), "{nulls:?}");
+    }
+
+    /// The tool's text is what `localgpt world show` prints, with and
+    /// without `grouped`, read from the same package.
+    #[tokio::test]
+    async fn world_show_returns_the_commands_lines() {
+        use localgpt_world_agent::headless::{self, Command};
+        use localgpt_world_agent::mcp::tool_result;
+
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path().join("yard.world");
+        std::fs::create_dir_all(&world).unwrap();
+        headless::run(&world, Command::Init { git: false }).unwrap();
+        headless::run(
+            &world,
+            Command::Submit {
+                batch: json!({"ops": [
+                    {"SpawnEntity": {"entity": {"name": "crate", "shape": {"Cuboid": {"x": 1, "y": 2, "z": 0.5}}}}},
+                    {"SpawnEntity": {"entity": {"name": "chest", "shape": {"Cuboid": {"x": 3, "y": 2, "z": 0.5}}}}},
+                    {"SpawnEntity": {"entity": {"name": "lamp", "light": {}}}}
+                ]}),
+                author: "test".into(),
+                message: None,
+                at: None,
+            },
+        )
+        .unwrap();
+        let tool = ShowTool(Api::new(
+            Endpoint {
+                url: "http://127.0.0.1:9/".into(),
+                token: "t".into(),
+                pid: None,
+            },
+            world.clone(),
+        ));
+        for (args, grouped, json) in [
+            (json!({}), false, false),
+            (json!({"grouped": true}), true, false),
+            (json!({"grouped": true, "json": true}), true, true),
+            (json!({"at": "head", "grouped": null}), false, false),
+        ] {
+            let said =
+                tokio::time::timeout(std::time::Duration::from_secs(5), tool_result(&tool, &args))
+                    .await
+                    .expect("answered in time");
+            assert_eq!(said.get("isError"), None, "{said}");
+            let text = said["content"][0]["text"].as_str().unwrap();
+            let command = super::super::world::shown(&world, None, grouped, json)
+                .await
+                .unwrap()
+                .join("\n");
+            assert_eq!(text, command, "{args}");
+        }
+        let grouped = tool_result(&tool, &json!({"grouped": true})).await;
+        let text = grouped["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("\ncuboid × 2  1–3 × 2 × 0.5 m\n  #"),
+            "{text}"
+        );
+        assert!(text.contains("\nlight × 1\n"), "{text}");
     }
 
     /// The tool's batch is the command's stdout, byte for byte, read from
