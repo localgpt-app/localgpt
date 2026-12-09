@@ -206,9 +206,9 @@ the invite token. Local LAN guests and relay guests share the same room.
 
 ## Limitations
 
-- glTF mesh assets do not travel. A browser guest sees a placeholder; a
-  native guest's entity stays empty unless the file is at the same path on
-  its machine.
+- glTF mesh assets that are not mesh files named by their digest do not
+  travel. A browser guest sees a placeholder; a native guest's entity stays
+  empty unless the file is at the same path on its machine.
 - The projection reads the registered entities, the background and the
   ambient light. The host's ambience layers, fog and camera are not
   projected, so they do not reach guests.
@@ -216,9 +216,28 @@ the invite token. Local LAN guests and relay guests share the same room.
   fine at room scale.
 - Terrain with heights, paths, foliage, raw meshes, an import whose material
   was edited, and water, flat terrain and blockout boxes with a side over
-  400 m are mesh files their records name: they sync as references, but
-  guests cannot fetch the files yet (a browser guest sees a wireframe box,
-  another Gen nothing), and `gen_save_world` keeps them whole. Water and
+  400 m are mesh files their records name: they sync as references, and
+  the host sends the files on request (see the trust model). A native
+  guest asks for each its store lacks, two at a time, acknowledges each
+  chunk, hashes the whole file once on Bevy's async pool, writes it into
+  its own `cache/assets/` and fills the waiting entity with its node
+  overrides (`net/mesh_fetch.rs`); a wrong file is refused, logged and said
+  on the panel, and the entity stays empty. A fetch refused, given up after
+  a busy host, answered and then 120 s with no chunk and no
+  `asset_queued` for any of the guest's fetches (a chunk of one file keeps
+  the other alive; longer than the host's 90 s, so the host's clock runs out first; its
+  `timed out` can wait behind a frame being written, and on a very slow link
+  the guest's 120 s pass first and it says the file stopped arriving, with
+  the same outcome), or unanswered for 10 min is forgotten, and one still on its way is cancelled at the host;
+  it is asked again only on a new reference: a spawn naming the digest, a
+  patch setting an entity's file to it (not one that only recolours the
+  same file), or a whole world after a resync
+  (`world-sync::assets::newly_referenced`). A chunk of a dropped ask is
+  ignored before it is decoded, and an entity whose own load failed is
+  filled when the right file arrives. After a disconnect (a failed write
+  too) the guest asks for nothing more and says nothing more about files.
+  A browser guest cannot fetch them yet and sees a wireframe box.
+  `gen_save_world` keeps them whole. Water and
   flat terrain up to 400 m a side are the format's planes and sync whole.
   Not in the world format, so not synced: sky, in-world UI
   (signs/HUD/labels), NPCs. `gen_save_world` saves signs without the parts

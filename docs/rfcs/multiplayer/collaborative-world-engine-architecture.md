@@ -338,8 +338,8 @@ worlds are out of scope ([world-strategy.md](../../world-strategy.md)).
 | 7 | **Native clients on ops.** `--join` speaks the op protocol. | Built: `net/ops_client.rs`. The replication transport of the first design is gone. |
 | 8 | **Cloud rooms.** | Not built, and out of scope: the SpacetimeDB module was removed on 2026-11-01. A room that outlives its host would be the persistent room above. |
 
-Also not built: guests asking for and drawing those files (a host
-announces `asset_base` and answers, but no guest asks yet), interest management
+Also not built: browser guests drawing those files (the join page does
+not ask yet), interest management
 (every guest syncs the whole document, which is fine at room scale), and
 the format gaps that block full sync and are lost on save too: sky,
 in-world UI (signs, HUD, labels) and NPC bodies have no representation in
