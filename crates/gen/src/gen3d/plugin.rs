@@ -134,9 +134,9 @@ pub struct UndoStack {
     /// Per edit, by its place in the history: the NPCs its undo brings
     /// back, then those its redo does.
     npcs: std::collections::HashMap<usize, (NpcRestores, NpcRestores)>,
-    /// Per edit, by its place in the history: what a placing tool made the
-    /// entities its undo brings back beside their mesh, then its redo's.
-    placed: std::collections::HashMap<usize, (PlacedRestores, PlacedRestores)>,
+    /// Per edit, by its place in the history: what the entities its undo
+    /// brings back hold beside their records ([`Kept`]), then its redo's.
+    kept: std::collections::HashMap<usize, (KeptRestores, KeptRestores)>,
 }
 
 /// What a placing tool made an entity beside the mesh its record names:
@@ -151,7 +151,24 @@ pub(crate) enum Placed {
     Foliage(crate::terrain::Foliage),
 }
 
-type PlacedRestores = std::collections::HashMap<wt::EntityId, Placed>;
+/// What an entity holds beside its record that an undo or redo bringing it
+/// back puts on it again: what a placing tool made it, its marks, and
+/// whether it follows the terrain as `gen_spawn_primitive` made it (an
+/// NPC's following is its NPC restore's).
+#[derive(Clone, Default)]
+struct Kept {
+    placed: Option<Placed>,
+    marks: KeptMarks,
+    follows_terrain: bool,
+}
+
+impl Kept {
+    fn any(&self) -> bool {
+        self.placed.is_some() || self.marks.any() || self.follows_terrain
+    }
+}
+
+type KeptRestores = std::collections::HashMap<wt::EntityId, Kept>;
 
 /// Put what a placing tool made on `entity`, and keep it for the rest of
 /// the frame, whose reads of the scene do not see a deferred insert: the
@@ -190,15 +207,32 @@ fn placed_now(params: &GenCommandParams, pending: &PendingEdits, entity: Entity)
         .map(|f| Placed::Foliage(f.clone()))
 }
 
-/// [`placed_now`] for each of `entities` a placing tool made, by id.
-fn placed_restores(
+/// What `entity` holds beside its record, as this frame has it.
+fn kept_now(params: &GenCommandParams, pending: &PendingEdits, entity: Entity) -> Kept {
+    let marks = MarkQueries {
+        role: &params.role_q,
+        tier: &params.tier_q,
+        blockout: &params.blockout_generated_q,
+    };
+    let npc = pending.npcs.contains_key(&entity) || params.npcs.get(entity).is_ok();
+    Kept {
+        placed: placed_now(params, pending, entity),
+        marks: marks_now(entity, pending, &marks),
+        follows_terrain: !npc
+            && (pending.followers.contains(&entity) || params.followers.get(entity).is_ok()),
+    }
+}
+
+/// [`kept_now`] for each of `entities` that holds something, by id.
+fn kept_restores(
     params: &GenCommandParams,
     pending: &PendingEdits,
     entities: impl IntoIterator<Item = (wt::EntityId, Entity)>,
-) -> PlacedRestores {
+) -> KeptRestores {
     entities
         .into_iter()
-        .filter_map(|(id, entity)| Some((id, placed_now(params, pending, entity)?)))
+        .map(|(id, entity)| (id, kept_now(params, pending, entity)))
+        .filter(|(_, kept)| kept.any())
         .collect()
 }
 
@@ -215,16 +249,18 @@ fn record_placed_kept(params: &mut GenCommandParams, pending: &PendingEdits) {
         .into_iter()
         .filter_map(|id| Some((id, params.registry.get_entity_by_id(&id)?)))
         .collect();
-    let placed = placed_restores(params, pending, entities);
-    params.undo_stack.record_placed(placed.clone(), placed);
+    let kept = kept_restores(params, pending, entities);
+    params.undo_stack.record_kept(kept.clone(), kept);
 }
 
-/// Put back what a placing tool made each entity the undone or redone op
-/// spawned, where the edit recorded it: the op's records hold the mesh
-/// file, not what was made beside it.
-fn restore_placed(
+/// Put back what each entity the undone or redone op spawned held beside
+/// its record, where the edit recorded it: the op's records hold the mesh
+/// file, not what was made beside it, nor the marks or the following. Runs
+/// before [`restore_marks`], so the marks an entity has now win over those
+/// the entry recorded.
+fn restore_kept(
     op: &wt::EditOp,
-    placed: &PlacedRestores,
+    kept: &KeptRestores,
     registry: &NameRegistry,
     commands: &mut Commands,
     pending: &mut PendingEdits,
@@ -232,14 +268,30 @@ fn restore_placed(
     match op {
         wt::EditOp::Batch { ops } => {
             for op in ops {
-                restore_placed(op, placed, registry, commands, pending);
+                restore_kept(op, kept, registry, commands, pending);
             }
         }
         wt::EditOp::SpawnEntity { entity: we } => {
-            if let Some(restore) = placed.get(&we.id)
+            if let Some(restore) = kept.get(&we.id)
                 && let Some(entity) = registry.get_entity_by_id(&we.id)
             {
-                insert_runtime(commands, pending, entity, restore);
+                if let Some(placed) = &restore.placed {
+                    insert_runtime(commands, pending, entity, placed);
+                }
+                if restore.marks.any() {
+                    restore_marks(
+                        std::iter::once((we.id, restore.marks.clone())).collect(),
+                        registry,
+                        commands,
+                        pending,
+                    );
+                }
+                if restore.follows_terrain {
+                    commands
+                        .entity(entity)
+                        .insert(crate::terrain::TerrainFollower);
+                    pending.followers.insert(entity);
+                }
             }
         }
         _ => {}
@@ -368,7 +420,7 @@ impl UndoStack {
         // Pushing drops the edits after the cursor; their NPCs go with them.
         let cursor = self.history.cursor;
         self.npcs.retain(|&index, _| index < cursor);
-        self.placed.retain(|&index, _| index < cursor);
+        self.kept.retain(|&index, _| index < cursor);
         self.history.push(op, inverse, author);
         self.revision += 1;
     }
@@ -384,11 +436,11 @@ impl UndoStack {
 
     /// What a placing tool made the entities the edit just recorded brings
     /// back, on undo and on redo.
-    fn record_placed(&mut self, undo: PlacedRestores, redo: PlacedRestores) {
+    fn record_kept(&mut self, undo: KeptRestores, redo: KeptRestores) {
         if let Some(index) = self.history.edits.len().checked_sub(1)
             && !(undo.is_empty() && redo.is_empty())
         {
-            self.placed.insert(index, (undo, redo));
+            self.kept.insert(index, (undo, redo));
         }
     }
 
@@ -396,24 +448,24 @@ impl UndoStack {
     pub fn reset(&mut self, history: wt::EditHistory) {
         self.history = history;
         self.npcs.clear();
-        self.placed.clear();
+        self.kept.clear();
         self.revision += 1;
     }
 
     /// What the edit just undone brings back of the placing tools'.
-    fn undone_placed(&self) -> PlacedRestores {
-        self.placed
+    fn undone_kept(&self) -> KeptRestores {
+        self.kept
             .get(&self.history.cursor)
             .map(|(undo, _)| undo.clone())
             .unwrap_or_default()
     }
 
     /// What the edit just redone brings back of the placing tools'.
-    fn redone_placed(&self) -> PlacedRestores {
+    fn redone_kept(&self) -> KeptRestores {
         self.history
             .cursor
             .checked_sub(1)
-            .and_then(|index| self.placed.get(&index))
+            .and_then(|index| self.kept.get(&index))
             .map(|(_, redo)| redo.clone())
             .unwrap_or_default()
     }
@@ -1065,6 +1117,7 @@ struct GenCommandParams<'w, 's> {
     terrain_q: Query<'w, 's, (&'static crate::terrain::Terrain, &'static Transform)>,
     path_q: Query<'w, 's, &'static crate::terrain::Path>,
     foliage_q: Query<'w, 's, &'static crate::terrain::Foliage>,
+    followers: Query<'w, 's, (), With<crate::terrain::TerrainFollower>>,
     npc_behaviors: Query<'w, 's, &'static mut crate::character::npc::NpcBehavior>,
     npcs: Query<'w, 's, &'static crate::character::npc::Npc>,
     dialogues: Query<'w, 's, &'static crate::character::DialogueTree>,
@@ -1319,6 +1372,7 @@ fn process_gen_commands(
                 }
                 let mut results = Vec::with_capacity(entities.len());
                 let mut spawned_entities = Vec::new();
+                let mut spawned = Vec::new();
 
                 for cmd in entities {
                     // Snapshot before spawn for undo
@@ -1341,6 +1395,7 @@ fn process_gen_commands(
                                 params.dirty_tracker.mark_dirty(id);
                                 spawned_entities
                                     .push(snapshot_now(name, ent, id, &params, &pending));
+                                spawned.push((id, ent));
                             }
                         }
                         GenResponse::Error { message } => {
@@ -1367,6 +1422,10 @@ fn process_gen_commands(
                         },
                         None,
                     );
+                    // Its redo brings them back following the terrain, as
+                    // the spawn made them.
+                    let kept = kept_restores(&params, &pending, spawned);
+                    params.undo_stack.record_kept(KeptRestores::new(), kept);
                 }
 
                 GenResponse::BatchResult {
@@ -2345,7 +2404,7 @@ fn process_gen_commands(
                         cleared.push((id, *ent));
                     }
                 }
-                let cleared_placed = placed_restores(&params, &pending, cleared.iter().copied());
+                let cleared_placed = kept_restores(&params, &pending, cleared.iter().copied());
                 let cleared_npcs = npc_restores(&params, &pending, cleared);
 
                 let resp = handle_clear_scene(
@@ -2381,7 +2440,7 @@ fn process_gen_commands(
                         .record_npcs(cleared_npcs, NpcRestores::new());
                     params
                         .undo_stack
-                        .record_placed(cleared_placed, PlacedRestores::new());
+                        .record_kept(cleared_placed, KeptRestores::new());
                 }
 
                 // Tours are world-level metadata (not individual entities),
@@ -5459,10 +5518,8 @@ fn process_gen_commands(
                         );
                         let npcs = npc_restores(&params, &pending, [(id, bevy_ent)]);
                         params.undo_stack.record_npcs(NpcRestores::new(), npcs);
-                        let placed = placed_restores(&params, &pending, [(id, bevy_ent)]);
-                        params
-                            .undo_stack
-                            .record_placed(PlacedRestores::new(), placed);
+                        let placed = kept_restores(&params, &pending, [(id, bevy_ent)]);
+                        params.undo_stack.record_kept(KeptRestores::new(), placed);
                     }
                 }
             }
@@ -6475,6 +6532,7 @@ fn handle_spawn_primitive(
     pending
         .records
         .insert(entity, super::extras::Authored::new(record));
+    pending.followers.insert(entity);
 
     GenResponse::Spawned {
         name: cmd.name,
@@ -7060,6 +7118,10 @@ pub(crate) struct PendingEdits {
     /// respawn putting it back ([`insert_runtime`]), whose insert is
     /// deferred.
     placed: std::collections::HashMap<Entity, Placed>,
+    /// The primitives made terrain followers this frame (by
+    /// `gen_spawn_primitive` or a respawn putting it back), whose insert is
+    /// deferred.
+    followers: std::collections::HashSet<Entity>,
 }
 
 impl PendingEdits {
@@ -8113,7 +8175,7 @@ fn subtree(
 #[derive(Default)]
 struct Removed {
     npcs: NpcRestores,
-    placed: PlacedRestores,
+    kept: KeptRestores,
 }
 
 impl Removed {
@@ -8125,13 +8187,13 @@ impl Removed {
     ) -> Self {
         Self {
             npcs: npc_restores(params, pending, entities.iter().copied()),
-            placed: placed_restores(params, pending, entities.iter().copied()),
+            kept: kept_restores(params, pending, entities.iter().copied()),
         }
     }
 
     fn extend(&mut self, other: Removed) {
         self.npcs.extend(other.npcs);
-        self.placed.extend(other.placed);
+        self.kept.extend(other.kept);
     }
 }
 
@@ -8240,7 +8302,7 @@ fn record_replace(
     params.undo_stack.record_npcs(kept.npcs, NpcRestores::new());
     params
         .undo_stack
-        .record_placed(kept.placed, PlacedRestores::new());
+        .record_kept(kept.kept, KeptRestores::new());
 }
 
 fn handle_set_camera(
@@ -9708,6 +9770,7 @@ fn handle_undo(
         Some(pending),
     );
     reattach_children(kept, registry, commands, pending);
+    restore_kept(&op, &undo_stack.undone_kept(), registry, commands, pending);
     restore_marks(kept_marks, registry, commands, pending);
     let npcs = with_live_dialogues(undo_stack.undone_npcs(), &live);
     restore_npcs(
@@ -9718,13 +9781,6 @@ fn handle_undo(
         materials,
         registry,
         asset_server,
-        pending,
-    );
-    restore_placed(
-        &op,
-        &undo_stack.undone_placed(),
-        registry,
-        commands,
         pending,
     );
     GenResponse::Undone { description }
@@ -9776,6 +9832,7 @@ fn handle_redo(
         Some(pending),
     );
     reattach_children(kept, registry, commands, pending);
+    restore_kept(&op, &undo_stack.redone_kept(), registry, commands, pending);
     restore_marks(kept_marks, registry, commands, pending);
     let npcs = with_live_dialogues(undo_stack.redone_npcs(), &live);
     restore_npcs(
@@ -9786,13 +9843,6 @@ fn handle_redo(
         materials,
         registry,
         asset_server,
-        pending,
-    );
-    restore_placed(
-        &op,
-        &undo_stack.redone_placed(),
-        registry,
-        commands,
         pending,
     );
     GenResponse::Redone { description }
@@ -18083,6 +18133,163 @@ mod tests {
             parent_of(&app, "B")
         );
         frame_done(v);
+    }
+
+    /// The role, tier and blockout region a terrain has as `(role, tier,
+    /// region)`.
+    fn marks_of(app: &App, name: &str) -> String {
+        let Some(e) = live_named(app, name) else {
+            return format!("'{name}' gone");
+        };
+        let w = app.world();
+        format!(
+            "{:?} {:?} {:?}",
+            w.get::<crate::worldgen::SemanticRole>(e),
+            w.get::<crate::worldgen::PlacementTier>(e),
+            w.get::<crate::worldgen::BlockoutGenerated>(e)
+                .map(|b| (b.region_id.clone(), b.pass.clone())),
+        )
+    }
+
+    /// A blockout terrain whose delete is undone keeps its role, its tier
+    /// and its region, so a bulk edit by role still finds it.
+    #[test]
+    fn an_undone_delete_keeps_the_role_tier_and_region() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("terrain-marks-delete");
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": {"terrain_type": "hills", "noise_seed": 5},
+            "regions": [{"id": "a", "bounds": {"center": [0.0, 0.0], "size": [24.0, 24.0]}}],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::ApplyBlockout {
+                spec,
+                show_debug_volumes: false,
+                generate_terrain: true,
+                generate_paths: false,
+            },
+        );
+        app.update();
+        let name = first_named(&app, "blockout_terrain").expect("a terrain");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SetTier {
+                entity_name: name.clone(),
+                tier: crate::worldgen::PlacementTier::Hero,
+            },
+        );
+        app.update();
+        let want = marks_of(&app, &name);
+        assert!(want.contains("Ground") && want.contains("Hero"), "{want}");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity { name: name.clone() },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let now = marks_of(&app, &name);
+        frame_chk!(v, now == want, "after a delete's undo: {now}, not {want}");
+        step(&mut app, &mut link, GenCommand::Redo);
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let now = marks_of(&app, &name);
+        frame_chk!(v, now == want, "after its redo and undo: {now}, not {want}");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteBatch {
+                names: vec![name.clone()],
+                expected_revision: None,
+            },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        app.update();
+        let now = marks_of(&app, &name);
+        frame_chk!(
+            v,
+            now == want,
+            "after a batch delete's undo: {now}, not {want}"
+        );
+        frame_done(v);
+    }
+
+    /// A primitive that follows the terrain still does after every respawn
+    /// an undo or a redo makes of it.
+    #[test]
+    fn a_respawned_primitive_still_follows_the_terrain() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("follower-respawn");
+        let mut check = |app: &mut App, when: &str| {
+            app.update();
+            let follows = live_named(app, "boat").is_some_and(|e| {
+                app.world()
+                    .get::<crate::terrain::TerrainFollower>(e)
+                    .is_some()
+            });
+            frame_chk!(v, follows, "the boat {when} does not follow the terrain");
+        };
+        check(&mut app, "as spawned");
+        step(
+            &mut app,
+            &mut link,
+            modify("boat", serde_json::json!({"color": [0.2, 0.3, 0.4, 1.0]})),
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        check(&mut app, "after a recolour's undo");
+        step(&mut app, &mut link, GenCommand::Redo);
+        check(&mut app, "after a recolour's redo");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity {
+                name: "boat".into(),
+            },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        check(&mut app, "after a delete's undo");
+        // Back to before the recolour, then before the spawn, and forward.
+        step(&mut app, &mut link, GenCommand::Undo);
+        step(&mut app, &mut link, GenCommand::Undo);
+        step(&mut app, &mut link, GenCommand::Redo);
+        check(&mut app, "after its spawn's undo and redo");
+        frame_done(v);
+    }
+
+    /// A primitive `gen_spawn_batch` placed follows the terrain, and still
+    /// does after the batch's undo and redo.
+    #[test]
+    fn a_batch_primitive_still_follows_the_terrain_after_its_redo() {
+        let (mut app, mut link) = lone_boat("batch-follower");
+        let rock: SpawnPrimitiveCmd = serde_json::from_value(serde_json::json!({
+            "name": "rock", "shape": "Cuboid", "position": [4.0, 0.0, 0.0],
+        }))
+        .unwrap();
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::SpawnBatch {
+                entities: vec![rock],
+                expected_revision: None,
+            },
+        );
+        app.update();
+        let follows = |app: &App| {
+            live_named(app, "rock").map(|e| {
+                app.world()
+                    .get::<crate::terrain::TerrainFollower>(e)
+                    .is_some()
+            })
+        };
+        assert_eq!(follows(&app), Some(true), "as placed");
+        step(&mut app, &mut link, GenCommand::Undo);
+        step(&mut app, &mut link, GenCommand::Redo);
+        app.update();
+        assert_eq!(follows(&app), Some(true), "after the batch's undo and redo");
     }
 
     /// The other edits whose undo and redo respawn what a placing tool made
