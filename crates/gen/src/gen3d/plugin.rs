@@ -3056,14 +3056,21 @@ fn process_gen_commands(
                 GenResponse::EnvironmentSet
             }
             GenCommand::QueryTerrainHeight { points } => {
-                // Every named terrain, the latest (by id) first: each point
-                // samples the latest whose area holds it, else the latest.
-                let mut terrains: Vec<(u64, &crate::terrain::Terrain, &Transform)> = params
+                // Every named terrain as this frame has it (one placed or
+                // brought back this frame too), where it is in the world,
+                // the latest (by id) first: each point samples the latest
+                // whose area holds it, else the latest.
+                let mut terrains: Vec<(u64, crate::terrain::Terrain, Vec3)> = params
                     .registry
                     .all_names()
                     .filter_map(|(_, e)| {
-                        let (terrain, transform) = params.terrain_q.get(e).ok()?;
-                        Some((params.registry.get_id(e)?.0, terrain, transform))
+                        let Some(Placed::Terrain(terrain)) = placed_now(&params, &pending, e)
+                        else {
+                            return None;
+                        };
+                        let at = world_now(e, &pending, &params.transforms, &params.parent_query)
+                            .translation();
+                        Some((params.registry.get_id(e)?.0, terrain, at))
                     })
                     .collect();
                 terrains.sort_by_key(|(id, ..)| std::cmp::Reverse(*id));
@@ -3074,15 +3081,12 @@ fn process_gen_commands(
                     let heights: Vec<[f32; 3]> = points
                         .iter()
                         .map(|[x, z]| {
-                            let holds =
-                                |(_, t, at): &(u64, &crate::terrain::Terrain, &Transform)| {
-                                    let half = t.size / 2.0;
-                                    (x - at.translation.x).abs() <= half.x
-                                        && (z - at.translation.z).abs() <= half.y
-                                };
+                            let holds = |(_, t, at): &(u64, crate::terrain::Terrain, Vec3)| {
+                                let half = t.size / 2.0;
+                                (x - at.x).abs() <= half.x && (z - at.z).abs() <= half.y
+                            };
                             let i = terrains.iter().position(holds).unwrap_or(0);
-                            let y = samplers[i]
-                                .height(Vec3::new(*x, 0.0, *z), terrains[i].2.translation);
+                            let y = samplers[i].height(Vec3::new(*x, 0.0, *z), terrains[i].2);
                             [*x, y, *z]
                         })
                         .collect();
@@ -7736,10 +7740,18 @@ fn world_now(
         .iter()
         .rev()
         .fold(GlobalTransform::IDENTITY, |world, e| {
+            // An edit's or a spawn's this frame, then the record of one an
+            // undo or redo respawned this frame, then the scene's.
             let local = pending
                 .transforms
                 .get(e)
                 .copied()
+                .or_else(|| {
+                    pending
+                        .spawns
+                        .get(e)
+                        .map(|we| localgpt_world_bevy::transform(&we.transform))
+                })
                 .or_else(|| transforms.get(*e).ok().copied())
                 .unwrap_or_default();
             world.mul_transform(local)
@@ -17351,6 +17363,22 @@ mod tests {
         assert_eq!(runtime_of(&app, &name), want, "after a move's redo");
     }
 
+    /// Send the commands, run one frame, and take every answer, in order.
+    fn frame_answers(
+        app: &mut App,
+        link: &mut CommandLink,
+        cmds: Vec<GenCommand>,
+    ) -> Vec<GenResponse> {
+        let count = cmds.len();
+        for cmd in cmds {
+            link.tx.send(cmd).unwrap();
+        }
+        app.update();
+        (0..count)
+            .map(|_| link.rx.try_recv().expect("answered in the frame"))
+            .collect()
+    }
+
     /// The colliders on `root` and on every node under it.
     #[cfg(feature = "physics")]
     fn colliders_under(app: &App, root: Entity) -> usize {
@@ -17518,6 +17546,338 @@ mod tests {
             .unwrap();
         app.update();
         assert!(live_named(&app, &name).is_none());
+    }
+
+    /// The height query and a primitive that follows the terrain read where
+    /// the terrain is in the world: put under a parent that leaves it where
+    /// it was, it answers the same heights.
+    #[test]
+    fn the_height_query_reads_where_the_terrain_is_in_the_world() {
+        let (mut app, mut link) = lone_boat("terrain-world-position");
+        app.add_systems(
+            Update,
+            crate::terrain::terrain_follow_system.after(process_gen_commands),
+        );
+        let terrain = GenCommand::AddTerrain(
+            serde_json::from_value(serde_json::json!({
+                "size": [20.0, 20.0], "resolution": 8, "seed": 4,
+                "height_scale": 10.0, "position": [0.0, 1.0, 0.0],
+            }))
+            .unwrap(),
+        );
+        let name = answer_name(&step(&mut app, &mut link, terrain)).unwrap();
+        app.update();
+        let points = [[3.0, 2.0], [-6.0, 5.0]];
+        let before = terrain_heights(&mut app, &mut link, &points);
+        let group: SpawnPrimitiveCmd = serde_json::from_value(serde_json::json!({
+            "name": "grp", "shape": "Cuboid", "position": [50.0, 0.0, 0.0],
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::SpawnPrimitive(group));
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"parent": "grp"})),
+        );
+        app.update();
+        assert_eq!(terrain_heights(&mut app, &mut link, &points), before);
+        let pebble: SpawnPrimitiveCmd = serde_json::from_value(serde_json::json!({
+            "name": "pebble", "shape": "Cuboid", "position": [3.0, 9.0, 2.0],
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::SpawnPrimitive(pebble));
+        app.update();
+        app.update();
+        let y = app
+            .world()
+            .get::<Transform>(live_named(&app, "pebble").unwrap())
+            .unwrap()
+            .translation
+            .y;
+        assert!(
+            (y - before[0]).abs() < 1e-4,
+            "the pebble at {y}, not {}",
+            before[0]
+        );
+    }
+
+    /// Where `name` is in the world, as the transforms propagated last.
+    fn world_at(app: &App, name: &str) -> Vec3 {
+        let e = live_named(app, name).unwrap();
+        app.world().get::<GlobalTransform>(e).unwrap().translation()
+    }
+
+    /// A terrain under a primitive that follows the terrain stays where it
+    /// is when the primitive or the terrain is moved: the primitive does
+    /// not follow a terrain it carries, which would lift both a little
+    /// every frame.
+    #[test]
+    fn a_terrain_under_a_follower_stays_where_it_is() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("terrain-under-follower");
+        app.add_systems(
+            Update,
+            crate::terrain::terrain_follow_system.after(process_gen_commands),
+        );
+        let terrain = GenCommand::AddTerrain(
+            serde_json::from_value(serde_json::json!({
+                "size": [20.0, 20.0], "resolution": 8, "seed": 4,
+                "height_scale": 10.0, "position": [0.0, 1.0, 0.0],
+            }))
+            .unwrap(),
+        );
+        let name = answer_name(&step(&mut app, &mut link, terrain)).unwrap();
+        let group: SpawnPrimitiveCmd = serde_json::from_value(serde_json::json!({
+            "name": "grp", "shape": "Cuboid", "position": [50.0, 0.0, 0.0],
+        }))
+        .unwrap();
+        step(&mut app, &mut link, GenCommand::SpawnPrimitive(group));
+        app.update();
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"parent": "grp"})),
+        );
+        // Where the primitive's and the terrain's own transforms put the
+        // terrain, which nothing should change once they are set.
+        let placed = |app: &App| {
+            let y = |n: &str| {
+                app.world()
+                    .get::<Transform>(live_named(app, n).unwrap())
+                    .unwrap()
+                    .translation
+                    .y
+            };
+            y("grp") + y(&name)
+        };
+        let settle = |app: &mut App, v: &mut Vec<String>, when: &str| {
+            app.update();
+            let want = placed(app);
+            let ys: Vec<f32> = (0..6)
+                .map(|_| {
+                    app.update();
+                    world_at(app, &name).y
+                })
+                .collect();
+            frame_chk!(
+                v,
+                ys.iter().all(|y| (y - want).abs() < 1e-4),
+                "{when}: the terrain's world y per frame {ys:?}, not {want}"
+            );
+        };
+        settle(&mut app, &mut v, "put under the primitive");
+        // Put under it, the terrain kept where it was in the world.
+        let kept = (world_at(&app, &name).y - 1.0).abs() < 1e-4;
+        frame_chk!(
+            v,
+            kept,
+            "put under the primitive, the terrain moved to {}",
+            world_at(&app, &name)
+        );
+        for at in [[53.0, 0.0, 2.0], [47.0, 0.0, -3.0], [50.0, 0.0, 0.0]] {
+            step(
+                &mut app,
+                &mut link,
+                modify("grp", serde_json::json!({"position": at})),
+            );
+            settle(&mut app, &mut v, &format!("the primitive moved to {at:?}"));
+            // The carrier keeps the height its move gave it: it does not
+            // follow the terrain it carries, not even for a frame.
+            let carrier_y = app
+                .world()
+                .get::<Transform>(live_named(&app, "grp").unwrap())
+                .unwrap()
+                .translation
+                .y;
+            let kept = carrier_y == at[1];
+            frame_chk!(
+                v,
+                kept,
+                "the primitive moved to {at:?}: its y is {carrier_y}"
+            );
+        }
+        let local = app
+            .world()
+            .get::<Transform>(live_named(&app, &name).unwrap())
+            .unwrap()
+            .translation;
+        step(
+            &mut app,
+            &mut link,
+            modify(
+                &name,
+                serde_json::json!({"position": [local.x + 4.0, local.y, local.z + 3.0]}),
+            ),
+        );
+        settle(&mut app, &mut v, "the terrain moved under it");
+        frame_done(v);
+    }
+
+    /// A primitive under a primitive placed away from the origin, both
+    /// following the terrain, stands on the surface under where it is in
+    /// the world, as its parent does.
+    #[test]
+    fn a_follower_under_a_follower_stands_on_the_surface() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("follower-under-follower");
+        app.add_systems(
+            Update,
+            crate::terrain::terrain_follow_system.after(process_gen_commands),
+        );
+        let terrain = GenCommand::AddTerrain(
+            serde_json::from_value(serde_json::json!({
+                "size": [40.0, 40.0], "resolution": 8, "seed": 4,
+                "height_scale": 10.0, "position": [0.0, 1.0, 0.0],
+            }))
+            .unwrap(),
+        );
+        step(&mut app, &mut link, terrain);
+        for spawn in [
+            serde_json::json!({"name": "base", "shape": "Cuboid", "position": [5.0, 0.0, 5.0]}),
+            serde_json::json!({"name": "top", "shape": "Cuboid", "position": [3.0, 2.0, 3.0],
+                               "parent": "base"}),
+        ] {
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::SpawnPrimitive(serde_json::from_value(spawn).unwrap()),
+            );
+        }
+        for _ in 0..4 {
+            app.update();
+        }
+        for who in ["base", "top"] {
+            let at = world_at(&app, who);
+            let want = terrain_heights(&mut app, &mut link, &[[at.x, at.z]])[0];
+            let on_it = (at.y - want).abs() < 1e-3;
+            frame_chk!(
+                v,
+                on_it,
+                "{who} at world y {}, the surface under it at {want}",
+                at.y
+            );
+        }
+        frame_done(v);
+    }
+
+    /// Followers stand on the surface in the frame their parents, or the
+    /// terrain's carrier, move: each reads where everything is this frame,
+    /// not where the last frame drew it.
+    #[test]
+    fn followers_stand_on_the_surface_in_the_frame_anything_moves() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("follow-in-the-frame");
+        app.add_systems(
+            Update,
+            crate::terrain::terrain_follow_system.after(process_gen_commands),
+        );
+        let terrain = GenCommand::AddTerrain(
+            serde_json::from_value(serde_json::json!({
+                "size": [40.0, 40.0], "resolution": 8, "seed": 4,
+                "height_scale": 10.0, "position": [0.0, 1.0, 0.0],
+            }))
+            .unwrap(),
+        );
+        let terrain = answer_name(&step(&mut app, &mut link, terrain)).unwrap();
+        for spawn in [
+            serde_json::json!({"name": "carrier", "shape": "Cuboid", "position": [0.0, 0.0, 0.0]}),
+            serde_json::json!({"name": "g", "shape": "Cuboid", "position": [6.0, 0.0, -4.0]}),
+            serde_json::json!({"name": "f1", "shape": "Cuboid", "position": [1.0, 2.0, 0.0],
+                               "parent": "g"}),
+            serde_json::json!({"name": "f2", "shape": "Cuboid", "position": [0.0, 3.0, 1.0],
+                               "parent": "f1"}),
+            serde_json::json!({"name": "f3", "shape": "Cuboid", "position": [-1.0, 1.0, 1.0],
+                               "parent": "f2"}),
+            serde_json::json!({"name": "w", "shape": "Cuboid", "position": [-5.0, 0.0, 3.0]}),
+        ] {
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::SpawnPrimitive(serde_json::from_value(spawn).unwrap()),
+            );
+        }
+        step(
+            &mut app,
+            &mut link,
+            modify(&terrain, serde_json::json!({"parent": "carrier"})),
+        );
+        for _ in 0..4 {
+            app.update();
+        }
+        // Each follower against the surface under where it is drawn, read
+        // from the terrain itself so that no frame passes.
+        let check = |app: &App, v: &mut Vec<String>, when: &str| {
+            let t = live_named(app, &terrain).unwrap();
+            let sampler = app
+                .world()
+                .get::<crate::terrain::Terrain>(t)
+                .unwrap()
+                .sampler();
+            let origin = world_at(app, &terrain);
+            for who in ["g", "f1", "f2", "f3", "w"] {
+                let at = world_at(app, who);
+                let want = sampler.height(at, origin);
+                let on_it = (at.y - want).abs() < 1e-3;
+                frame_chk!(
+                    v,
+                    on_it,
+                    "{when}: {who} at world y {}, the surface under it at {want}",
+                    at.y
+                );
+            }
+        };
+        check(&app, &mut v, "settled");
+        for (g_at, carrier_at) in [
+            ([9.0, 0.0, -2.0], [2.0, 0.5, 1.0]),
+            ([3.0, 0.0, -7.0], [-1.0, -0.5, 2.0]),
+            ([6.0, 0.0, -4.0], [0.0, 0.0, 0.0]),
+        ] {
+            link.send(&mut app, modify("g", serde_json::json!({"position": g_at})));
+            check(&app, &mut v, &format!("the frame g moved to {g_at:?}"));
+            link.send(
+                &mut app,
+                modify("carrier", serde_json::json!({"position": carrier_at})),
+            );
+            check(
+                &app,
+                &mut v,
+                &format!("the frame the terrain's carrier moved to {carrier_at:?}"),
+            );
+        }
+        frame_done(v);
+    }
+
+    /// The height query sees a terrain in the frame an undo brings it back,
+    /// and in the frame it is placed.
+    #[test]
+    fn the_height_query_sees_a_terrain_in_the_frame_it_appears() {
+        let query = || GenCommand::QueryTerrainHeight {
+            points: vec![[0.5, 0.5], [-1.0, 1.5]],
+        };
+        let heights = |r: &GenResponse| match r {
+            GenResponse::TerrainHeights { heights } => heights.clone(),
+            other => panic!("{other:?}"),
+        };
+        let (mut app, mut link) = lone_boat("terrain-query-undo-frame");
+        let name = answer_name(&step(&mut app, &mut link, place("terrain", 0.0))).unwrap();
+        app.update();
+        let want = heights(&step(&mut app, &mut link, query()));
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity { name: name.clone() },
+        );
+        let answers = frame_answers(&mut app, &mut link, vec![GenCommand::Undo, query()]);
+        assert_eq!(heights(&answers[1]), want, "in the undo's frame");
+        let (mut app, mut link) = lone_boat("terrain-query-place-frame");
+        let answers = frame_answers(&mut app, &mut link, vec![place("terrain", 0.0), query()]);
+        app.update();
+        assert_eq!(heights(&answers[1]), want, "in the placement's frame");
+        assert_eq!(
+            heights(&step(&mut app, &mut link, query())),
+            want,
+            "after it"
+        );
     }
 
     /// The other edits whose undo and redo respawn what a placing tool made
