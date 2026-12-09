@@ -205,17 +205,19 @@ impl SkyConfig {
         self
     }
 
-    /// Get sun direction from altitude and azimuth.
+    /// The direction toward the sun, from its altitude and azimuth.
+    ///
+    /// The altitude is the angle above the horizon (negative below it), so
+    /// the height is its sine. The azimuth turns the sun about Y: 0 toward
+    /// −Z and 90 toward −X. Which axis is north, and which way a compass
+    /// bearing turns in Gen's frame, is not settled here.
     pub fn sun_direction(&self) -> Vec3 {
         let alt_rad = self.sun_altitude.to_radians();
         let az_rad = self.sun_azimuth.to_radians();
-
-        // Convert spherical to Cartesian
-        // azimuth 0 = north (positive Z), 90 = east (positive X)
         Vec3::new(
-            -alt_rad.sin() * az_rad.sin(),
-            alt_rad.cos(),
-            -alt_rad.sin() * az_rad.cos(),
+            -alt_rad.cos() * az_rad.sin(),
+            alt_rad.sin(),
+            -alt_rad.cos() * az_rad.cos(),
         )
         .normalize_or_zero()
     }
@@ -422,7 +424,7 @@ mod tests {
         let config = SkyConfig::from_preset(SkyPreset::Night);
         let dir = config.sun_direction();
         // At -10° altitude, sun is below horizon
-        assert!(dir.y > 0.0); // cos(-10°) > 0
+        assert!(dir.y < 0.0);
     }
 
     #[test]
@@ -518,6 +520,30 @@ mod tests {
         app.update();
         for camera in [main, thumb, later] {
             assert_eq!(camera_fog(&app, camera), None);
+        }
+    }
+
+    /// The sun's light comes from as high above the horizon as its altitude
+    /// says, for every preset: the night's, below the horizon, from below.
+    #[test]
+    fn the_sun_is_drawn_at_its_altitude() {
+        use SkyPreset::*;
+        for preset in [Day, Sunset, Night, Overcast, Custom] {
+            let sky = SkyConfig::from_preset(preset);
+            let mut app = App::new();
+            app.insert_resource(sky.clone())
+                .add_systems(Update, sky_apply_system);
+            app.update();
+            let mut suns = app
+                .world_mut()
+                .query_filtered::<&Transform, With<SunLight>>();
+            let beam = *suns.single(app.world()).unwrap().forward();
+            let drawn = (-beam.y).asin().to_degrees();
+            assert!(
+                (drawn - sky.sun_altitude).abs() < 0.01,
+                "{preset:?}: the sun stands at {drawn:.1}°, not {}°",
+                sky.sun_altitude
+            );
         }
     }
 }
