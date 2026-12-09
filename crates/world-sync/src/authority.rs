@@ -110,6 +110,9 @@ pub struct Authority {
     /// Per-author undo: inverses of each author's committed batches, newest
     /// last. Keys come from [`undo_key_for_peer`] / [`undo_key_for_local`].
     undo_stacks: HashMap<String, VecDeque<Vec<EditOp>>>,
+    /// What every `welcome` carries as `asset_base`: set when the host
+    /// serves its mesh files.
+    asset_base: Option<String>,
 }
 
 /// Most batches remembered per author for undo.
@@ -136,7 +139,20 @@ impl Authority {
             job_request_ids: HashMap::new(),
             next_job_id: 1,
             undo_stacks: HashMap::new(),
+            asset_base: None,
         }
+    }
+
+    /// Have every later `welcome` carry `base` as its `asset_base` (ended
+    /// with `/`), or none. A guest fetches mesh files only when it has one.
+    pub fn set_asset_base(&mut self, base: Option<&str>) {
+        self.asset_base = base.map(|b| {
+            if b.ends_with('/') {
+                b.to_string()
+            } else {
+                format!("{b}/")
+            }
+        });
     }
 
     /// The document (read-only; changes go through ops).
@@ -209,7 +225,7 @@ impl Authority {
                 world: Box::new(self.doc.to_manifest()),
                 peers: self.peers.values().map(|p| p.info.clone()).collect(),
                 jobs: self.jobs.values().cloned().collect(),
-                asset_base: None,
+                asset_base: self.asset_base.clone(),
             },
         };
         let joined = Outbound {
@@ -757,6 +773,35 @@ mod tests {
             other => panic!("expected welcome, got {other:?}"),
         }
         assert!(matches!(out[1].msg, ServerMsg::PeerJoined { .. }));
+    }
+
+    fn asset_base_of(out: &[Outbound]) -> Option<String> {
+        match &out[0].msg {
+            ServerMsg::Welcome { asset_base, .. } => asset_base.clone(),
+            other => panic!("expected welcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_welcome_carries_the_asset_base_only_once_set_ending_in_a_slash() {
+        let mut a = authority();
+        assert_eq!(
+            asset_base_of(&a.join(1, "maya", Role::Guest, ClientKind::Web)),
+            None
+        );
+        a.set_asset_base(Some("session-asset:"));
+        assert_eq!(
+            asset_base_of(&a.join(2, "kai", Role::Guest, ClientKind::Web)).as_deref(),
+            Some("session-asset:/")
+        );
+        a.set_asset_base(Some("session-asset:/"));
+        assert_eq!(
+            asset_base_of(&a.join(3, "ida", Role::Guest, ClientKind::Gen)).as_deref(),
+            Some("session-asset:/")
+        );
+        // The base is the welcome's, never the document's.
+        let manifest = serde_json::to_string(&a.doc().to_manifest()).unwrap();
+        assert!(!manifest.contains("session-asset"));
     }
 
     #[test]

@@ -175,6 +175,13 @@ pub(crate) struct Live {
     synthetic: Option<VecDeque<SyntheticEvent>>,
 }
 
+impl Live {
+    /// The open package's folder.
+    pub(crate) fn package_dir(&self) -> &Path {
+        self.world.dir()
+    }
+}
+
 /// A person's input, synthesized for a test that drives the canvas with
 /// no one at the keyboard. One event lands per frame, so a press and a
 /// release fall on different frames as a hand's do.

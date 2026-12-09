@@ -105,7 +105,7 @@ The relay forwards frames by room code and keeps no world state, but it encrypts
 Nothing a guest sends runs on the host beyond the world's own ops:
 
 - No AI runs for the room: a prompt a guest sends is refused by the authority with the reason, and the host's agent is the host's alone
-- No shell commands, no reading or writing files, no web access
+- No shell commands, no reading or writing files, no web access. A guest may ask for a mesh file the world names by its SHA-256 (as its record names `<sha256>.glb`), and the host sends only that file, from its own store of mesh files or the `assets/` of a world it loaded or saved, after checking its bytes, at most four files at once and a few chunks at a time, however much the guest says it has taken; a guest that takes no more of any of its files for 90 seconds, or one of whose files has gone on for three minutes for each of its chunks and five more, has its transfers ended by the host, and one that stops reading is disconnected by a relay deployed with this release (the public relay has not been redeployed, and still holds what waits for a guest without limit); no other file, no folder and no path a guest sends is ever read. No speed floor: a slow link is slow but loses no file, as long as it carries a chunk every 90 s. An admitted guest can hold each of its two readers for at most about `(chunks + 5) × 3` minutes, about 6.6 h for a 64 MiB file. The host can end the session.
 - No saving or exporting to the host's disk — the host saves worlds
 - Scene edits (browser guests with `--web-edit`) are regular edits the host can undo, and the authority checks every op from anyone: roles, schema, limits, revision
 

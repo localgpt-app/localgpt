@@ -22,6 +22,7 @@
 //!
 //! See `docs/gen/multiplayer.md` for the full design and limitations.
 
+pub(crate) mod asset_serve;
 pub mod guest_avatars;
 pub mod host;
 pub mod join;

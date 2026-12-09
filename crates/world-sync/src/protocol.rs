@@ -171,6 +171,36 @@ pub enum ClientMsg {
     /// Undo the caller's most recent batch (their own edits, and builds
     /// the room's AI made for them).
     Undo,
+    /// Ask for the mesh file the session document names by `sha256` (64
+    /// lowercase hex): answered with `asset_chunk`s or `asset_unavailable`.
+    /// Sent only to a host whose `welcome` carried an `asset_base`. `req`
+    /// is the guest's own number for this ask, echoed on every answer to
+    /// it, so an answer to an ask the guest dropped never ends a later one
+    /// for the same file.
+    FetchAsset {
+        sha256: String,
+        #[serde(default)]
+        req: u32,
+    },
+    /// The guest has `received` bytes of the file `sha256` names, in
+    /// order, for its ask `req`: the host sends only a few chunks past what
+    /// was acknowledged (and never more than its own queues hold, whatever
+    /// is acknowledged). An acknowledgement for another ask is ignored.
+    AssetAck {
+        sha256: String,
+        #[serde(default)]
+        req: u32,
+        received: u64,
+    },
+    /// The guest no longer wants its ask `req` for the file `sha256` names
+    /// (it stopped waiting, or is leaving): the host drops the request if
+    /// it is still queued, or ends its transfer, and frees its place at
+    /// once. A cancel of another ask changes nothing.
+    AssetCancel {
+        sha256: String,
+        #[serde(default)]
+        req: u32,
+    },
     Ping {
         t: f64,
     },
@@ -191,7 +221,9 @@ pub enum ServerMsg {
         peers: Vec<PeerInfo>,
         /// Non-terminal prompt jobs (so a joiner sees in-flight builds).
         jobs: Vec<JobInfo>,
-        /// Base URL for streamed assets, when the session has one.
+        /// The prefix a page puts before a served mesh file's name, when
+        /// the host serves its files (`fetch_asset`); ends in `/`. It names
+        /// no network location: the files come over this socket.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         asset_base: Option<String>,
     },
@@ -237,6 +269,40 @@ pub enum ServerMsg {
         from: Author,
         text: String,
         kind: ChatKind,
+    },
+    /// Part of a mesh file asked for with `fetch_asset`: `data` is base64
+    /// of the bytes from `offset`, of `total` in all. Chunks come in order,
+    /// and no more than a few ahead of the guest's last `asset_ack`. `req`
+    /// is the ask's number.
+    AssetChunk {
+        sha256: String,
+        #[serde(default)]
+        req: u32,
+        offset: u64,
+        total: u64,
+        data: String,
+    },
+    /// A `fetch_asset`'s first chunk has not gone yet: the ask is queued for
+    /// a reader, being read, or its chunk waits for room on the guest's
+    /// connection. Said when it is queued and every so often until that
+    /// chunk is handed over, so the guest knows the ask is alive.
+    AssetQueued {
+        sha256: String,
+        #[serde(default)]
+        req: u32,
+    },
+    /// A `fetch_asset` the host will not answer (or stopped answering), with
+    /// why. `retry` when only because it was busy: ask again after a short
+    /// wait. `sha256` is the digest asked for, or empty when what was asked
+    /// for was not a digest (a name is never echoed back); `req` the ask's
+    /// number.
+    AssetUnavailable {
+        sha256: String,
+        #[serde(default)]
+        req: u32,
+        reason: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
     },
     /// Fatal for the connection; the server closes the socket after it.
     Error {
@@ -304,6 +370,71 @@ mod tests {
     }
 
     #[test]
+    fn asset_messages_wire_form() {
+        let digest = "ab".repeat(32);
+        let json = serde_json::to_value(ClientMsg::FetchAsset {
+            sha256: digest.clone(),
+            req: 3,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "fetch_asset", "sha256": digest, "req": 3})
+        );
+        let json = serde_json::to_value(ClientMsg::AssetCancel {
+            sha256: digest.clone(),
+            req: 3,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "asset_cancel", "sha256": digest, "req": 3})
+        );
+        let json = serde_json::to_value(ServerMsg::AssetQueued {
+            sha256: digest.clone(),
+            req: 3,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "asset_queued", "sha256": digest, "req": 3})
+        );
+        let json = serde_json::to_value(ClientMsg::AssetAck {
+            sha256: digest.clone(),
+            req: 3,
+            received: 1024,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "asset_ack", "sha256": digest, "req": 3, "received": 1024})
+        );
+        let json = serde_json::to_value(ServerMsg::AssetChunk {
+            sha256: digest.clone(),
+            req: 3,
+            offset: 4,
+            total: 7,
+            data: "YWJj".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "asset_chunk", "sha256": digest, "req": 3, "offset": 4, "total": 7, "data": "YWJj"})
+        );
+        let json = serde_json::to_value(ServerMsg::AssetUnavailable {
+            sha256: digest.clone(),
+            req: 3,
+            reason: "not in this session".into(),
+            retry: false,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "asset_unavailable", "sha256": digest, "req": 3, "reason": "not in this session"})
+        );
+    }
+
+    #[test]
     fn job_state_wire_form() {
         assert_eq!(
             serde_json::to_value(JobState::Queued { position: 2 }).unwrap(),
@@ -346,6 +477,23 @@ mod tests {
                 reason: "stale".into(),
             },
             ServerMsg::Pong { t: 1.5 },
+            ServerMsg::AssetChunk {
+                sha256: "ab".repeat(32),
+                req: 1,
+                offset: 0,
+                total: 3,
+                data: "YWJj".into(),
+            },
+            ServerMsg::AssetQueued {
+                sha256: "ab".repeat(32),
+                req: 1,
+            },
+            ServerMsg::AssetUnavailable {
+                sha256: "ab".repeat(32),
+                req: 1,
+                reason: "busy".into(),
+                retry: true,
+            },
         ];
         for msg in msgs {
             let json = serde_json::to_string(&msg).unwrap();

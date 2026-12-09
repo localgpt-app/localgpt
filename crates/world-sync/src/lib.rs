@@ -13,6 +13,7 @@
 //! HTTP server today; a relay or a headless server later) feeds messages
 //! in and delivers what comes out.
 
+pub mod assets;
 pub mod authority;
 pub mod diff;
 pub mod protocol;

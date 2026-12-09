@@ -102,6 +102,10 @@ mdns-sd = { version = "0.21.3", optional = true }
 # Base64 panoramas (gen_panorama_to_world).
 base64 = "0.22"
 
+[target.'cfg(unix)'.dependencies]
+# A session's mesh file is opened without following a link (O_NOFOLLOW).
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3.27"
 

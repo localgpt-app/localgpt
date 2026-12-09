@@ -165,6 +165,9 @@ form. Coordinates are world units, Y up. The types are
 | `submit` | `client_seq`, `expected_revision?`, `ops` | editors and up |
 | `undo` | — | everyone; takes back the sender's newest batch |
 | `resync` | — | a client that saw a revision gap |
+| `fetch_asset` | `sha256` (64 lowercase hex), `req` (the guest's number for this ask; 0 when absent) | a peer admitted to the room, when its `welcome` had an `asset_base`; at most two outstanding |
+| `asset_ack` | `sha256`, `req` (the ask's number; another ask's is ignored), `received` (bytes of the file held, in order) | a peer receiving a file, after each chunk |
+| `asset_cancel` | `sha256`, `req` (the ask's number; another ask's is ignored) | a peer that no longer wants a file it asked for (given up, or refused on arrival) |
 | `ping` | `t` | anyone |
 
 ### Server → client
@@ -179,14 +182,64 @@ form. Coordinates are world units, Y up. The types are
 | `presence` | `peer_id`, `presence` |
 | `job` | `job` (`job_id`, `requester?`, `prompt`, `anchor?`, `state`), `request_id?` |
 | `chat` | `from`, `text`, `kind` (`human`/`agent`/`system`) |
+| `asset_chunk` | `sha256`, `req`, `offset`, `total`, `data` (base64, at most 512 KiB of the file) |
+| `asset_queued` | `sha256`, `req` (the ask's first chunk has not gone yet: it is queued, being read, or waits for room on its connection; sent when queued and every 20 s until that chunk is handed over) |
+| `asset_unavailable` | `sha256` (`""` when what was asked for is not a digest), `req`, `reason`, `retry?` (true when only busy: ask again after a wait) |
 | `error` | `reason` (the server closes the socket after it) |
 | `pong` | `t` |
 
 `author` and `from` are the log's `Author` (`peer?`, `name`, `source?`).
 `job.state` is `{"state": "queued", "position": n}`, `running`, `done`,
 `failed` or `rejected`, the last two with a `reason`. An `ops` message goes
-to every peer as one frame, `client_seq` included. `asset_base` is never
-set today: the host serves no asset files to guests.
+to every peer as one frame, `client_seq` included.
+
+A session's mesh files travel on the same socket. `asset_base` is a prefix
+that names no network location (Gen sends `session-asset:/`): a page puts
+it before a served file's name, and maps that URL to the bytes it fetched.
+A served file is one whose record's `mesh_asset` has `path` =
+`<sha256>.glb` and `sha256` set; a guest asks for it by the digest alone,
+and the host answers only for a digest the document names that way, before
+it looks at any file. The chunks of one file come in order, under a relay
+frame. The host bounds what it holds by its own measure, never by a guest's
+acknowledgements: a file is at most 64 MiB, at most four are read at once,
+and a reader hands chunks to its connection's file channel (eight frames),
+waiting while it is full; through a relay, chunks pass into the link's own
+queue (four for every guest together, each guest keeping its turn for a
+place while its room frames go), and a relay deployed with this change
+drops a guest with more than 16 MiB waiting for it (the public relay has
+not been redeployed, and still queues for a guest without bound). On both
+paths a room frame waiting to be sent goes before the next chunk. Within
+those bounds `asset_ack` paces an honest guest, at most four chunks past
+its last acknowledgement. A read holds its place until the guest
+acknowledges the whole file, sends `asset_cancel` or leaves; it is ended
+(`asset_unavailable`, `timed out`), with every other file of its guest,
+when that guest, owing an acknowledgement since a reader first had one of
+them read and ready to send, made no progress on any of them for 90 s (a
+whole chunk more acknowledged, or the end), or when one of them has gone
+on for twice that for each of its chunks, its window and one more, counted
+from the same moment and kept when the file is asked again. No speed
+floor: a slow link is slow but loses no file, as long as it carries a
+chunk every 90 s. An admitted guest can hold each of its two readers for
+at most about `(chunks + 5) × 3` minutes, about 6.6 h for a 64 MiB file.
+The host can end the session. Further requests wait in the
+order they came, at most 64, each told `asset_queued` until its first chunk goes, and
+at most two per guest under way or waiting, counting a reader whose ask
+was cancelled until it stops; a guest past its two is refused. `req` is
+echoed on every answer and carried by acknowledgements and cancels, so an
+answer to an earlier ask never ends a later one and a stale
+acknowledgement or cancel changes nothing; asking again for a file on its
+way takes over that ask, which starts over from its first chunk without a
+second read and keeps the transfer's progress and clock. A guest ends its
+answered fetches when 120 s pass with no chunk and no `asset_queued` for
+any of them (longer than the host's 90 s, so the host's clock runs out first; its
+`timed out` can wait behind a frame being written, and on a very slow link
+the guest's 120 s pass first and it says the file stopped arriving, with
+the same outcome), and a fetch never answered in 10 min, cancels each at
+the host, and asks for a refused, given-up or ended file again only on a
+new reference: a spawn naming it, a patch changing an entity's file to
+it, or a whole world. A guest that never sees an `asset_base` asks for nothing,
+so the messages need no new protocol version (`req` defaults to 0). `world-sync/src/assets.rs` has
+the rules.
 
 `revision` increases by one per `ops` message. A client applies `ops` whose
 revision is exactly one more than its own; on a gap it sends `resync`.
@@ -246,6 +299,21 @@ for someone hosting. What the protocol does:
   a visitor's browser.
 - **Nothing a guest sends runs a model or a tool on the host.** A guest's
   `submit` is rejected, a prompt is failed, and only ops change the world.
+- **A guest makes the host read a file.** An admitted peer's `fetch_asset`
+  reads a file on the host's disk. Only a digest is taken, and only one the
+  session's document names as `<digest>.glb`, checked before any disk
+  access; the place is derived from the digest alone, in the folders the
+  host's own scene reads hash-named files from (its workspace store, the
+  worlds it loaded or saved, the open world's `assets/`). The file must be
+  a regular one, checked by name and on a handle opened without following
+  a link, at most 64 MiB, and hash to the digest. An editor can put any
+  digest in a record, so a digest is a capability: a guest who knows one
+  of the host's files can have it. Reads are capped (four at once, a
+  bounded queue, two per guest), and what waits to be sent is bounded by
+  the host's own channels and, on a relay deployed with this change, its
+  per-guest limit (the public relay has not been redeployed, and still
+  queues for a guest without bound), whatever a guest acknowledges;
+  acknowledgements only pace an honest guest.
 - **The authority checks every submitted batch**: role, size,
   `expected_revision`, and that it applies. The host's own projection
   enters without the role and revision checks, since it describes the scene
@@ -270,11 +338,13 @@ worlds are out of scope ([world-strategy.md](../../world-strategy.md)).
 | 7 | **Native clients on ops.** `--join` speaks the op protocol. | Built: `net/ops_client.rs`. The replication transport of the first design is gone. |
 | 8 | **Cloud rooms.** | Not built, and out of scope: the SpacetimeDB module was removed on 2026-11-01. A room that outlives its host would be the persistent room above. |
 
-Also not built: asset delivery to guests (`asset_base`), interest management
+Also not built: guests asking for and drawing those files (a host
+announces `asset_base` and answers, but no guest asks yet), interest management
 (every guest syncs the whole document, which is fine at room scale), and
-the format gaps that block full sync and are lost on save too: terrain,
-water, foliage, sky, in-world UI (signs, HUD, labels) and NPC bodies have
-no representation in the format.
+the format gaps that block full sync and are lost on save too: sky,
+in-world UI (signs, HUD, labels) and NPC bodies have no representation in
+the format. Terrain with heights, paths, foliage and water are mesh files
+or the format's planes, and sync and save whole.
 
 ## Related documents
 
