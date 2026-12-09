@@ -103,6 +103,8 @@ For the window you are looking at, run `localgpt gen --mcp-relay` (or turn on MC
 
 A tool answers with one text block. The two that make a picture a client would look at, `gen_screenshot` and `world_screenshot`, answer with its path, and with `inline: true` the picture too, as an MCP `image` block: a path is only an answer to an agent that shares the server's files.
 
+A result with a call worth making next says so, the same way for every tool and command: in JSON the key `next_steps`, a list of short sentences (a JSON object's key order means nothing, so none is promised); in text the last lines, one a step, each starting `Next: `. Each step starts with the tool or command to call and says what it gives, and names only tools that exist (a test holds them to the registered set). A result with nothing worth suggesting has neither. `world_submit`, `world_undo` and `world_shots` with `submit` hand back the commit's receipt, whose `next_steps` name `world_lint` (at the new tip, for a branch) and, when nothing warned and the window shows the commit, `world_screenshot`.
+
 Every tool below is Gen's, except the audio models' at the end; the names are what `localgpt gen mcp-server` (or `localgpt-gen mcp-server`) lists. Each row names every argument its tool takes, the ones a call must give and the ones it may, and a test holds Gen's rows to the tools' schemas. A call that carries any other argument is refused and the tool is not run: the answer lists the arguments the tool takes. There are no memory, web or file tools: the agent brings its own.
 
 ### Gen: Scene Query

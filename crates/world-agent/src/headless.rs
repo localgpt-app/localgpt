@@ -99,7 +99,7 @@ impl Report {
     fn committed(lines: Vec<String>, done: &live::Committed, world: &LiveWorld) -> Self {
         Self {
             lines,
-            receipt: Some(live::receipt(done, world.main_tip())),
+            receipt: Some(live::receipt(done, world.main_tip(), None)),
         }
     }
 }

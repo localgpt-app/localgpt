@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::gen3d::GenBridge;
 use crate::gen3d::commands::*;
 use localgpt_world_agent::mcp::{Tool, ToolSchema};
+use localgpt_world_agent::next;
 
 // ---------------------------------------------------------------------------
 // gen_image_to_layout (AI3.1)
@@ -98,9 +99,11 @@ impl Tool for GenImageToLayoutTool {
                 let result = json!({
                     "plan": serde_json::from_str::<Value>(&plan_json).unwrap_or(Value::String(plan_json)),
                     "image_analysis": serde_json::from_str::<Value>(&analysis_json).unwrap_or(Value::String(analysis_json)),
-                    "next_step": "Review the plan, then call gen_apply_blockout with the plan to create the 3D scene."
                 });
-                Ok(result.to_string())
+                Ok(next::json(
+                    &result,
+                    &["gen_apply_blockout builds the plan, once reviewed, as the 3D scene".into()],
+                ))
             }
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Image analysis completed".to_string()),
@@ -176,6 +179,7 @@ impl Tool for GenMatchStyleTool {
             "atmosphere" => StyleMatchScope::Atmosphere,
             _ => StyleMatchScope::All,
         };
+        let steps = style_steps(&scope);
 
         let intensity = args["intensity"].as_f64().unwrap_or(0.8) as f32;
 
@@ -193,10 +197,54 @@ impl Tool for GenMatchStyleTool {
         };
         let response = self.bridge.send(cmd).await?;
         match response {
-            GenResponse::StyleMatched { changes_json } => Ok(changes_json),
+            GenResponse::StyleMatched { changes_json } => {
+                match serde_json::from_str::<Value>(&changes_json) {
+                    Ok(mut changes) => {
+                        changes["notes"] = json!(style_notes(&changes));
+                        Ok(next::json(&changes, &steps))
+                    }
+                    Err(_) => Ok(changes_json),
+                }
+            }
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Style matching completed".to_string()),
         }
+    }
+}
+
+/// What the result is: nothing has been applied. The scene is unchanged and
+/// the image unread; the scope, intensity and count say what to apply.
+fn style_notes(changes: &Value) -> String {
+    format!(
+        "Nothing in the scene is changed by this call, and the reference image is not \
+         read here: whoever called reads it. What it shows of {} is to be applied at \
+         intensity {:.1} to {} entities.",
+        match changes["scope"].as_str() {
+            Some("lighting") => "lighting",
+            Some("materials") => "materials",
+            Some("atmosphere") => "sky, fog and ambient sound",
+            _ => "lighting, materials and atmosphere",
+        },
+        changes["intensity"].as_f64().unwrap_or(0.8),
+        changes["entities_targeted"].as_u64().unwrap_or(0),
+    )
+}
+
+/// The tools that apply what the reference image shows, for the part of
+/// the style asked for.
+fn style_steps(scope: &StyleMatchScope) -> Vec<String> {
+    let lighting = "gen_set_light applies the reference's lighting";
+    let atmosphere =
+        "gen_set_environment and gen_set_ambience apply its sky, fog and ambient sound";
+    let materials = "gen_modify_entity applies its colours and materials to each entity";
+    match scope {
+        StyleMatchScope::Lighting => vec![lighting.into()],
+        StyleMatchScope::Atmosphere => vec![atmosphere.into()],
+        StyleMatchScope::Materials => vec![materials.into()],
+        StyleMatchScope::All => vec![
+            format!("{lighting}, and gen_set_environment its sky and fog"),
+            "gen_modify_entity and gen_set_ambience apply its materials and ambient sound".into(),
+        ],
     }
 }
 
@@ -377,12 +425,15 @@ impl Tool for GenPanoramaToWorldTool {
                     "spawn_point": spawn_point,
                     "analysis": analysis,
                     "notes": notes,
-                    "next_steps": [
-                        "Review or adjust the plan, then call gen_apply_blockout to build it",
-                        "Use gen_screenshot after applying to compare with the panorama"
-                    ]
                 });
-                Ok(result.to_string())
+                Ok(next::json(
+                    &result,
+                    &[
+                        "gen_apply_blockout builds the plan, once reviewed or adjusted".into(),
+                        "gen_screenshot, once it is built, shows it to compare with the panorama"
+                            .into(),
+                    ],
+                ))
             }
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             other => Err(anyhow::anyhow!("Unexpected response: {:?}", other)),

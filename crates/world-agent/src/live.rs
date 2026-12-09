@@ -167,8 +167,11 @@ impl Rejected {
 /// `/ops`, `/undo` and `/redo`, and `localgpt world`'s when no app has the
 /// world, so a reader parses one shape whoever holds it. `head` is main's
 /// tip after the commit; a branch commit leaves it where it was.
-pub fn receipt(done: &Committed, head: Option<String>) -> Value {
-    json!({
+/// `on_screen` is whether the open app's window shows the commit, and
+/// `None` when no app drew it. `next_steps` is what the rest suggests
+/// ([`crate::next::after_commit`]), named as the command line names them.
+pub fn receipt(done: &Committed, head: Option<String>, on_screen: Option<bool>) -> Value {
+    let mut receipt = json!({
         "result": "committed",
         "revision": done.revision,
         "id": done.entry.id,
@@ -179,7 +182,15 @@ pub fn receipt(done: &Committed, head: Option<String>) -> Value {
         "spawned": done.spawned,
         "stored": done.stored,
         "warnings": done.warnings,
-    })
+    });
+    if let Some(on_screen) = on_screen {
+        receipt["on_screen"] = json!(on_screen);
+    }
+    receipt[crate::next::KEY] = json!(crate::next::after_commit(
+        &receipt,
+        crate::next::Surface::Command
+    ));
+    receipt
 }
 
 /// A live `.world` package and the authority over it.
@@ -2541,11 +2552,15 @@ EOF
   revision reads `the world is at revision 1, not 0: read it again, then
   decide again`. `--json` prints the receipt whole: `result`, `revision`,
   `id`, `parent`, `head`, `branch`, `changes`, `spawned` (name → id), `stored`
-  (asset → its copy), `warnings` and `on_screen`. A warning that ends
+  (asset → its copy), `warnings`, `on_screen` and `next_steps`. A warning that ends
   `(carried-not-run)` says the world kept what you sent and this app will
   not run it: a trigger's host action it does not have, an extension
   nothing here reads — a misspelt `ext-…` key among them, which commits
   like any other.
+- A result that has a call worth making next says so: `next_steps` in
+  JSON (a list), and in text its last lines, each starting `Next: `. A commit's receipt names
+  the lint (`--at` its tip, on a branch), then a screenshot when it has no
+  warnings and the window shows it (`on_screen`).
 - Add `--expected-revision N` — the revision you read from `localgpt world
   log` (or the entry's, when building on one) — when the batch must land on
   the world you read. If anyone moved it since, the batch is refused naming
@@ -3232,7 +3247,7 @@ mod tests {
             done.warnings
         );
         assert_eq!(
-            receipt(&done, live.main_tip())["warnings"][0],
+            receipt(&done, live.main_tip(), None)["warnings"][0],
             done.warnings[0]
         );
 

@@ -5500,13 +5500,6 @@ fn process_gen_commands(
                         "intensity": intensity,
                         "entities_targeted": targeted,
                         "source": if is_base64 { "base64" } else { &image },
-                        "instructions": format!(
-                            "Analyze the reference image and extract {} properties. \
-                             Apply with intensity {:.1} to {} entities. \
-                             Use gen_set_light, gen_set_environment, gen_modify_entity, \
-                             and gen_set_ambience to apply the extracted style.",
-                            scope_name, intensity, targeted
-                        ),
                         "reference_board_count": params.reference_board.entries.len(),
                     });
 
@@ -5628,9 +5621,9 @@ fn process_gen_commands(
                         let notes = format!(
                             "Layout planned from the panorama: {} regions ({} with landmarks), \
                              terrain {:?}, biome {:?}, sky {}, ground {}. Nothing is in the \
-                             scene yet: call gen_apply_blockout to build it. A panorama has no \
-                             depth, so regions sit on a ring {:.0} m from the viewpoint at the \
-                             bearings where the skyline rises; heights follow the observed angles.",
+                             scene yet. A panorama has no depth, so regions sit on a ring \
+                             {:.0} m from the viewpoint at the bearings where the skyline \
+                             rises; heights follow the observed angles.",
                             region_count,
                             landmarks,
                             spec.terrain.terrain_type,

@@ -9,6 +9,7 @@ use crate::gen3d::GenBridge;
 use crate::gen3d::commands::*;
 use crate::worldgen;
 use localgpt_world_agent::mcp::{Tool, ToolSchema};
+use localgpt_world_agent::next;
 
 // ---------------------------------------------------------------------------
 // gen_plan_layout
@@ -173,12 +174,15 @@ impl Tool for GenApplyBlockoutTool {
                 regions,
                 paths,
                 notes,
-            } => Ok(format!(
-                "Blockout applied: {} entities spawned ({} regions, {} paths).{} Use gen_populate_region to fill regions with content.",
-                entities_spawned,
-                regions,
-                paths,
-                notes.iter().map(|n| format!(" {n}.")).collect::<String>()
+            } => Ok(next::text(
+                format!(
+                    "Blockout applied: {} entities spawned ({} regions, {} paths).{}",
+                    entities_spawned,
+                    regions,
+                    paths,
+                    notes.iter().map(|n| format!(" {n}.")).collect::<String>()
+                ),
+                &["gen_populate_region fills a region with content".into()],
             )),
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Blockout applied".to_string()),
@@ -790,10 +794,21 @@ impl Tool for GenAutoRefineTool {
             "max_iterations": max_iterations,
             "target_score": target_score,
             "reference_prompt": reference_prompt,
-            "guidance": "Review each iteration's screenshot. For each, score style_consistency, spatial_coherence, and density_balance (0.0-1.0). If overall < target_score, use gen_modify_entity, gen_spawn_primitive, or gen_delete_entity to fix issues, then call gen_auto_refine again."
+            "guidance": "Nothing here is scored: each screenshot is scored by whoever reads it, \
+                for style_consistency, spatial_coherence and density_balance, each from 0.0 \
+                to 1.0, and the overall score is held to target_score.",
         });
 
-        Ok(serde_json::to_string_pretty(&result)?)
+        Ok(next::json_pretty(
+            &result,
+            &[
+                "gen_modify_entity, gen_spawn_primitive or gen_delete_entity fix what a screenshot \
+                 shows is off in style, spatial coherence or density"
+                    .into(),
+                "gen_auto_refine again takes new screenshots to score, while the overall is below target_score"
+                    .into(),
+            ],
+        ))
     }
 }
 
@@ -874,9 +889,15 @@ impl Tool for GenBuildNavMeshTool {
                 walkable_coverage,
                 component_count,
                 cell_count,
-            } => Ok(format!(
-                "Navmesh built: {:.1}% walkable coverage, {} connected regions, {} cells. Use gen_validate_navigability to check traversability.",
-                walkable_coverage, component_count, cell_count
+            } => Ok(next::text(
+                format!(
+                    "Navmesh built: {:.1}% walkable coverage, {} connected regions, {} cells.",
+                    walkable_coverage, component_count, cell_count
+                ),
+                &[
+                    "gen_validate_navigability checks that the regions can be walked between"
+                        .into(),
+                ],
             )),
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             other => Err(anyhow::anyhow!("Unexpected response: {:?}", other)),

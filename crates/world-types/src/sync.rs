@@ -104,9 +104,6 @@ pub struct DomainDrift {
     /// Specific structural differences found.
     #[serde(default)]
     pub structural_diffs: Vec<StructuralDiff>,
-    /// Suggested resolution action.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suggestion: Option<String>,
 }
 
 /// A single structural difference between representations.
@@ -252,7 +249,6 @@ mod tests {
                     ron_value: None,
                     scene_value: None,
                 }],
-                suggestion: Some("Run md-to-ron sync".to_string()),
             }],
         };
         let json = serde_json::to_string_pretty(&report).unwrap();

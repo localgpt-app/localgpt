@@ -1133,9 +1133,7 @@ fn take_back(live: &mut Live, applier: &mut OpsApplier<'_, '_>, call: &Call, red
         Ok(done) => {
             let on_screen = follow(live, applier, &done);
             // The same receipt a batch gets, so a reader parses one shape.
-            let mut receipt = live::receipt(&done, live.world.main_tip());
-            receipt["on_screen"] = json!(on_screen);
-            Reply::ok(receipt)
+            Reply::ok(live::receipt(&done, live.world.main_tip(), Some(on_screen)))
         }
         Err(refused) => Reply::status(409, json!({"result": "rejected", "errors": refused.errors})),
     }
@@ -2077,9 +2075,7 @@ pub(super) fn live_world(
                         // too, and whether the canvas shows it: not when the
                         // person is looking elsewhere in the history, which
                         // is also what a screenshot would show.
-                        let mut receipt = live::receipt(&done, live.world.main_tip());
-                        receipt["on_screen"] = json!(on_screen);
-                        Reply::ok(receipt)
+                        Reply::ok(live::receipt(&done, live.world.main_tip(), Some(on_screen)))
                     }
                     Err(refused) => {
                         eprintln!("[live] refused: {}", refused.errors.join(" · "));

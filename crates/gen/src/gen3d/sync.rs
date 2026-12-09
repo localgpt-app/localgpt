@@ -301,7 +301,6 @@ pub fn check_drift(world_dir: &Path) -> Result<DriftReport, String> {
                     status: status.clone(),
                     detail: None,
                     structural_diffs: vec![],
-                    suggestion: generate_suggestion(&status),
                 });
             }
         }
@@ -388,24 +387,46 @@ fn determine_status(
     }
 }
 
-/// Generate a human-readable suggestion for a given status.
-fn generate_suggestion(status: &SyncStatus) -> Option<String> {
-    match status {
-        SyncStatus::Clean => None,
-        SyncStatus::MdAhead => {
-            Some("Run gen_sync with source=md to propagate .md changes".to_string())
-        }
-        SyncStatus::RonAhead => {
-            Some("Run gen_sync with source=ron to update scene and .md".to_string())
-        }
-        SyncStatus::SceneAhead => {
-            Some("Run gen_sync with source=scene to persist scene changes".to_string())
-        }
-        SyncStatus::Conflict => {
-            Some("Resolve conflict: specify per-field resolution in gen_sync".to_string())
-        }
-        SyncStatus::Unknown => Some("Run gen_check_drift to establish baseline".to_string()),
-    }
+/// What a drift report suggests: for each kind of drift a call settles, that
+/// call, naming the domains it holds for. Only what [`apply_sync`] does is
+/// said: `ron` and `scene` record the domain's present .ron and .md hashes as
+/// its synced state, and write no file but the manifest; `preview` is on
+/// unless turned off. An unknown domain gets the same call whether no
+/// manifest existed (this check wrote one) or the manifest has no record of
+/// it (this check wrote nothing), since either way the call records it. An
+/// edited .md and a conflict suggest nothing: `source` `md` is not
+/// implemented and `resolve_conflicts` is not read, so no call settles them.
+/// A clean report suggests nothing.
+pub fn next_steps(report: &DriftReport) -> Vec<String> {
+    let kinds = [
+        (
+            SyncStatus::RonAhead,
+            "gen_sync with source ron and preview false records the changed .ron and its .md \
+             as the domain's synced state",
+        ),
+        (
+            SyncStatus::SceneAhead,
+            "gen_sync with source scene and preview false records the present .ron and .md \
+             as the domain's synced state",
+        ),
+        (
+            SyncStatus::Unknown,
+            "gen_sync with source ron and preview false records the present .ron and .md \
+             as the domain's baseline, for the next gen_check_drift to compare with",
+        ),
+    ];
+    kinds
+        .into_iter()
+        .filter_map(|(status, step)| {
+            let domains: Vec<&str> = report
+                .domains
+                .iter()
+                .filter(|d| d.status == status)
+                .map(|d| d.domain.as_str())
+                .collect();
+            (!domains.is_empty()).then(|| format!("{step}: {}", domains.join(", ")))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -816,27 +837,73 @@ mod tests {
     }
 
     #[test]
-    fn generate_suggestion_values() {
-        assert!(generate_suggestion(&SyncStatus::Clean).is_none());
-        assert!(
-            generate_suggestion(&SyncStatus::MdAhead)
-                .unwrap()
-                .contains("source=md")
+    fn a_drift_report_names_the_call_that_settles_each_kind_of_drift() {
+        let domain = |name: &str, status| DomainDrift {
+            domain: name.into(),
+            status,
+            detail: None,
+            structural_diffs: vec![],
+        };
+        let report = DriftReport {
+            overall_status: SyncStatus::Conflict,
+            domains: vec![
+                domain("regions/town", SyncStatus::RonAhead),
+                domain("audio/wind", SyncStatus::Clean),
+                domain("regions/forest", SyncStatus::RonAhead),
+                domain("layout/main", SyncStatus::Conflict),
+                domain("behaviors/door", SyncStatus::MdAhead),
+                domain("avatar/me", SyncStatus::Unknown),
+            ],
+        };
+        assert_eq!(
+            next_steps(&report),
+            [
+                "gen_sync with source ron and preview false records the changed .ron and its .md as the domain's synced state: regions/town, regions/forest",
+                "gen_sync with source ron and preview false records the present .ron and .md as the domain's baseline, for the next gen_check_drift to compare with: avatar/me",
+            ],
+            "an edited .md and a conflict have no call that settles them"
         );
-        assert!(
-            generate_suggestion(&SyncStatus::RonAhead)
+        let clean = DriftReport {
+            overall_status: SyncStatus::Clean,
+            domains: vec![domain("audio/wind", SyncStatus::Clean)],
+        };
+        assert!(next_steps(&clean).is_empty());
+    }
+
+    /// A domain the manifest has no record of reads unknown, and checking
+    /// again records nothing; the step's call records it, and the next
+    /// check finds it clean.
+    #[test]
+    fn an_unknown_domain_is_recorded_by_the_call_its_step_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = dir.path();
+        std::fs::create_dir_all(world.join("regions")).unwrap();
+        std::fs::write(world.join("regions/town.ron"), "(entities: [])").unwrap();
+        // The first check writes a manifest holding town.
+        check_drift(world).unwrap();
+        // A domain added afterwards has no record in it.
+        std::fs::write(world.join("regions/forest.ron"), "(entities: [])").unwrap();
+        let status = |report: &DriftReport, name: &str| {
+            report
+                .domains
+                .iter()
+                .find(|d| d.domain == name)
                 .unwrap()
-                .contains("source=ron")
+                .status
+                .clone()
+        };
+        let report = check_drift(world).unwrap();
+        assert_eq!(status(&report, "regions/forest"), SyncStatus::Unknown);
+        assert!(next_steps(&report)[0].starts_with("gen_sync with source ron and preview false"));
+        assert_eq!(
+            status(&check_drift(world).unwrap(), "regions/forest"),
+            SyncStatus::Unknown,
+            "checking again records nothing"
         );
-        assert!(
-            generate_suggestion(&SyncStatus::Conflict)
-                .unwrap()
-                .contains("Resolve")
-        );
-        assert!(
-            generate_suggestion(&SyncStatus::Unknown)
-                .unwrap()
-                .contains("baseline")
+        apply_sync(world, "regions/forest", "ron", false, &None).unwrap();
+        assert_eq!(
+            status(&check_drift(world).unwrap(), "regions/forest"),
+            SyncStatus::Clean
         );
     }
 

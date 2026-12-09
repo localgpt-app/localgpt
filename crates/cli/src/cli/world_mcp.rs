@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use localgpt_world_agent::agent_env::Endpoint;
 use localgpt_world_agent::mcp::Tool;
 use localgpt_world_agent::mcp::{ToolOutput, ToolSchema, run_mcp_stdio_server};
-use localgpt_world_agent::{lint, shots};
+use localgpt_world_agent::{lint, next, shots};
 use serde_json::{Value, json};
 
 use super::world_api::Api;
@@ -475,7 +475,27 @@ impl Tool for ShotsTool {
         if let Some(at) = at {
             body["at"] = json!(at);
         }
-        self.0.call(reqwest::Method::POST, "/ops", Some(body)).await
+        Ok(for_tools(
+            self.0
+                .call(reqwest::Method::POST, "/ops", Some(body))
+                .await?,
+        ))
+    }
+}
+
+/// A commit's receipt as a tool hands it back: the app's, with its next
+/// steps named as this server's tools rather than as the commands; any
+/// other reply (a proposal) as it came.
+fn for_tools(reply: String) -> String {
+    match serde_json::from_str::<Value>(&reply) {
+        Ok(mut receipt) if receipt["result"] == "committed" => {
+            let steps = next::after_commit(&receipt, next::Surface::Tool);
+            if let Some(fields) = receipt.as_object_mut() {
+                fields.remove(next::KEY);
+            }
+            next::json(&receipt, &steps)
+        }
+        _ => reply,
     }
 }
 
@@ -581,7 +601,11 @@ impl Tool for SubmitTool {
                 body[key] = json!(value);
             }
         }
-        self.0.call(reqwest::Method::POST, "/ops", Some(body)).await
+        Ok(for_tools(
+            self.0
+                .call(reqwest::Method::POST, "/ops", Some(body))
+                .await?,
+        ))
     }
 }
 
@@ -623,9 +647,11 @@ impl Tool for UndoTool {
                 body[key] = json!(value);
             }
         }
-        self.0
-            .call(reqwest::Method::POST, "/undo", Some(body))
-            .await
+        Ok(for_tools(
+            self.0
+                .call(reqwest::Method::POST, "/undo", Some(body))
+                .await?,
+        ))
     }
 }
 
@@ -1023,6 +1049,145 @@ mod tests {
             description.contains("/worlds/harbour.world/AGENTS.md"),
             "{description}"
         );
+    }
+
+    /// A receipt through a tool names this server's tools as its next steps,
+    /// last, and each name is a tool it serves.
+    #[test]
+    fn a_receipt_through_a_tool_names_the_tools_it_can_call_next() {
+        let served: Vec<String> = tools(api()).iter().map(|t| t.name().to_string()).collect();
+        let app = json!({"result": "committed", "revision": 7, "id": "sha256:aa", "parent": null,
+            "branch": false, "head": "sha256:aa", "on_screen": true, "changes": ["spawn #12 lamp"],
+            "spawned": {"lamp": 12}, "stored": {}, "warnings": [],
+            "next_steps": ["localgpt world lint checks what you built and names each problem"]});
+        let reply = for_tools(app.to_string());
+        assert!(
+            reply.ends_with(
+                r#""next_steps":["world_lint checks what you built and names each problem","world_screenshot shows it as the person sees it"]}"#
+            ),
+            "{reply}"
+        );
+        let warned = json!({"result": "committed", "revision": 8, "id": "sha256:bb",
+            "parent": "sha256:aa", "branch": true, "head": "sha256:aa", "on_screen": false,
+            "changes": [], "spawned": {}, "stored": {}, "warnings": ["gone"]});
+        let mut steps = next::read(&reply);
+        steps.extend(next::read(&for_tools(warned.to_string())));
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        for step in &steps {
+            let names = next::names(step);
+            assert!(!names.is_empty(), "{step}");
+            for name in names {
+                assert!(served.contains(&name), "{step} names {name}, not a tool");
+            }
+        }
+        // A proposal goes through as the app wrote it.
+        let proposed = r#"{"result":"proposed","proposal":3}"#;
+        assert_eq!(for_tools(proposed.to_string()), proposed);
+    }
+
+    /// Every tool that commits hands back the receipt with its next steps
+    /// named as this server's tools, asked as a client asks against
+    /// something that answers as the app does (whose receipt names the
+    /// commands). A tool added later that hands the app's receipt back as it
+    /// came fails here.
+    #[tokio::test]
+    async fn every_committing_tool_names_the_tools_it_serves_as_next_steps() {
+        use localgpt_world_agent::headless::{self, Command};
+        use localgpt_world_agent::mcp::tool_result;
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+        // A package with two figures, read from disk, for `world_shots`.
+        let dir = tempfile::tempdir().unwrap();
+        headless::run(dir.path(), Command::Init { git: false }).unwrap();
+        headless::run(
+            dir.path(),
+            Command::Submit {
+                batch: json!({"ops": [
+                    {"SpawnEntity": {"entity": {"name": "ground", "shape": {"Plane": {"x": 20.0, "z": 20.0}}}}},
+                    {"SpawnEntity": {"entity": {"name": "MAYA", "transform": {"position": [-0.7, 0, 0]}}}},
+                    {"SpawnEntity": {"entity": {"name": "KAI", "transform": {"position": [0.7, 0, 0]}}}}
+                ]}),
+                author: "test".into(),
+                message: None,
+                at: None,
+            },
+        )
+        .unwrap();
+
+        let receipt = json!({"result": "committed", "revision": 7, "id": "sha256:aa",
+        "parent": "sha256:99", "branch": false, "head": "sha256:aa", "on_screen": true,
+        "changes": ["spawn #12 lamp"], "spawned": {"lamp": 12}, "stored": {}, "warnings": [],
+        "next_steps": [
+            "localgpt world lint checks what you built and names each problem",
+            "localgpt world screenshot shows it as the person sees it"
+        ]})
+        .to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{receipt}",
+                    receipt.len()
+                );
+            }
+        });
+        let api = Api::new(
+            Endpoint {
+                url,
+                token: "secret".into(),
+                pid: None,
+            },
+            dir.path().to_path_buf(),
+        );
+        let served = tools(api.clone());
+        let names: Vec<&str> = served.iter().map(|t| t.name()).collect();
+        for (tool, args) in [
+            (
+                "world_submit",
+                json!({"ops": [{"SpawnEntity": {"entity": {"name": "lamp"}}}]}),
+            ),
+            ("world_undo", json!({})),
+            (
+                "world_shots",
+                json!({"kind": "coverage", "a": "MAYA", "b": "KAI", "scene": "4",
+                       "in_s": 0, "out_s": 6, "submit": true}),
+            ),
+        ] {
+            let found = served.iter().find(|t| t.name() == tool).unwrap();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tool_result(found.as_ref(), &args),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{tool} answered within five seconds"));
+            assert_ne!(result["isError"], true, "{tool}: {result}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(!text.contains("localgpt world"), "{tool}: {text}");
+            let steps = next::read(text);
+            assert_eq!(steps.len(), 2, "{tool}: {text}");
+            for step in &steps {
+                for name in next::names(step) {
+                    assert!(
+                        names.contains(&name.as_str()),
+                        "{tool}: {step} names {name}"
+                    );
+                }
+            }
+        }
     }
 
     /// `world_shots` declares every argument of both kinds, and refuses an

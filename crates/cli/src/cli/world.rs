@@ -35,7 +35,7 @@ use clap::{Args, Subcommand};
 use localgpt_world_agent::agent_env::{AUTHOR_ENV, WORLD_DIR_ENV};
 use localgpt_world_agent::headless::{self, Command as WorldCommand, HeadlessError};
 use localgpt_world_agent::live::{self, LiveWorld};
-use localgpt_world_agent::{find, lint, shots};
+use localgpt_world_agent::{find, lint, next, shots};
 use localgpt_world_editor::{Editor, History};
 use serde_json::{Value, json};
 
@@ -1460,6 +1460,12 @@ fn receipt_lines(receipt: &Value) -> Vec<String> {
     if receipt["on_screen"] == false {
         lines.push("  not on screen: the window shows another entry".into());
     }
+    // Worked out from the receipt rather than read from it, so a receipt
+    // reads the same whoever wrote it.
+    lines.extend(next::lines(&next::after_commit(
+        receipt,
+        next::Surface::Command,
+    )));
     lines
 }
 
@@ -1783,7 +1789,14 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(said.out, ["committed revision 1: spawn #1 lamp"]);
+        // No app drew it, so the lint alone.
+        assert_eq!(
+            said.out,
+            [
+                "committed revision 1: spawn #1 lamp",
+                "Next: localgpt world lint checks what you built and names each problem",
+            ]
+        );
         let log = lines(log(&dir)).await;
         assert!(
             log[0].contains("claude") && log[0].contains("\"hang a lamp\""),
@@ -2031,6 +2044,50 @@ mod tests {
         );
     }
 
+    /// Every command a step names is one this binary has, so a renamed
+    /// command cannot leave a stale suggestion behind.
+    #[test]
+    fn every_command_a_next_step_names_is_a_world_command() {
+        let commands = WorldCommands::augment_subcommands(clap::Command::new("world"));
+        let receipt = |warnings: Value, on_screen: Value, branch: bool| {
+            json!({"result": "committed", "revision": 2, "id": "sha256:cc", "parent": "sha256:bb",
+                "branch": branch, "head": "sha256:bb", "changes": [], "spawned": {}, "stored": {},
+                "warnings": warnings, "on_screen": on_screen})
+        };
+        let mut lines = Vec::new();
+        for (warnings, on_screen, branch) in [
+            (json!([]), json!(true), false),
+            (json!(["gone"]), json!(true), false),
+            (json!([]), json!(false), true),
+            (json!([]), Value::Null, false),
+        ] {
+            lines.extend(receipt_lines(&receipt(warnings, on_screen, branch)));
+        }
+        let dir = package("next-steps");
+        let world: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        lines.extend(
+            find::find_json(&world, "the gizmo on the left", find::Viewpoint::App(None))
+                .unwrap()
+                .lines(),
+        );
+        let steps = next::read(&lines.join("\n"));
+        assert!(steps.len() >= 6, "{steps:?}");
+        for step in &steps {
+            let names = next::names(step);
+            assert!(!names.is_empty(), "{step} names nothing to call");
+            for name in names {
+                let command = name.strip_prefix("localgpt world ").unwrap_or(&name);
+                assert!(
+                    commands.find_subcommand(command).is_some(),
+                    "{step} names {name}, which is no `localgpt world` command"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_receipt_reads_the_same_whoever_committed() {
         let receipt = json!({"result": "committed", "revision": 4, "id": "sha256:0123456789abcdef0123",
@@ -2045,11 +2102,17 @@ mod tests {
                 "  stored rope.png as ab12.png",
                 "  the bench it looks at is gone",
                 "  not on screen: the window shows another entry",
+                "Next: localgpt world lint --at sha256:0123456789abcdef0123 checks what you built and names each problem",
             ]
         );
         let proposed =
             json!({"result": "proposed", "proposal": 3, "changes": ["delete #4"], "warnings": []});
         assert!(receipt_lines(&proposed)[0].starts_with("proposed #3: delete #4"));
+        assert_eq!(
+            receipt_lines(&proposed).len(),
+            1,
+            "a proposal suggests nothing"
+        );
         assert_eq!(
             refusal_lines(&json!({"result": "busy", "why": "a replay is running"})),
             ["busy: a replay is running"]
@@ -2169,7 +2232,14 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(said.out, ["committed revision 7: spawn #12 lamp"]);
+        assert_eq!(
+            said.out,
+            [
+                "committed revision 7: spawn #12 lamp",
+                "Next: localgpt world lint checks what you built and names each problem",
+                "Next: localgpt world screenshot shows it as the person sees it",
+            ]
+        );
         let sent = app.sent.lock().unwrap();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].auth, "Bearer secret");

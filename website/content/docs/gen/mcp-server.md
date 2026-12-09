@@ -251,6 +251,8 @@ The **MCP client is the orchestrator**. It manages the conversation, decides whi
 5. Tool calls are dispatched through the GenBridge channel to the Bevy main thread
 6. Results are sent back to the client, which continues building
 
+A result with a call worth making next says so, one way for every tool: in a JSON result the key `next_steps`, a list of short sentences each starting with the tool to call, and in a text one its last lines, each starting `Next: ` — `gen_apply_blockout` after a plan, `gen_populate_region` after a blockout, `gen_sync` for the drift `gen_check_drift` finds that a sync can record. A result with nothing worth suggesting has neither, and a step is only text: nothing waits on it.
+
 A call may carry only the arguments its tool takes. One that carries another is refused before it reaches the scene, and the answer lists the arguments the tool takes, so the agent can send the call again.
 
 ## Combining with Scene File
@@ -265,7 +267,7 @@ The agent then works on the loaded scene.
 
 ## The world's own shim
 
-For a `.world` package an app has open, `localgpt world mcp` serves the package's tools — `submit`, `undo`, `log`, `tips`, `goto`, `verify`, `lint`, `find`, `shots`, `link`, `screenshot`, `selection` — over stdio to any MCP client, with no window of its own; see [CLI Commands](/docs/cli-commands/#world).
+For a `.world` package an app has open, `localgpt world mcp` serves the package's tools — `submit`, `undo`, `log`, `tips`, `goto`, `verify`, `lint`, `find`, `shots`, `link`, `screenshot`, `selection` — over stdio to any MCP client, with no window of its own; see [CLI Commands](/docs/cli-commands/#world). `submit`, `undo` and `shots` with `submit` hand back the commit's receipt, whose `next_steps` name `world_lint` and, when the window shows the commit and nothing warned, `world_screenshot`.
 
 ```bash
 claude mcp add world -- localgpt world mcp

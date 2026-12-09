@@ -67,6 +67,15 @@ claude mcp add world -- localgpt world mcp          # or: Claude Code edits the 
 
 A refusal says where: `op 0: /ModifyEntity/patch/material/color: invalid type: string "#ff0000", expected an array of length 4`, or `… /patch/materail is not a field of the format`. Every refused batch is also kept as it was sent, with its reasons, in the folder's `.live/rejected.jsonl`. A receipt's warnings are what did not stop the batch and is worth knowing; one that ends `(carried-not-run)` says the world kept something this app will not run — a trigger's host action it does not have, an extension nothing here reads, a misspelt `ext-…` key among them.
 
+A result with a call worth making next says so: in text its last lines, one a step, each starting `Next: `; in JSON the key `next_steps`, a list (an MCP tool's result too, where the step names the tool: `world_lint` for `localgpt world lint`). A commit's receipt always names the lint, at the new tip when the commit made a branch, and then a screenshot when it has no warnings and the open app's window shows the commit:
+
+```
+$ localgpt world submit -m "a lamp by the crate" batch.json
+committed revision 7: spawn #12 lamp
+Next: localgpt world lint checks what you built and names each problem
+Next: localgpt world screenshot shows it as the person sees it
+```
+
 ### `world lint`: what the cameras see {#lint}
 
 `verify` asks whether a package agrees with itself. `lint` asks whether the world is the one its author meant. It is arithmetic over the document — the shapes' boxes, the transforms, the cinematography extension's own projection — so it needs no window, no renderer and no app, and it is quick enough to run after every batch:
@@ -122,7 +131,8 @@ sides and distance as seen from shot 1A (#9)
 $ localgpt world find the wall
 Which one: wall-back, wall-left or wall-right?
 $ localgpt world find the thing behind KAI
-not understood: behind — settle it yourself (`localgpt world show` has every entity's place)
+not understood: behind — settle it yourself
+Next: localgpt world show lists every entity and its place, to settle the words not understood
 ```
 
 Left and right are the person's while the app has the world open; with it closed, the world's opening view; `--camera 1A` reads them through a shot instead, named as for [`screenshot`](#screenshot), and the last line says which shot it was and its id. When a phrase could mean several it asks which, and a phrase it only half understands — a relation like "behind", a pointer like "this", a word it has no rule for where the noun should be — picks nothing and says which word. Both exit 1: a guess would be an edit to the wrong thing. `selection` is what the person clicked; this is what they said.

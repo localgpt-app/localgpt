@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::gen3d::GenBridge;
 use crate::gen3d::commands::*;
 use localgpt_world_agent::mcp::{Tool, ToolSchema};
+use localgpt_world_agent::next;
 
 // ---------------------------------------------------------------------------
 // gen_write_world_plan
@@ -662,7 +663,10 @@ impl Tool for GenCheckDriftTool {
         };
         let response = self.bridge.send(cmd).await?;
         match response {
-            GenResponse::DriftReport(report) => Ok(serde_json::to_string_pretty(&report)?),
+            GenResponse::DriftReport(report) => Ok(next::json_pretty(
+                &report,
+                &crate::gen3d::sync::next_steps(&report),
+            )),
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Drift check completed".to_string()),
         }

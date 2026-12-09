@@ -13,6 +13,8 @@
 //!   each thing is, counted, with each group's own size.
 //! - [`shots`]: the dialogue arithmetic — five-shot coverage of two people
 //!   and the reverse of a shot — as a proposed batch of ordinary ops.
+//! - [`next`]: how a result names the call worth making next, one way for
+//!   every tool and command, and what a commit's receipt suggests.
 //! - [`presentation`]: a world at a second — each entity's track, then its
 //!   behaviors — the one evaluator the timed lint and Gen's canvas share.
 //! - [`session`]: `.world` packages on disk and in their transport form.
@@ -39,6 +41,7 @@ pub mod lint;
 pub mod live;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod next;
 pub mod paths;
 pub mod presentation;
 pub mod session;

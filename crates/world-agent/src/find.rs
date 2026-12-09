@@ -151,15 +151,32 @@ impl Found {
         }
         if !self.unknown.is_empty() {
             lines.push(format!(
-                "not understood: {} — settle {} yourself (`localgpt world show` has every entity's place)",
+                "not understood: {} — settle {} yourself",
                 self.unknown.join(", "),
-                if self.unknown.len() == 1 { "it" } else { "them" }
+                if self.unknown.len() == 1 {
+                    "it"
+                } else {
+                    "them"
+                }
             ));
         }
         if let Some(view) = &self.view {
             lines.push(format!("sides and distance as seen from {view}"));
         }
+        lines.extend(crate::next::lines(&self.next_steps()));
         lines
+    }
+
+    /// What the lines suggest: with a word not understood, the command that
+    /// lists every entity's place, to settle it by.
+    pub fn next_steps(&self) -> Vec<String> {
+        if self.unknown.is_empty() {
+            return Vec::new();
+        }
+        vec![format!(
+            "{} lists every entity and its place, to settle the words not understood",
+            crate::next::Surface::Command.call("show", None)
+        )]
     }
 }
 
@@ -1296,6 +1313,14 @@ mod tests {
             found.lines()[0].starts_with("not understood: gizmo"),
             "nothing was looked for, so nothing is said to be missing: {:?}",
             found.lines()
+        );
+        // The facts, then the command to settle it with, as every result
+        // names a next step.
+        assert_eq!(
+            found.lines().last().map(String::as_str),
+            Some(
+                "Next: localgpt world show lists every entity and its place, to settle the words not understood"
+            )
         );
         // With the noun understood, a word beside it is said and the rest
         // still answers.

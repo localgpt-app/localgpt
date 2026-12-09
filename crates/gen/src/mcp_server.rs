@@ -403,4 +403,218 @@ mod tests {
         assert_eq!(content[1]["data"], "iVBORyBub3QgcmVhbGx5");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// Bevy's side as each tool that names a next step is answered there.
+    fn answer(cmd: crate::gen3d::commands::GenCommand) -> crate::gen3d::commands::GenResponse {
+        use crate::gen3d::commands::{GenCommand as C, GenResponse as R};
+        use localgpt_world_types::{DomainDrift, DriftReport, SyncStatus};
+        match cmd {
+            C::ImageToLayout { .. } => R::ImageLayoutAnalysis {
+                plan_json: "{}".into(),
+                analysis_json: "{}".into(),
+            },
+            C::PanoramaToWorld { .. } => R::PanoramaWorldGenerated {
+                world_name: "panorama".into(),
+                regions_planned: 2,
+                spawn_point: [0.0, 1.7, 0.0],
+                analysis_json: "{}".into(),
+                notes: "Layout planned. Nothing is in the scene yet.".into(),
+            },
+            C::MatchStyle { .. } => R::StyleMatched {
+                changes_json: json!({"scope": "all", "intensity": 0.8}).to_string(),
+            },
+            C::ApplyBlockout { .. } => R::BlockoutApplied {
+                entities_spawned: 9,
+                regions: 2,
+                paths: 1,
+                notes: vec![],
+            },
+            C::BuildNavMesh { .. } => R::NavMeshBuilt {
+                walkable_coverage: 80.0,
+                component_count: 1,
+                cell_count: 400,
+            },
+            C::CheckDrift { .. } => R::DriftReport(DriftReport {
+                overall_status: SyncStatus::MdAhead,
+                domains: [
+                    SyncStatus::MdAhead,
+                    SyncStatus::RonAhead,
+                    SyncStatus::SceneAhead,
+                    SyncStatus::Conflict,
+                    SyncStatus::Unknown,
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, status)| DomainDrift {
+                    domain: format!("regions/r{i}"),
+                    status,
+                    detail: None,
+                    structural_diffs: vec![],
+                })
+                .collect(),
+            }),
+            C::Screenshot { .. } => R::Screenshot {
+                image_path: "/tmp/shot.png".into(),
+            },
+            _ => R::Error {
+                message: "not asked here".into(),
+            },
+        }
+    }
+
+    /// Every tool that names a next step names it one way — `next_steps`
+    /// last in a JSON result, `Next: ` lines at the end of a text one — and
+    /// every tool a step names is one this server registers, so a renamed
+    /// tool cannot leave a stale suggestion behind.
+    #[tokio::test]
+    async fn a_result_names_its_next_steps_one_way_and_only_tools_that_exist() {
+        use localgpt_world_agent::mcp::tool_result;
+        use localgpt_world_agent::next;
+
+        let (bridge, mut channels) = create_gen_channels();
+        tokio::spawn(async move {
+            while let Some(cmd) = channels.cmd_rx.recv().await {
+                let _ = channels.resp_tx.send(answer(cmd));
+            }
+        });
+        let tools = create_mcp_tools(bridge);
+        let registered: BTreeSet<&str> = tools.iter().map(|tool| tool.name()).collect();
+        let spec = serde_json::to_value(crate::worldgen::BlockoutSpec::from_prompt(
+            "a village by a lake",
+            [50.0, 50.0],
+            Some(1),
+        ))
+        .unwrap();
+        // Each tool, its arguments, and whether its result is JSON.
+        let asks = [
+            (
+                "gen_image_to_layout",
+                json!({"image": "/tmp/ref.png"}),
+                true,
+            ),
+            (
+                "gen_panorama_to_world",
+                json!({"image": "/tmp/pano.png"}),
+                true,
+            ),
+            ("gen_match_style", json!({"image": "/tmp/ref.png"}), true),
+            (
+                "gen_match_style",
+                json!({"image": "/tmp/ref.png", "scope": "lighting"}),
+                true,
+            ),
+            (
+                "gen_match_style",
+                json!({"image": "/tmp/ref.png", "scope": "materials"}),
+                true,
+            ),
+            (
+                "gen_match_style",
+                json!({"image": "/tmp/ref.png", "scope": "atmosphere"}),
+                true,
+            ),
+            ("gen_apply_blockout", json!({"spec": spec}), false),
+            ("gen_auto_refine", json!({"max_iterations": 1}), true),
+            ("gen_build_navmesh", json!({}), false),
+            ("gen_check_drift", json!({}), true),
+        ];
+        let mut steps = Vec::new();
+        for (name, args, is_json) in asks {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name() == name)
+                .unwrap_or_else(|| panic!("{name} is served"));
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tool_result(tool.as_ref(), &args),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name} answered within five seconds"));
+            assert_ne!(result["isError"], true, "{name}: {result}");
+            let text = result["content"][0]["text"].as_str().unwrap().to_string();
+            let these = next::read(&text);
+            assert!(!these.is_empty(), "{name} names no next step: {text}");
+            if is_json {
+                let tail = &text[text.rfind("\"next_steps\"").expect("the key")..];
+                let list = tail.trim_end().strip_suffix('}').unwrap();
+                let list = list.split_once(':').unwrap().1;
+                assert_eq!(
+                    serde_json::from_str::<Vec<String>>(list).ok().as_deref(),
+                    Some(these.as_slice()),
+                    "{name}: `next_steps` is a list, last: {text}"
+                );
+                for old in ["\"next_step\"", "\"instructions\"", "\"suggestion\""] {
+                    assert!(!text.contains(old), "{name} still says {old}: {text}");
+                }
+                // The facts stay and name no call: that is the steps' job.
+                let mut facts: Value = serde_json::from_str(&text).unwrap();
+                facts.as_object_mut().unwrap().remove(next::KEY);
+                fn texts(value: &Value, out: &mut Vec<String>) {
+                    match value {
+                        Value::String(text) => out.push(text.clone()),
+                        Value::Array(items) => items.iter().for_each(|v| texts(v, out)),
+                        Value::Object(fields) => fields.values().for_each(|v| texts(v, out)),
+                        _ => {}
+                    }
+                }
+                let mut said = Vec::new();
+                texts(&facts, &mut said);
+                assert!(
+                    said.iter().all(|text| next::names(text).is_empty()),
+                    "{name}: a fact names a call: {facts}"
+                );
+                match name {
+                    "gen_match_style" => assert!(
+                        facts["notes"]
+                            .as_str()
+                            .is_some_and(|n| n.starts_with("Nothing in the scene is changed")),
+                        "the result says nothing was applied: {facts}"
+                    ),
+                    "gen_auto_refine" => {
+                        let guidance = facts["guidance"].as_str().unwrap_or_default();
+                        for word in [
+                            "style_consistency",
+                            "spatial_coherence",
+                            "density_balance",
+                            "0.0",
+                            "1.0",
+                            "target_score",
+                        ] {
+                            assert!(
+                                guidance.contains(word),
+                                "the method keeps {word}: {guidance}"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let lines: Vec<&str> = text.lines().collect();
+                let first = lines.len() - these.len();
+                assert!(
+                    lines[first..]
+                        .iter()
+                        .all(|line| line.starts_with(next::PREFIX))
+                        && !lines[..first].iter().any(|line| line.contains("gen_")),
+                    "{name}: the facts, then a `Next: ` line a step: {text}"
+                );
+            }
+            steps.extend(these);
+        }
+        for step in &steps {
+            let names = next::names(step);
+            assert!(
+                names
+                    .first()
+                    .is_some_and(|first| step.starts_with(first.as_str())),
+                "a step starts with the tool to call: {step}"
+            );
+            for name in names {
+                assert!(
+                    registered.contains(name.as_str()),
+                    "{step} names {name}, which is not a registered tool"
+                );
+            }
+        }
+    }
 }
