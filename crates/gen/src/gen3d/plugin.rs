@@ -17602,6 +17602,65 @@ mod tests {
         assert!(live_named(&app, &name).is_none());
     }
 
+    /// A flat terrain is solid out to its corners, with one collider of two
+    /// triangles on the terrain, which the plane's own box does not race.
+    #[cfg(feature = "physics")]
+    #[test]
+    fn a_flat_terrain_is_solid_to_its_corners() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("flat-terrain-collider");
+        app.add_systems(
+            Update,
+            (
+                crate::physics::gltf_mesh_collider_system.after(process_gen_commands),
+                crate::physics::auto_collider_system.after(process_gen_commands),
+                crate::terrain::terrain_collider_system.after(process_gen_commands),
+            ),
+        );
+        let flat = GenCommand::AddTerrain(
+            serde_json::from_value(serde_json::json!({
+                "size": [10.0, 10.0], "resolution": 64, "noise_type": "flat",
+                "position": [0.0, 1.0, 0.0],
+            }))
+            .unwrap(),
+        );
+        let name = answer_name(&step(&mut app, &mut link, flat)).unwrap();
+        for _ in 0..3 {
+            app.update();
+        }
+        let e = live_named(&app, &name).unwrap();
+        frame_chk!(
+            v,
+            colliders_under(&app, e) == 1,
+            "{} colliders",
+            colliders_under(&app, e)
+        );
+        let triangles = app
+            .world()
+            .get::<avian3d::prelude::Collider>(e)
+            .and_then(|c| c.shape().as_trimesh().map(|t| t.indices().len()));
+        frame_chk!(
+            v,
+            triangles == Some(2),
+            "the collider's triangles: {triangles:?}"
+        );
+        for [x, z] in [
+            [4.9, 4.9],
+            [-4.9, 4.9],
+            [-4.9, -4.9],
+            [4.9, -4.9],
+            [0.0, 0.0],
+        ] {
+            let y = collider_y(&app, e, x, z);
+            frame_chk!(
+                v,
+                y.is_some_and(|y| (y - 1.0).abs() < 1e-3),
+                "at ({x}, {z}) the collider is at {y:?}, not 1"
+            );
+        }
+        frame_done(v);
+    }
+
     /// The height query and a primitive that follows the terrain read where
     /// the terrain is in the world: put under a parent that leaves it where
     /// it was, it answers the same heights.

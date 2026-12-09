@@ -172,11 +172,24 @@ impl Terrain {
 
     /// The surface the mesh draws, as a collider's vertices (local to the
     /// terrain's transform) and triangles: the grid and the triangles
-    /// `generate_terrain_mesh` writes, from the parameters alone. `None`
-    /// for a terrain with no area.
+    /// `generate_terrain_mesh` writes, from the parameters alone; a flat
+    /// terrain's is its two triangles, whatever its resolution. `None` for
+    /// a terrain with no area.
     pub fn surface(&self) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
         if !(self.size.x > 0.0 && self.size.y > 0.0 && self.size.is_finite()) {
             return None;
+        }
+        if matches!(self.noise_type, NoiseType::Flat) {
+            let (x, z) = (self.size.x / 2.0, self.size.y / 2.0);
+            // Top left, top right, bottom left, bottom right, split as the
+            // grid's cells are.
+            let corners = vec![
+                Vec3::new(-x, 0.0, -z),
+                Vec3::new(x, 0.0, -z),
+                Vec3::new(-x, 0.0, z),
+                Vec3::new(x, 0.0, z),
+            ];
+            return Some((corners, vec![[0, 2, 1], [1, 2, 3]]));
         }
         let resolution = self.resolution.max(1);
         let noise = HeightNoise::new(

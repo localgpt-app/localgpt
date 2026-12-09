@@ -135,7 +135,8 @@ pub fn collider_setup_system(
 /// and inserts a matching Avian `Collider` so physics bodies don't fall through.
 /// Complex shapes (torus, pyramid, tetrahedron, wedge) use AABB bounding box fallback.
 /// A blockout's region volumes and hero slots are markers a player walks
-/// through, and get none.
+/// through, and get none. A flat terrain's plane gets none either: a
+/// terrain's collider is its own (`terrain_collider_system`).
 #[cfg(feature = "physics")]
 #[allow(clippy::type_complexity)]
 pub fn auto_collider_system(
@@ -146,6 +147,7 @@ pub fn auto_collider_system(
             Added<crate::gen3d::registry::ParametricShape>,
             Without<Collider>,
             Without<crate::worldgen::BlockoutVolume>,
+            Without<crate::terrain::Terrain>,
         ),
     >,
 ) {
