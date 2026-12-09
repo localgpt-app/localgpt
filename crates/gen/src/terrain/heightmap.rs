@@ -169,6 +169,35 @@ impl Terrain {
             half_size: self.size / 2.0,
         }
     }
+
+    /// The surface the mesh draws, as a collider's vertices (local to the
+    /// terrain's transform) and triangles: the grid and the triangles
+    /// `generate_terrain_mesh` writes, from the parameters alone. `None`
+    /// for a terrain with no area.
+    pub fn surface(&self) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
+        if !(self.size.x > 0.0 && self.size.y > 0.0 && self.size.is_finite()) {
+            return None;
+        }
+        let resolution = self.resolution.max(1);
+        let noise = HeightNoise::new(
+            self.noise_type,
+            self.seed,
+            self.noise_octaves,
+            self.noise_frequency,
+            self.height_scale,
+            resolution,
+        );
+        let heights = grid_heights(&noise, resolution);
+        let vertices = grid_positions(self.size, resolution, &heights)
+            .into_iter()
+            .map(Vec3::from_array)
+            .collect();
+        let triangles = grid_indices(resolution)
+            .chunks(3)
+            .map(|c| [c[0], c[1], c[2]])
+            .collect();
+        Some((vertices, triangles))
+    }
 }
 
 /// A terrain's heights, read at many points: see [`Terrain::sampler`].
@@ -390,50 +419,25 @@ pub fn get_terrain_material_color(material: TerrainMaterial) -> Color {
     }
 }
 
-/// System to generate an Avian trimesh collider from the terrain mesh.
-///
-/// Runs on newly added Terrain entities that also have a Mesh3d.
-/// Extracts vertex positions and triangle indices from the mesh asset
-/// and creates a `Collider::trimesh` so physics bodies don't fall through.
+/// Give every terrain a trimesh collider of the surface its mesh draws,
+/// built from its parameters ([`Terrain::surface`]) whenever they are put
+/// on it, so physics bodies stand on it once it is placed or respawned
+/// without waiting for a mesh file to load. The mesh file's own nodes
+/// under a terrain get none
+/// (`gltf_mesh_collider_system`), so it has one collider.
 #[cfg(feature = "physics")]
-#[allow(clippy::type_complexity)]
 pub fn terrain_collider_system(
     mut commands: Commands,
-    query: Query<(Entity, &Mesh3d), (Added<Terrain>, Without<Collider>)>,
-    meshes: Res<Assets<Mesh>>,
+    query: Query<(Entity, &Terrain), Changed<Terrain>>,
 ) {
-    for (entity, mesh_handle) in query.iter() {
-        let Some(mesh) = meshes.get(&mesh_handle.0) else {
-            continue;
-        };
-
-        // Extract positions
-        let Some(positions) = mesh
-            .attribute(Mesh::ATTRIBUTE_POSITION)
-            .and_then(|attr| attr.as_float3())
-        else {
-            continue;
-        };
-
-        let vertices: Vec<Vec3> = positions.iter().map(|p| Vec3::from_array(*p)).collect();
-
-        // Extract indices
-        let Some(indices) = mesh.indices() else {
-            continue;
-        };
-
-        let tri_indices: Vec<[u32; 3]> = match indices {
-            Indices::U32(idx) => idx.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(),
-            Indices::U16(idx) => idx
-                .chunks(3)
-                .map(|c| [c[0] as u32, c[1] as u32, c[2] as u32])
-                .collect(),
-        };
-
-        if !vertices.is_empty() && !tri_indices.is_empty() {
+    for (entity, terrain) in &query {
+        if let Some((vertices, triangles)) = terrain.surface() {
+            // The terrain may be despawned by a command queued earlier in
+            // the frame (an undo, a delete, a load): then there is nothing
+            // to make solid.
             commands
                 .entity(entity)
-                .insert(Collider::trimesh(vertices, tri_indices));
+                .try_insert(Collider::trimesh(vertices, triangles));
         }
     }
 }

@@ -206,6 +206,7 @@ pub fn gltf_mesh_collider_system(
     meshes: Res<Assets<Mesh>>,
     parents: Query<&ChildOf>,
     volumes: Query<(), With<crate::worldgen::BlockoutVolume>>,
+    terrains: Query<(), With<crate::terrain::Terrain>>,
     entities: Query<(), With<crate::gen3d::registry::GenEntity>>,
 ) {
     use bevy::mesh::Indices;
@@ -213,11 +214,13 @@ pub fn gltf_mesh_collider_system(
     for (entity, mesh_handle) in query.iter() {
         // A blockout volume drawn by a mesh file (one wider than a shape
         // may be) is a marker a player walks through: a node whose
-        // nearest world entity is that volume gets no collider.
+        // nearest world entity is that volume gets no collider. A
+        // terrain's collider is its own, built from its parameters
+        // (`terrain_collider_system`), so its file's nodes get none.
         if parents
             .iter_ancestors(entity)
             .find(|a| entities.contains(*a))
-            .is_some_and(|owner| volumes.contains(owner))
+            .is_some_and(|owner| volumes.contains(owner) || terrains.contains(owner))
         {
             continue;
         }
@@ -242,9 +245,11 @@ pub fn gltf_mesh_collider_system(
                 .collect(),
         };
         if !vertices.is_empty() && !tri_indices.is_empty() {
+            // The node may go with its entity in a command queued earlier
+            // in the frame, as `collider_setup_system` allows.
             commands
                 .entity(entity)
-                .insert((RigidBody::Static, Collider::trimesh(vertices, tri_indices)));
+                .try_insert((RigidBody::Static, Collider::trimesh(vertices, tri_indices)));
         }
     }
 }

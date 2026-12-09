@@ -17351,6 +17351,175 @@ mod tests {
         assert_eq!(runtime_of(&app, &name), want, "after a move's redo");
     }
 
+    /// The colliders on `root` and on every node under it.
+    #[cfg(feature = "physics")]
+    fn colliders_under(app: &App, root: Entity) -> usize {
+        let mut stack = vec![root];
+        let mut count = 0;
+        while let Some(at) = stack.pop() {
+            count += usize::from(app.world().get::<avian3d::prelude::Collider>(at).is_some());
+            stack.extend(app.world().get::<Children>(at).into_iter().flatten());
+        }
+        count
+    }
+
+    /// The height on `mesh`, local to it, at (x, z): the triangle of its
+    /// index buffer that holds the point, by barycentric weights.
+    #[cfg(feature = "physics")]
+    fn drawn_height(mesh: &Mesh, x: f32, z: f32) -> Option<f32> {
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())?;
+        let Some(bevy::mesh::Indices::U32(indices)) = mesh.indices() else {
+            return None;
+        };
+        indices.chunks(3).find_map(|tri| {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| positions[i as usize]);
+            let det = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+            if det.abs() < f32::EPSILON {
+                return None;
+            }
+            let wa = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / det;
+            let wb = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / det;
+            let wc = 1.0 - wa - wb;
+            (wa >= -1e-5 && wb >= -1e-5 && wc >= -1e-5).then(|| wa * a[1] + wb * b[1] + wc * c[1])
+        })
+    }
+
+    /// The first mesh drawn under `root`.
+    #[cfg(feature = "physics")]
+    fn drawn_mesh(app: &App, root: Entity) -> Option<Mesh> {
+        let w = app.world();
+        let mut stack: Vec<Entity> = w
+            .get::<Children>(root)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        while let Some(at) = stack.pop() {
+            if let Some(m) = w.get::<Mesh3d>(at) {
+                return w.resource::<Assets<Mesh>>().get(&m.0).cloned();
+            }
+            stack.extend(w.get::<Children>(at).into_iter().flatten());
+        }
+        None
+    }
+
+    /// Where a ray cast straight down at world (x, z) meets `e`'s collider,
+    /// placed where `e` is in the world.
+    #[cfg(feature = "physics")]
+    fn collider_y(app: &App, e: Entity, x: f32, z: f32) -> Option<f32> {
+        let w = app.world();
+        let collider = w.get::<avian3d::prelude::Collider>(e)?;
+        let at = w.get::<GlobalTransform>(e)?.compute_transform();
+        let (toi, _) = collider.cast_ray(
+            at.translation,
+            at.rotation,
+            Vec3::new(x, 1000.0, z),
+            Vec3::NEG_Y,
+            5000.0,
+            false,
+        )?;
+        Some(1000.0 - toi)
+    }
+
+    /// A terrain with heights is solid, with one collider on the terrain
+    /// itself whose surface is the drawn mesh's, where it is placed and
+    /// after every respawn an undo or a redo makes, before its mesh file
+    /// has loaded.
+    #[cfg(feature = "physics")]
+    #[test]
+    fn a_terrain_is_solid_at_placement_and_after_a_respawn() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("terrain-collider");
+        app.add_systems(
+            Update,
+            (
+                crate::physics::gltf_mesh_collider_system.after(process_gen_commands),
+                crate::terrain::terrain_collider_system.after(process_gen_commands),
+            ),
+        );
+        let name = answer_name(&step(&mut app, &mut link, place("terrain", 10.0))).unwrap();
+        app.update();
+        // The mesh drawn at placement; a respawn draws the file, which does
+        // not load here.
+        let mesh = drawn_mesh(&app, live_named(&app, &name).unwrap()).expect("drawn at placement");
+        let mut check = |app: &mut App, when: &str| {
+            app.update();
+            app.update();
+            let e = live_named(app, &name).unwrap();
+            let count = colliders_under(app, e);
+            frame_chk!(v, count == 1, "{when}: {count} colliders");
+            let at = app.world().get::<GlobalTransform>(e).unwrap().translation();
+            // The terrain is 4 m a side.
+            for [dx, dz] in [
+                [-1.9, -1.9],
+                [1.9, 1.9],
+                [0.3, -1.1],
+                [-1.4, 0.7],
+                [1.7, -0.2],
+            ] {
+                let want = drawn_height(&mesh, dx, dz).map(|h| h + at.y);
+                let got = collider_y(app, e, at.x + dx, at.z + dz);
+                frame_chk!(
+                    v,
+                    matches!((got, want), (Some(g), Some(w)) if (g - w).abs() < 1e-3),
+                    "{when}: at ({dx}, {dz}) from its centre the collider is at {got:?}, \
+                     the drawn mesh at {want:?}"
+                );
+            }
+        };
+        check(&mut app, "placed");
+        step(&mut app, &mut link, GenCommand::Undo);
+        step(&mut app, &mut link, GenCommand::Redo);
+        check(&mut app, "its spawn undone and redone");
+        step(
+            &mut app,
+            &mut link,
+            GenCommand::DeleteEntity { name: name.clone() },
+        );
+        step(&mut app, &mut link, GenCommand::Undo);
+        check(&mut app, "its delete undone");
+        step(
+            &mut app,
+            &mut link,
+            modify(&name, serde_json::json!({"position": [3.0, 0.0, 1.0]})),
+        );
+        check(&mut app, "moved");
+        step(&mut app, &mut link, GenCommand::Undo);
+        check(&mut app, "its move undone");
+        step(&mut app, &mut link, GenCommand::Redo);
+        check(&mut app, "its move redone");
+        frame_done(v);
+    }
+
+    /// A terrain despawned in the frame its collider is built, the build's
+    /// commands applied after the despawn's (the two systems are not
+    /// ordered in the app), is let go without a panic.
+    #[cfg(feature = "physics")]
+    #[test]
+    fn a_terrain_despawned_as_its_collider_is_built_is_let_go() {
+        let (mut app, mut link) = lone_boat("terrain-collider-race");
+        app.edit_schedule(Update, |s| {
+            s.set_build_settings(bevy::ecs::schedule::ScheduleBuildSettings {
+                auto_insert_apply_deferred: false,
+                ..default()
+            });
+        });
+        app.add_systems(
+            Update,
+            crate::terrain::terrain_collider_system.after(process_gen_commands),
+        );
+        link.tx.send(place("terrain", 0.0)).unwrap();
+        app.update();
+        let name = answer_name(&link.rx.try_recv().unwrap()).unwrap();
+        link.tx
+            .send(GenCommand::DeleteEntity { name: name.clone() })
+            .unwrap();
+        app.update();
+        assert!(live_named(&app, &name).is_none());
+    }
+
     /// The other edits whose undo and redo respawn what a placing tool made
     /// keep it: a material edit that writes a new mesh file, a modify batch,
     /// a behavior added and removed, and a bulk recolour by role.
