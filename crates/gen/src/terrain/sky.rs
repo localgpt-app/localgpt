@@ -248,10 +248,16 @@ pub struct SunLight;
 pub fn sky_apply_system(
     sky: Res<SkyConfig>,
     mut sun_query: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
-    mut fog_query: Query<&mut DistanceFog, With<Camera3d>>,
+    cameras: Query<Entity, With<Camera3d>>,
+    new_cameras: Query<Entity, Added<Camera3d>>,
     mut commands: Commands,
 ) {
     if !sky.is_changed() {
+        // A camera spawned since (a shot's thumbnail, a sampled screenshot)
+        // draws the fog the others do.
+        for camera in &new_cameras {
+            apply_fog(&sky, &mut commands, camera);
+        }
         return;
     }
 
@@ -291,21 +297,29 @@ pub fn sky_apply_system(
         affects_lightmapped_meshes: true,
     });
 
-    // Update fog on camera
-    let [fr, fg, fb] = sky.fog_color;
-    let fog_color = Color::srgb(fr, fg, fb);
+    // Fog on every 3D camera: none of Gen's carries one of its own.
+    for camera in &cameras {
+        apply_fog(&sky, &mut commands, camera);
+    }
+}
+
+/// Put the sky's fog on a camera, or take it off when the sky has none.
+/// The `try_` forms pass over a camera despawned before they apply (a shot's
+/// thumbnail, a sampled screenshot), where `insert` would stop the app.
+fn apply_fog(sky: &SkyConfig, commands: &mut Commands, camera: Entity) {
+    let mut camera = commands.entity(camera);
     if sky.fog_enabled {
-        if let Ok(mut fog) = fog_query.single_mut() {
-            fog.color = fog_color;
-            fog.falloff = FogFalloff::Linear {
+        let [r, g, b] = sky.fog_color;
+        camera.try_insert(DistanceFog {
+            color: Color::srgb(r, g, b),
+            falloff: FogFalloff::Linear {
                 start: sky.fog_start,
                 end: sky.fog_end,
-            };
-        }
-        // If no camera with fog yet, it will be applied when camera spawns
-    } else if let Ok(mut fog) = fog_query.single_mut() {
-        // Disable fog by setting alpha to 0
-        fog.color = Color::srgba(0.0, 0.0, 0.0, 0.0);
+            },
+            ..default()
+        });
+    } else {
+        camera.try_remove::<DistanceFog>();
     }
 }
 
@@ -439,5 +453,71 @@ mod tests {
         let overcast = SkyConfig::from_preset(SkyPreset::Overcast);
         assert_eq!(overcast.sun_altitude, 45.0);
         assert!((overcast.sun_intensity - 0.3).abs() < f32::EPSILON);
+    }
+
+    /// The fog each 3D camera draws, as (colour, start, end).
+    fn camera_fog(app: &App, camera: Entity) -> Option<([f32; 3], f32, f32)> {
+        let fog = app.world().get::<DistanceFog>(camera)?;
+        let c = fog.color.to_srgba();
+        match fog.falloff {
+            FogFalloff::Linear { start, end } => Some(([c.red, c.green, c.blue], start, end)),
+            _ => panic!("{:?}", fog.falloff),
+        }
+    }
+
+    /// The camera a system before the sky despawns.
+    #[derive(Resource)]
+    struct Doomed(Entity);
+
+    fn despawn_doomed(doomed: Res<Doomed>, mut commands: Commands) {
+        commands.entity(doomed.0).despawn();
+    }
+
+    /// A camera despawned in the same flush as the sky's fog command (a
+    /// shot's thumbnail, a sampled screenshot) is passed over: the frame
+    /// finishes, with the fog on and with it off.
+    #[test]
+    fn a_camera_despawned_in_the_same_flush_is_passed_over() {
+        for fog_on in [true, false] {
+            let mut app = App::new();
+            let mut sky = SkyConfig::from_preset(SkyPreset::Sunset);
+            sky.fog_enabled = fog_on;
+            // No sync point between the two: the sky system still sees the
+            // camera, and the despawn, queued first, is applied first.
+            app.insert_resource(sky).add_systems(
+                Update,
+                (despawn_doomed, sky_apply_system).chain_ignore_deferred(),
+            );
+            let doomed = app.world_mut().spawn(Camera3d::default()).id();
+            let kept = app.world_mut().spawn(Camera3d::default()).id();
+            app.insert_resource(Doomed(doomed));
+            app.update();
+            assert!(app.world().get_entity(doomed).is_err());
+            assert_eq!(camera_fog(&app, kept).is_some(), fog_on);
+        }
+    }
+
+    /// Gen's cameras carry no fog of their own: the sky's fog is put on
+    /// every 3D camera, one spawned later too, and taken off when it ends.
+    #[test]
+    fn the_sky_fog_is_drawn_on_every_camera() {
+        let mut app = App::new();
+        app.insert_resource(SkyConfig::from_preset(SkyPreset::Sunset))
+            .add_systems(Update, sky_apply_system);
+        let main = app.world_mut().spawn(Camera3d::default()).id();
+        let thumb = app.world_mut().spawn(Camera3d::default()).id();
+        app.update();
+        let sunset = Some(([0.9, 0.7, 0.6], 30.0, 150.0));
+        assert_eq!(camera_fog(&app, main), sunset);
+        assert_eq!(camera_fog(&app, thumb), sunset);
+        let later = app.world_mut().spawn(Camera3d::default()).id();
+        app.update();
+        assert_eq!(camera_fog(&app, later), sunset);
+
+        app.insert_resource(SkyConfig::from_preset(SkyPreset::Day));
+        app.update();
+        for camera in [main, thumb, later] {
+            assert_eq!(camera_fog(&app, camera), None);
+        }
     }
 }
