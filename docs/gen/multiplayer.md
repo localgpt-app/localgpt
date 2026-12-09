@@ -236,8 +236,25 @@ the invite token. Local LAN guests and relay guests share the same room.
   ignored before it is decoded, and an entity whose own load failed is
   filled when the right file arrives. After a disconnect (a failed write
   too) the guest asks for nothing more and says nothing more about files.
-  A browser guest cannot fetch them yet and sees a wireframe box.
-  `gen_save_world` keeps them whole. Water and
+  A browser guest
+  (`session-client.js`) does the same in memory: a three.js URL modifier
+  maps `session-asset:/<digest>.glb` to the file's blob once it arrived,
+  else to an empty `data:` URL, so the viewer keeps its wireframe box and
+  nothing is fetched elsewhere; a redraw is a local `ModifyEntity` patch
+  re-setting the entity's own `mesh_asset`, which touches neither the
+  page's revision nor its edits, and moves a selection or a drag to the
+  rebuilt record with the transform it has on screen. A file it cannot use
+  is said on the page's status line, unless that shows a disconnect or a
+  rejected edit; it gives a fetch up by the same clocks; after a
+  disconnect the page asks for nothing more, and nothing replaces the
+  line that says so. It checks the SHA-256 with
+  `crypto.subtle` where the page has it (localhost, https); on plain http
+  over a network it has none and draws a file whose chunks came in order
+  and add up to `total`, since the page and its script arrive over the
+  same unauthenticated channel as the bytes, and the host hashes each file
+  before sending. Browser guests through a relay get files only from a
+  relay deployed with this change, since the relay serves its own copy of
+  `session-client.js`. `gen_save_world` keeps them whole. Water and
   flat terrain up to 400 m a side are the format's planes and sync whole.
   Not in the world format, so not synced: sky, in-world UI
   (signs/HUD/labels), NPCs. `gen_save_world` saves signs without the parts
