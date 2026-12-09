@@ -27,6 +27,7 @@ pub mod guest_avatars;
 pub mod host;
 pub mod join;
 pub mod mdns;
+pub(crate) mod mesh_fetch;
 pub mod ops_client;
 pub mod relay_client;
 pub mod web;

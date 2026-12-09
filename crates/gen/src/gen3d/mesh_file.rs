@@ -20,7 +20,7 @@
 use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The name of the file's root node: what a recolour override names.
 pub const NODE: &str = "mesh";
@@ -822,6 +822,20 @@ pub fn store(bytes: &[u8], dir: &Path) -> std::io::Result<MeshFile> {
     }
     write_atomic(&path, bytes)?;
     Ok(MeshFile { name, sha256 })
+}
+
+/// Store `bytes` in `dir` under `expected` only when they hash to it:
+/// hashed here, once, and refused with why otherwise, so nothing reaches
+/// the store under a name its bytes do not prove. Written atomically,
+/// replacing whatever was under the name.
+pub(crate) fn store_if_digest(bytes: &[u8], dir: &Path, expected: &str) -> Result<PathBuf, String> {
+    let got = sha256_hex(bytes);
+    if got != expected {
+        return Err(format!("its bytes hash to {got}, not its digest"));
+    }
+    let path = dir.join(stored_name(&got));
+    write_atomic(&path, bytes).map_err(|e| format!("could not be stored ({e})"))?;
+    Ok(path)
 }
 
 /// Copy the file at `from` to `to` unless `to` already holds bytes with

@@ -628,6 +628,40 @@ impl PendingGltfLoads {
         }
     }
 
+    /// Whether a load is queued to fill `target` that may still arrive: one
+    /// that failed never will, so it does not stand in the way of a fill.
+    pub(crate) fn fills(&self, target: Entity, asset_server: &AssetServer) -> bool {
+        self.queue
+            .iter()
+            .any(|l| l.target == Some(target) && !asset_server.load_state(&l.handle).is_failed())
+    }
+
+    /// Loads queued to fill `target`.
+    #[cfg(test)]
+    pub(crate) fn fill_count(&self, target: Entity) -> usize {
+        self.queue
+            .iter()
+            .filter(|l| l.target == Some(target))
+            .count()
+    }
+
+    /// The file at `path` was just hashed to `digest` (a fetched file,
+    /// checked off the main thread): remembered, so its first spawn does
+    /// not read and hash it again.
+    pub(crate) fn proved(&self, path: &Path, digest: &str) {
+        if let Ok(meta) = std::fs::metadata(path)
+            && let Ok(mut digests) = self.digests.lock()
+        {
+            digests.insert(
+                path.to_path_buf(),
+                FileDigest {
+                    stamp: (meta.len(), meta.modified().ok()),
+                    digest: digest.to_string(),
+                },
+            );
+        }
+    }
+
     /// Drop the loads queued to fill `target`: a newer file replaces them.
     fn cancel_fills(&mut self, target: Entity) {
         self.queue.retain(|l| l.target != Some(target));
@@ -6045,7 +6079,7 @@ fn compute_scene_bounds_from_entities(
 }
 
 /// Process pending glTF loads that are waiting for the asset server.
-fn process_pending_gltf_loads(
+pub(crate) fn process_pending_gltf_loads(
     channel_res: Res<GenChannelRes>,
     asset_server: Res<AssetServer>,
     mut pending: ResMut<PendingGltfLoads>,
