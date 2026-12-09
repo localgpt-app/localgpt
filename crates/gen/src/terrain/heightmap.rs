@@ -454,18 +454,61 @@ impl Plugin for TerrainPlugin {
     }
 }
 
+/// Set each follower on the surface of the scene's only terrain, both read
+/// where they are in the world now: composed from the transforms up their
+/// parents as they stand, not from the last frame's propagation. A follower
+/// that carries the terrain (one of its ancestors) does not follow it,
+/// since its height would move the terrain under it. A follower's parent
+/// is read for its position alone, as the terrain's turn and scale are not
+/// read.
 pub(crate) fn terrain_follow_system(
-    terrain_query: Query<(&Terrain, &Transform)>,
-    mut follower_query: Query<&mut Transform, (With<TerrainFollower>, Without<Terrain>)>,
+    terrains: Query<(Entity, &Terrain)>,
+    followers: Query<Entity, (With<TerrainFollower>, Without<Terrain>)>,
+    mut transforms: Query<(&'static mut Transform, Option<&'static ChildOf>)>,
 ) {
-    let Ok((terrain, terrain_transform)) = terrain_query.single() else {
+    type Transforms<'w, 's> = Query<'w, 's, (&'static mut Transform, Option<&'static ChildOf>)>;
+    // `entity` and its ancestors, the root last (at most 256, should a
+    // parent chain loop).
+    fn chain(entity: Entity, transforms: &Transforms) -> Vec<Entity> {
+        let mut chain = vec![entity];
+        while chain.len() < 256
+            && let Ok((_, Some(parent))) = transforms.get(chain[chain.len() - 1])
+        {
+            chain.push(parent.parent());
+        }
+        chain
+    }
+    // Where the first of `chain` is in the world, from the transforms up it.
+    fn world(chain: &[Entity], transforms: &Transforms) -> GlobalTransform {
+        chain.iter().rev().fold(GlobalTransform::IDENTITY, |at, e| {
+            match transforms.get(*e) {
+                Ok((local, _)) => at.mul_transform(*local),
+                Err(_) => at,
+            }
+        })
+    }
+    let Ok((terrain_entity, terrain)) = terrains.single() else {
         return;
     };
-    // The noise generator once for every follower.
+    let carriers = chain(terrain_entity, &transforms);
+    let origin = world(&carriers, &transforms).translation();
     let sampler = terrain.sampler();
-    for mut transform in follower_query.iter_mut() {
-        transform.translation.y =
-            sampler.height(transform.translation, terrain_transform.translation);
+    // Parents before their children, so a follower under a follower reads
+    // where its parent stands this frame.
+    let mut order: Vec<(usize, Entity)> = followers
+        .iter()
+        .filter(|f| !carriers.contains(f))
+        .map(|f| (chain(f, &transforms).len(), f))
+        .collect();
+    order.sort_unstable();
+    for (_, follower) in order {
+        let up = chain(follower, &transforms);
+        let parent_at = world(&up[1..], &transforms).translation();
+        let Ok((mut transform, _)) = transforms.get_mut(follower) else {
+            continue;
+        };
+        let at = parent_at + transform.translation;
+        transform.translation.y = sampler.height(at, origin) - parent_at.y;
     }
 }
 
