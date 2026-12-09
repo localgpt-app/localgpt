@@ -2893,8 +2893,45 @@ fn process_gen_commands(
                         ),
                     };
                 }
+                if !p.height_scale.is_finite() {
+                    break 'terrain GenResponse::Error {
+                        message: format!(
+                            "Terrain not placed: its height_scale must be a finite number of \
+                             metres, not {}",
+                            p.height_scale
+                        ),
+                    };
+                }
                 let mut p = p.with_seed();
                 p.resolution = p.resolution.clamp(1, crate::terrain::MAX_RESOLUTION);
+                // The noise reads each octave's point as an integer, so the
+                // grid's far corner times what the last octave multiplies it
+                // by must stay within its range. A flat terrain reads no noise.
+                if !matches!(p.noise_type, crate::terrain::NoiseType::Flat)
+                    && !crate::terrain::noise_covers_grid(
+                        p.resolution,
+                        p.noise_frequency,
+                        p.noise_octaves,
+                    )
+                {
+                    break 'terrain GenResponse::Error {
+                        message: format!(
+                            "Terrain not placed: its noise_frequency {} is {} for {} octaves \
+                             over {} cells: (resolution / 2) x frequency x (2π/3)^(octaves - 1) \
+                             must stay under 2^62",
+                            p.noise_frequency,
+                            if p.noise_frequency.is_finite() {
+                                "too high"
+                            } else {
+                                "not a finite number"
+                            },
+                            p.noise_octaves.clamp(1, 32),
+                            p.resolution
+                        ),
+                    };
+                }
+                // noise-0.9 seeds its octaves from the seed upwards.
+                p.seed = p.seed.map(crate::terrain::noise_seed);
                 let (wid, name) =
                     placed_id("Terrain", &params.registry, &mut params.next_entity_id);
                 let color = match p.material {
@@ -3137,19 +3174,37 @@ fn process_gen_commands(
                     // Each terrain's noise generator once for every point.
                     let samplers: Vec<crate::terrain::TerrainSampler> =
                         terrains.iter().map(|(_, t, _)| t.sampler()).collect();
-                    let heights: Vec<[f32; 3]> = points
-                        .iter()
-                        .map(|[x, z]| {
-                            let holds = |(_, t, at): &(u64, crate::terrain::Terrain, Vec3)| {
-                                let half = t.size / 2.0;
-                                (x - at.x).abs() <= half.x && (z - at.z).abs() <= half.y
-                            };
-                            let i = terrains.iter().position(holds).unwrap_or(0);
-                            let y = samplers[i].height(Vec3::new(*x, 0.0, *z), terrains[i].2);
-                            [*x, y, *z]
-                        })
-                        .collect();
-                    GenResponse::TerrainHeights { heights }
+                    let mut heights: Vec<[f32; 3]> = Vec::with_capacity(points.len());
+                    let mut refused: Vec<String> = Vec::new();
+                    for [x, z] in &points {
+                        if !x.is_finite() || !z.is_finite() {
+                            refused.push(format!(
+                                "[{x}, {z}]: not a finite number (a coordinate past an f32's range reads as infinity)"
+                            ));
+                            continue;
+                        }
+                        let holds = |(_, t, at): &(u64, crate::terrain::Terrain, Vec3)| {
+                            let half = t.size / 2.0;
+                            (x - at.x).abs() <= half.x && (z - at.z).abs() <= half.y
+                        };
+                        let i = terrains.iter().position(holds).unwrap_or(0);
+                        let origin = terrains[i].2;
+                        match samplers[i].try_height(Vec3::new(*x, 0.0, *z), origin) {
+                            Some(y) => heights.push([*x, y, *z]),
+                            None => refused.push(match samplers[i].reach() {
+                                Some(reach) if (x - origin.x).abs() > reach.x => format!(
+                                    "[{x}, {z}]: beyond where the terrain's noise is defined, about {:.0} m from its middle along x",
+                                    reach.x
+                                ),
+                                Some(reach) if (z - origin.z).abs() > reach.y => format!(
+                                    "[{x}, {z}]: beyond where the terrain's noise is defined, about {:.0} m from its middle along z",
+                                    reach.y
+                                ),
+                                _ => format!("[{x}, {z}]: its height is not a finite number"),
+                            }),
+                        }
+                    }
+                    GenResponse::TerrainHeights { heights, refused }
                 } else {
                     GenResponse::Error {
                         message: "No terrain found in scene".to_string(),
@@ -3611,6 +3666,52 @@ fn process_gen_commands(
                 let mut entities_spawned = 0usize;
                 let mut notes = Vec::new();
 
+                // Refuse a terrain its noise cannot draw before placing
+                // anything, as gen_add_terrain does. Its size does not
+                // change these checks: the grid is always the same cells.
+                if generate_terrain
+                    && !matches!(
+                        spec.terrain.terrain_type,
+                        crate::worldgen::blockout::TerrainType::Flat
+                    )
+                {
+                    let tp = spec
+                        .terrain
+                        .to_terrain_params(bevy::math::Vec2::splat(50.0));
+                    if !tp.height_scale.is_finite() {
+                        break 'blockout GenResponse::Error {
+                            message: format!(
+                                "Blockout not applied: its terrain's verticality {} makes a \
+                                 height scale that is not a finite number of metres",
+                                spec.terrain.verticality
+                            ),
+                        };
+                    }
+                    if !crate::terrain::noise_covers_grid(
+                        tp.resolution,
+                        tp.noise_frequency,
+                        tp.noise_octaves,
+                    ) {
+                        break 'blockout GenResponse::Error {
+                            message: format!(
+                                "Blockout not applied: its terrain's roughness {} makes a noise \
+                                 frequency of {}, {} for its {} octaves over {} cells: \
+                                 (resolution / 2) x frequency x (2π/3)^(octaves - 1) must stay \
+                                 under 2^62",
+                                spec.terrain.roughness,
+                                tp.noise_frequency,
+                                if tp.noise_frequency.is_finite() {
+                                    "too high"
+                                } else {
+                                    "not a finite number"
+                                },
+                                tp.noise_octaves,
+                                tp.resolution
+                            ),
+                        };
+                    }
+                }
+
                 // Store the blockout as a resource
                 commands.insert_resource(crate::worldgen::CurrentBlockout { spec: spec.clone() });
 
@@ -3650,6 +3751,19 @@ fn process_gen_commands(
 
                     let mut tp = terrain_params.with_seed();
                     tp.material = material;
+                    // noise-0.9 seeds its octaves from the seed upwards.
+                    if let Some(seed) = tp.seed.filter(|s| *s > crate::terrain::MAX_SEED)
+                        && spec.terrain.noise_seed.is_some()
+                    {
+                        notes.push(format!(
+                            "its terrain's noise_seed is {}: a seed is clamped to {} at most, \
+                             the highest the noise builds all its octaves from ({seed} was \
+                             asked for)",
+                            crate::terrain::MAX_SEED,
+                            crate::terrain::MAX_SEED
+                        ));
+                    }
+                    tp.seed = tp.seed.map(crate::terrain::noise_seed);
 
                     let color = match tp.material {
                         crate::terrain::TerrainMaterial::Grass => Color::srgb(0.3, 0.6, 0.2),
@@ -15644,7 +15758,7 @@ mod tests {
             },
         );
         match r {
-            GenResponse::TerrainHeights { heights } => {
+            GenResponse::TerrainHeights { heights, .. } => {
                 let ys: Vec<f32> = heights.iter().map(|h| h[1]).collect();
                 assert_eq!(ys, vec![1.0, 5.0, 5.0], "{heights:?}");
             }
@@ -17273,7 +17387,7 @@ mod tests {
                 points: points.to_vec(),
             },
         ) {
-            GenResponse::TerrainHeights { heights } => heights.iter().map(|h| h[1]).collect(),
+            GenResponse::TerrainHeights { heights, .. } => heights.iter().map(|h| h[1]).collect(),
             other => panic!("{other:?}"),
         }
     }
@@ -17661,6 +17775,166 @@ mod tests {
         frame_done(v);
     }
 
+    /// `gen_add_terrain` refuses noise settings its noise cannot draw, and
+    /// says why; a seed at the top of its range is placed lower.
+    #[test]
+    fn a_terrain_whose_noise_cannot_be_drawn_is_refused() {
+        let (mut app, mut link) = lone_boat("terrain-noise-range");
+        let add = |v: serde_json::Value| GenCommand::AddTerrain(serde_json::from_value(v).unwrap());
+        // 1e39 is past f32, so infinity once read.
+        for (fields, word) in [
+            (
+                serde_json::json!({"noise_frequency": 1e39}),
+                "noise_frequency",
+            ),
+            (
+                serde_json::json!({"noise_frequency": 1e18}),
+                "noise_frequency",
+            ),
+            (serde_json::json!({"height_scale": 1e39}), "height_scale"),
+            (serde_json::json!({"height_scale": -1e39}), "height_scale"),
+        ] {
+            let mut spec = serde_json::json!({"size": [10.0, 10.0], "resolution": 8, "seed": 1});
+            spec.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let r = link.send(&mut app, add(spec));
+            assert!(
+                matches!(&r, GenResponse::Error { message } if message.contains(word)),
+                "{fields}: {r:?}"
+            );
+        }
+        let r = link.send(
+            &mut app,
+            add(serde_json::json!({
+                "size": [10.0, 10.0], "resolution": 8, "seed": u32::MAX, "noise_octaves": 32,
+            })),
+        );
+        let name = answer_name(&r).unwrap_or_else(|| panic!("{r:?}"));
+        app.update();
+        let seed = app
+            .world()
+            .get::<crate::terrain::Terrain>(live_named(&app, &name).unwrap())
+            .unwrap()
+            .seed;
+        // The most noise-0.9 builds its 32 octaves' sources from.
+        assert_eq!(seed, u32::MAX - 31);
+    }
+
+    /// The height query answers the points it can and refuses, with why,
+    /// a point that is not a number or lies beyond where the noise is
+    /// defined.
+    #[test]
+    fn the_height_query_refuses_a_point_it_cannot_answer() {
+        let (mut app, mut link) = lone_boat("terrain-far-point");
+        step(&mut app, &mut link, place("terrain", 0.0));
+        app.update();
+        let r = link.send(
+            &mut app,
+            GenCommand::QueryTerrainHeight {
+                points: vec![[1.0, 1.0], [f32::INFINITY, 0.0], [1e30, 0.0], [0.0, -1e30]],
+            },
+        );
+        let GenResponse::TerrainHeights { heights, .. } = &r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(heights.len(), 1, "{r:?}");
+        assert_eq!([heights[0][0], heights[0][2]], [1.0, 1.0]);
+        let said = format!("{r:?}");
+        assert!(said.contains("finite") && said.contains("beyond"), "{said}");
+    }
+
+    /// A blockout from `spec`'s terrain, on one region.
+    fn blockout_of(terrain: serde_json::Value) -> GenCommand {
+        let spec: crate::worldgen::BlockoutSpec = serde_json::from_value(serde_json::json!({
+            "terrain": terrain,
+            "regions": [{"id": "a", "bounds": {"center": [0.0, 0.0], "size": [24.0, 24.0]}}],
+        }))
+        .unwrap();
+        GenCommand::ApplyBlockout {
+            spec,
+            show_debug_volumes: false,
+            generate_terrain: true,
+            generate_paths: false,
+        }
+    }
+
+    /// The terrains in the scene.
+    fn terrains_in(app: &mut App) -> Vec<crate::terrain::Terrain> {
+        let mut q = app.world_mut().query::<&crate::terrain::Terrain>();
+        q.iter(app.world()).cloned().collect()
+    }
+
+    /// The blockout's terrain takes any seed: one its noise cannot build
+    /// all its octaves from is clamped, kept so, and the answer says so.
+    #[test]
+    fn the_blockout_terrain_takes_any_seed() {
+        let (mut app, mut link) = lone_boat("blockout-top-seed");
+        let r = step(
+            &mut app,
+            &mut link,
+            blockout_of(serde_json::json!({"terrain_type": "mountains", "noise_seed": u32::MAX})),
+        );
+        let GenResponse::BlockoutApplied { notes, .. } = &r else {
+            panic!("{r:?}");
+        };
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("clamped") && n.contains(&u32::MAX.to_string())),
+            "{notes:?}"
+        );
+        app.update();
+        let seeds: Vec<u32> = terrains_in(&mut app).iter().map(|t| t.seed).collect();
+        assert_eq!(seeds, [crate::terrain::MAX_SEED]);
+    }
+
+    /// A blockout whose terrain's noise cannot be drawn, its verticality or
+    /// its roughness past what the noise takes, places nothing and says why.
+    #[test]
+    fn a_blockout_terrain_its_noise_cannot_draw_is_refused() {
+        let (mut app, mut link) = lone_boat("blockout-noise-range");
+        for (terrain, word) in [
+            (
+                serde_json::json!({"terrain_type": "hills", "verticality": 1e39}),
+                "verticality",
+            ),
+            (
+                serde_json::json!({"terrain_type": "hills", "roughness": 1e39}),
+                "roughness",
+            ),
+            (
+                serde_json::json!({"terrain_type": "hills", "roughness": 1e20}),
+                "roughness",
+            ),
+            (
+                serde_json::json!({"terrain_type": "mountains", "roughness": -1e39}),
+                "roughness",
+            ),
+        ] {
+            let r = link.send(&mut app, blockout_of(terrain.clone()));
+            assert!(
+                matches!(&r, GenResponse::Error { message } if message.contains(word)),
+                "{terrain}: {r:?}"
+            );
+            app.update();
+            assert!(terrains_in(&mut app).is_empty(), "{terrain}");
+            assert!(
+                app.world()
+                    .get_resource::<crate::worldgen::CurrentBlockout>()
+                    .is_none(),
+                "{terrain}"
+            );
+        }
+        // A flat one reads no noise.
+        let r = step(
+            &mut app,
+            &mut link,
+            blockout_of(serde_json::json!({"terrain_type": "flat", "roughness": 1e39})),
+        );
+        assert!(!matches!(r, GenResponse::Error { .. }), "{r:?}");
+    }
+
     /// The height query and a primitive that follows the terrain read where
     /// the terrain is in the world: put under a parent that leaves it where
     /// it was, it answers the same heights.
@@ -17968,7 +18242,7 @@ mod tests {
             points: vec![[0.5, 0.5], [-1.0, 1.5]],
         };
         let heights = |r: &GenResponse| match r {
-            GenResponse::TerrainHeights { heights } => heights.clone(),
+            GenResponse::TerrainHeights { heights, .. } => heights.clone(),
             other => panic!("{other:?}"),
         };
         let (mut app, mut link) = lone_boat("terrain-query-undo-frame");
