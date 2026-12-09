@@ -80,12 +80,32 @@ export function startSessionClient() {
   let revision = 0;
   const peers = new Map(); // peerId -> { info, avatar, target }
   let statusTimer = null;
+  // What the status line shows: '' (nothing, or anything a file may
+  // replace), 'file', or 'held' (a disconnect, a rejected edit), which a
+  // file's line never replaces while it shows.
+  let statusKind = '';
+  // The socket closed: nothing more is fetched or said about files.
+  let closed = false;
 
-  function say(text, sticky = false) {
+  function say(text, sticky = false, kind = '') {
+    // Once disconnected, the line keeps saying so: a click or a prompt
+    // after the close does not replace it.
+    if (closed && statusKind === 'held' && kind !== 'held') return;
     statusEl.textContent = text;
     statusEl.style.display = text ? '' : 'none';
+    statusKind = text ? kind : '';
     if (statusTimer) clearTimeout(statusTimer);
-    if (text && !sticky) statusTimer = setTimeout(() => { statusEl.style.display = 'none'; }, 5000);
+    if (text && !sticky) {
+      statusTimer = setTimeout(() => {
+        statusEl.style.display = 'none';
+        statusKind = '';
+      }, 5000);
+    }
+  }
+
+  function sayAboutFile(text) {
+    if (closed || statusKind === 'held') return;
+    say(text, false, 'file');
   }
 
   function addChatLine(name, text, kind) {
@@ -103,6 +123,257 @@ export function startSessionClient() {
 
   function send(msg) {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  }
+
+  // ---- Mesh files: fetched over this socket by digest, drawn from blobs ----
+  //
+  // A host whose welcome carries an `asset_base` sends the mesh files its
+  // document names (`fetch_asset` → `asset_chunk`s). The viewer loads
+  // `asset_base + mesh_asset.path`; the base names no network location, and
+  // three's loading manager maps such a URL to the file's blob once it has
+  // arrived, else to an empty one that fails, so the viewer keeps its
+  // wireframe box and nothing is fetched from anywhere else.
+  //
+  // Each ask has its own number (`req`), echoed on every answer to it, so an
+  // answer to an ask this page dropped never ends a later one. Each chunk
+  // taken is acknowledged (`asset_ack`): the host sends only a few chunks
+  // past the last acknowledgement, and never more than its own queues hold.
+  // A host says an ask still waits (`asset_queued`) every so often until its
+  // first chunk goes. The fetches the host answered end when no chunk and
+  // no note came for any of them in two minutes, one never answered ends
+  // after ten, and each is cancelled at the host (`asset_cancel`), as is one
+  // whose chunk is refused. There is no limit in all: a slow link is slow.
+  // Acknowledgements and cancels carry the ask's number too. A file
+  // refused, given up on or ended is forgotten: a later spawn naming it, or
+  // a patch setting an entity's file to it, asks again; nothing else does
+  // (a recolour keeps the file). Once the socket closes, nothing more is
+  // asked or said.
+  //
+  // The bytes are checked against the digest with `crypto.subtle` where the
+  // page has it (localhost, https, the relay's page). On plain http over a
+  // network it has none, and the file is drawn after its chunks arrived in
+  // order and add up to `total`, unhashed: there the page, this script and
+  // three.js come from the host over the same unauthenticated channel as
+  // the bytes, so whoever could swap the bytes could swap the check too.
+  // The host hashes each file before it sends it.
+  const FILE_FETCHES = 2;
+  const FILE_RETRIES = 3;
+  const FILE_RETRY_MS = 1000;
+  // With no chunk and no note for any file on its way, the answered fetches
+  // end after two minutes: longer than the host's 90 s, so the host's clock
+  // runs out first (its word can wait behind a frame being written, and on
+  // a very slow link this page ends first; the file is dropped either way).
+  // Both files come over one socket, so one's chunks
+  // keep the other alive. An ask never answered at all ends after ten.
+  const FILE_IDLE_MS = 120 * 1000;
+  const FILE_UNANSWERED_MS = 10 * 60 * 1000;
+  const FILE_MAX_BYTES = 64 * 1024 * 1024;
+  const files = {
+    base: null,
+    seen: new Set(), // wanted, on its way, or drawn
+    waiting: [],
+    out: new Map(), // digest -> { req, total, parts: [], got, asked, answered }
+    life: null, // the last chunk or note for any file on its way
+    nextReq: 0,
+    busy: new Map(), // digest -> retries so far
+    urls: new Map(), // base + '<digest>.glb' -> blob URL
+  };
+  THREE.DefaultLoadingManager.setURLModifier((url) => {
+    if (!files.base || !url.startsWith(files.base)) return url;
+    return files.urls.get(url) || 'data:application/octet-stream;base64,';
+  });
+
+  function servedDigest(mesh) {
+    const d = mesh && mesh.sha256;
+    return typeof d === 'string' && /^[0-9a-f]{64}$/.test(d) && mesh.path === `${d}.glb` ? d : null;
+  }
+
+  function wantFile(mesh) {
+    const d = servedDigest(mesh);
+    if (!files.base || !d || files.seen.has(d)) return;
+    files.seen.add(d);
+    files.waiting.push(d);
+  }
+
+  // Only what a batch names afresh, read before it is applied: an entity
+  // spawned with a file, or a patch setting an entity's file to another
+  // than it has (a recolour keeps the file).
+  function wantFilesOfOps(ops) {
+    for (const op of ops || []) {
+      const [variant, body] = Object.entries(op)[0] || [];
+      if (variant === 'SpawnEntity') wantFile(body.entity.mesh_asset);
+      else if (variant === 'ModifyEntity') {
+        const had = viewer?.entitiesById.get(String(body.id))?.def.mesh_asset;
+        const mesh = body.patch.mesh_asset;
+        if (servedDigest(mesh) !== servedDigest(had)) wantFile(mesh);
+      } else if (variant === 'Batch') wantFilesOfOps(body.ops);
+    }
+    pumpFiles();
+  }
+
+  // A whole world (a welcome or a snapshot) spawns every entity afresh.
+  function wantFilesOfWorld(world) {
+    for (const e of world.entities || []) wantFile(e.mesh_asset);
+    pumpFiles();
+  }
+
+  function pumpFiles() {
+    if (closed) return;
+    while (files.out.size < FILE_FETCHES && files.waiting.length) {
+      const d = files.waiting.shift();
+      const req = (files.nextReq = (files.nextReq + 1) >>> 0);
+      files.out.set(d, { req, total: null, parts: [], got: 0, asked: Date.now(), answered: false });
+      send({ type: 'fetch_asset', sha256: d, req });
+    }
+  }
+
+  // The ask on its way for `d` that an answer numbered `req` is for.
+  function asked(d, req) {
+    const f = files.out.get(d);
+    return f && f.req === req ? f : null;
+  }
+
+  // A file that will not be drawn: said on the page, and forgotten. One
+  // still on its way is cancelled at the host, which frees its place.
+  function dropFile(d, why) {
+    const out = files.out.get(d);
+    if (out) send({ type: 'asset_cancel', sha256: d, req: out.req });
+    files.out.delete(d);
+    files.seen.delete(d);
+    files.busy.delete(d);
+    console.warn(`session file ${d} not drawn: ${why}`);
+    sayAboutFile('A mesh file from the host could not be used; its placeholder stays');
+    pumpFiles();
+  }
+
+  function fileQueued(msg) {
+    const f = asked(msg.sha256, msg.req);
+    if (!f) return;
+    f.answered = true;
+    files.life = Date.now();
+  }
+
+  async function fileChunk(msg) {
+    const d = msg.sha256;
+    const f = asked(d, msg.req);
+    if (!f) return;
+    // Decoded first: a chunk that is not base64 is no sign of life, as in Gen.
+    let bytes;
+    try {
+      bytes = Uint8Array.from(atob(msg.data), (c) => c.charCodeAt(0));
+    } catch {
+      return dropFile(d, 'a chunk is not base64');
+    }
+    f.answered = true;
+    files.life = Date.now();
+    if (f.total === null) {
+      if (msg.total > FILE_MAX_BYTES) return dropFile(d, 'over the size limit');
+      f.total = msg.total;
+    }
+    if (msg.total !== f.total) return dropFile(d, 'its chunks disagree on its size');
+    if (msg.offset !== f.got) return dropFile(d, 'a chunk arrived out of order');
+    if (f.got + bytes.length > f.total) return dropFile(d, 'more bytes than it said');
+    f.parts.push(bytes);
+    f.got += bytes.length;
+    send({ type: 'asset_ack', sha256: d, req: f.req, received: f.got });
+    if (f.got < f.total) return;
+    // The last acknowledgement freed the host's place: nothing to cancel.
+    files.out.delete(d);
+    let url;
+    try {
+      const blob = new Blob(f.parts, { type: 'model/gltf-binary' });
+      if (globalThis.crypto && crypto.subtle) {
+        const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
+        const hex = Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('');
+        if (hex !== d) return dropFile(d, `its bytes hash to ${hex}`);
+      }
+      if (closed) return;
+      url = URL.createObjectURL(blob);
+    } catch (e) {
+      // Out of memory, say: forgotten, and the place refilled.
+      return dropFile(d, `it could not be kept (${e})`);
+    }
+    files.urls.set(`${files.base}${d}.glb`, url);
+    redrawFile(d);
+    pumpFiles();
+  }
+
+  function fileUnavailable(msg) {
+    const d = msg.sha256;
+    // About nothing this page is fetching, an earlier ask of it, or a name
+    // it never sent: not the host's word on any file here.
+    if (!asked(d, msg.req)) return;
+    files.out.delete(d);
+    const tries = files.busy.get(d) || 0;
+    if (msg.retry && tries < FILE_RETRIES) {
+      files.busy.set(d, tries + 1);
+      setTimeout(() => {
+        if (files.seen.has(d) && !files.out.has(d)) files.waiting.unshift(d);
+        pumpFiles();
+      }, FILE_RETRY_MS);
+      pumpFiles();
+      return;
+    }
+    dropFile(d, `the host did not send it (${msg.reason})`);
+  }
+
+  const fileSweep = setInterval(() => {
+    if (closed) return;
+    const now = Date.now();
+    const idle = files.life !== null && now - files.life >= FILE_IDLE_MS;
+    for (const [d, f] of [...files.out]) {
+      if (!f.answered) {
+        if (now - f.asked >= FILE_UNANSWERED_MS) dropFile(d, 'the host never answered');
+      } else if (idle) {
+        dropFile(d, 'nothing arrived for two minutes');
+      }
+    }
+  }, 5000);
+
+  // The socket closed: nothing on its way is waited for, nothing more is
+  // asked for, and the status line keeps what the close said.
+  function closeFiles() {
+    closed = true;
+    clearInterval(fileSweep);
+    files.out.clear();
+    files.waiting.length = 0;
+  }
+
+  // Each entity naming the file loads it again: a local patch re-setting its
+  // own `mesh_asset`, which makes the viewer rebuild it. It changes no
+  // document state here (the revision and edits are this script's). The
+  // rebuild makes a new record, so a selection or a drag on the old one
+  // moves to it.
+  function redrawFile(d) {
+    if (!viewer) return;
+    const ops = [];
+    for (const rec of viewer.entitiesById.values()) {
+      if (servedDigest(rec.def.mesh_asset) === d) {
+        ops.push({ ModifyEntity: { id: rec.def.id, patch: { mesh_asset: rec.def.mesh_asset } } });
+      }
+    }
+    if (!ops.length) return;
+    viewer.applyOps(ops);
+    const fresh = (rec) => rec && viewer.entitiesById.get(String(rec.def.id));
+    // The new record is built from the committed transform; a drag (or a
+    // change not yet echoed) lives on the old object, so it is carried
+    // over, and a release without another move submits where it was left.
+    const carry = (from, to) => {
+      to.object.position.copy(from.object.position);
+      to.object.quaternion.copy(from.object.quaternion);
+      to.object.scale.copy(from.object.scale);
+    };
+    const selected = fresh(edit.selected);
+    if (selected && selected !== edit.selected) {
+      carry(edit.selected, selected);
+      edit.selected = selected;
+      edit.helper?.setFromObject(selected.object);
+    }
+    const dragged = edit.drag && fresh(edit.drag.rec);
+    if (dragged && dragged !== edit.drag.rec) {
+      if (dragged !== selected) carry(edit.drag.rec, dragged);
+      edit.drag.rec = dragged;
+    }
   }
 
   // ---- Direct editing (editor role): select, drag, rotate, scale, delete ----
@@ -329,7 +600,10 @@ export function startSessionClient() {
         revision = msg.revision;
         edit.role = msg.role === 'editor' || msg.role === 'host' ? 'editor' : 'guest';
         hudSession.textContent = msg.session.name;
-        viewer = createWorldViewer(el('scene'), msg.world, { assetBase: msg.asset_base || null });
+        // As the viewer reads it: ended with one `/`.
+        files.base = msg.asset_base ? String(msg.asset_base).replace(/\/?$/, '/') : null;
+        viewer = createWorldViewer(el('scene'), msg.world, { assetBase: files.base });
+        wantFilesOfWorld(msg.world);
         setupEditing();
         for (const peer of msg.peers) {
           if (peer.id === myPeerId) continue;
@@ -355,13 +629,18 @@ export function startSessionClient() {
           break;
         }
         revision = msg.revision;
+        // Against the records before the ops: a patch that keeps a file
+        // names nothing afresh.
+        wantFilesOfOps(msg.ops);
         viewer.applyOps(msg.ops);
         break;
       }
       case 'snapshot': {
         clearSelection();
         if (viewer) viewer.dispose();
-        viewer = createWorldViewer(el('scene'), msg.world, {});
+        // The files that arrived draw at once; new ones are asked for.
+        viewer = createWorldViewer(el('scene'), msg.world, { assetBase: files.base });
+        wantFilesOfWorld(msg.world);
         revision = msg.revision;
         // Re-add avatars to the new scene.
         for (const p of peers.values()) viewer.scene.add(p.avatar);
@@ -402,7 +681,9 @@ export function startSessionClient() {
         addChatLine(msg.from.name, msg.text, msg.kind);
         break;
       case 'reject':
-        say(`Edit rejected: ${msg.reason}`);
+        // Held for its while: the files the resync asks again for do not
+        // replace it.
+        say(`Edit rejected: ${msg.reason}`, false, 'held');
         // Our optimistic edit diverged; take the authoritative state.
         send({ type: 'resync' });
         break;
@@ -412,6 +693,15 @@ export function startSessionClient() {
         if (ws) ws.close();
         break;
       case 'pong':
+        break;
+      case 'asset_chunk':
+        fileChunk(msg);
+        break;
+      case 'asset_unavailable':
+        fileUnavailable(msg);
+        break;
+      case 'asset_queued':
+        fileQueued(msg);
         break;
       default:
         break;
@@ -434,8 +724,9 @@ export function startSessionClient() {
       handle(msg);
     };
     ws.onclose = () => {
+      closeFiles();
       if (joinOverlay.style.display !== 'none') return; // failed before join
-      say('Disconnected — reload to rejoin', true);
+      say('Disconnected — reload to rejoin', true, 'held');
       for (const id of [...peers.keys()]) removePeer(id);
     };
     ws.onerror = () => {
@@ -504,6 +795,7 @@ export function startSessionClient() {
     get viewer() { return viewer; },
     get revision() { return revision; },
     get role() { return edit.role; },
+    get files() { return { drawn: [...files.urls.keys()], asked: [...files.seen], outstanding: files.out.size, closed }; },
     selectByName(name) {
       const rec = viewer?.entities.get(name);
       if (rec) select(rec);
