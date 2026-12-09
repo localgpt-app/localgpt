@@ -706,7 +706,7 @@ impl Tool for GenQueryTerrainHeightTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_query_terrain_height".to_string(),
-            description: "Query terrain height at one or more (x, z) coordinates. Returns the world Y height for each point, enabling accurate entity placement on terrain. With several terrains, a point samples the latest one whose area holds it, else the latest.".to_string(),
+            description: "Query terrain height at one or more (x, z) coordinates. Returns the world Y of the surface the terrain's mesh draws at each point, read unturned and unscaled, for placing entities on it. With several terrains, a point samples the latest one whose area holds it; a point outside every terrain gets the latest terrain's surface continued beyond its edge. A terrain loaded from a folder is not seen: only one placed since.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

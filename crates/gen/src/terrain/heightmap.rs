@@ -137,27 +137,87 @@ pub struct Terrain {
 }
 
 impl Terrain {
-    /// Sample the terrain height at a given world XZ coordinate.
+    /// The height of the drawn surface under a world XZ coordinate: the
+    /// mesh's vertex heights at its grid points, and between them the
+    /// triangle of the cell that holds the point, as `generate_terrain_mesh`
+    /// splits it. Beyond the terrain's area the same grid goes on. Only the
+    /// transform's translation is read.
     pub fn sample_height(&self, world_pos: Vec3, terrain_transform: &Transform) -> f32 {
         if matches!(self.noise_type, NoiseType::Flat) {
             return terrain_transform.translation.y;
         }
-
-        let local_pos = world_pos - terrain_transform.translation;
-        let nx = local_pos.x * self.noise_frequency;
-        let nz = local_pos.z * self.noise_frequency;
-
-        let fbm_perlin: Fbm<Perlin> = Fbm::new(self.seed).set_octaves(self.noise_octaves);
-        let fbm_simplex: Fbm<SuperSimplex> = Fbm::new(self.seed).set_octaves(self.noise_octaves);
-
-        let noise_value = match self.noise_type {
-            NoiseType::Perlin => fbm_perlin.get([nx as f64, nz as f64]),
-            NoiseType::Simplex => fbm_simplex.get([nx as f64, nz as f64]),
-            NoiseType::Flat => 0.0,
+        let resolution = self.resolution.max(1);
+        let noise = HeightNoise::new(
+            self.noise_type,
+            self.seed,
+            self.noise_octaves,
+            self.noise_frequency,
+            self.height_scale,
+            resolution,
+        );
+        // Grid coordinates, as the mesh lays its vertices.
+        let local = world_pos - terrain_transform.translation;
+        let step = self.size / resolution as f32;
+        let gx = (local.x + self.size.x / 2.0) / step.x;
+        let gz = (local.z + self.size.y / 2.0) / step.y;
+        let (x0, z0) = (gx.floor(), gz.floor());
+        let (fx, fz) = (gx - x0, gz - z0);
+        let corner = |dx: f32, dz: f32| noise.at(x0 + dx, z0 + dz);
+        // The cell's two triangles share the diagonal from its top right
+        // to its bottom left corner.
+        let height = if fx + fz <= 1.0 {
+            let (tl, tr, bl) = (corner(0.0, 0.0), corner(1.0, 0.0), corner(0.0, 1.0));
+            tl + fx * (tr - tl) + fz * (bl - tl)
+        } else {
+            let (tr, bl, br) = (corner(1.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0));
+            br + (1.0 - fx) * (bl - br) + (1.0 - fz) * (tr - br)
         };
-
-        let height = ((noise_value as f32 + 1.0) / 2.0) * self.height_scale;
         height + terrain_transform.translation.y
+    }
+}
+
+/// A terrain's noise, by grid point: the one function the mesh's vertices
+/// and the height query both read, so they agree.
+struct HeightNoise {
+    noise_type: NoiseType,
+    perlin: Fbm<Perlin>,
+    simplex: Fbm<SuperSimplex>,
+    frequency: f32,
+    height_scale: f32,
+    half_res: f32,
+}
+
+impl HeightNoise {
+    fn new(
+        noise_type: NoiseType,
+        seed: u32,
+        octaves: usize,
+        frequency: f32,
+        height_scale: f32,
+        resolution: u32,
+    ) -> Self {
+        Self {
+            noise_type,
+            perlin: Fbm::new(seed).set_octaves(octaves),
+            simplex: Fbm::new(seed).set_octaves(octaves),
+            frequency,
+            height_scale,
+            half_res: resolution as f32 / 2.0,
+        }
+    }
+
+    /// The height at grid point (x, z), counted from the terrain's corner
+    /// in cells: the noise is scaled by the cell, not the metre.
+    fn at(&self, x: f32, z: f32) -> f32 {
+        let nx = (x - self.half_res) * self.frequency;
+        let nz = (z - self.half_res) * self.frequency;
+        let noise_value = match self.noise_type {
+            NoiseType::Perlin => self.perlin.get([nx as f64, nz as f64]),
+            NoiseType::Simplex => self.simplex.get([nx as f64, nz as f64]),
+            NoiseType::Flat => return 0.0,
+        };
+        // Map from [-1, 1] to [0, height_scale]
+        ((noise_value as f32 + 1.0) / 2.0) * self.height_scale
     }
 }
 
@@ -244,26 +304,17 @@ fn generate_heightmap(params: &TerrainParams, seed: u32) -> Vec<f32> {
         return heights;
     }
 
-    // Create noise generators with FBm octaves for both types
-    let fbm_perlin: Fbm<Perlin> = Fbm::new(seed).set_octaves(params.noise_octaves);
-    let fbm_simplex: Fbm<SuperSimplex> = Fbm::new(seed).set_octaves(params.noise_octaves);
-
-    let half_res = resolution as f32 / 2.0;
-
+    let noise = HeightNoise::new(
+        params.noise_type,
+        seed,
+        params.noise_octaves,
+        params.noise_frequency,
+        params.height_scale,
+        resolution,
+    );
     for z in 0..=resolution {
         for x in 0..=resolution {
-            let nx = (x as f32 - half_res) * params.noise_frequency;
-            let nz = (z as f32 - half_res) * params.noise_frequency;
-
-            let noise_value = match params.noise_type {
-                NoiseType::Perlin => fbm_perlin.get([nx as f64, nz as f64]),
-                NoiseType::Simplex => fbm_simplex.get([nx as f64, nz as f64]),
-                NoiseType::Flat => 0.0,
-            };
-
-            // Map from [-1, 1] to [0, height_scale]
-            let height = ((noise_value as f32 + 1.0) / 2.0) * params.height_scale;
-            heights[(z * (resolution + 1) + x) as usize] = height;
+            heights[(z * (resolution + 1) + x) as usize] = noise.at(x as f32, z as f32);
         }
     }
 
@@ -503,5 +554,88 @@ mod tests {
         let transform = Transform::from_xyz(0.0, 5.0, 0.0);
         let height = terrain.sample_height(Vec3::new(10.0, 0.0, 10.0), &transform);
         assert_eq!(height, 5.0);
+    }
+
+    /// The height of the drawn surface at local (x, z): the triangle of
+    /// the mesh's cell that holds it, as `generate_terrain_mesh` splits it.
+    fn mesh_height(positions: &[[f32; 3]], p: &TerrainParams, x: f32, z: f32) -> f32 {
+        let res = p.resolution as f32;
+        let step = p.size / res;
+        let gx = ((x + p.size.x / 2.0) / step.x).clamp(0.0, res);
+        let gz = ((z + p.size.y / 2.0) / step.y).clamp(0.0, res);
+        let (cx, cz) = (gx.floor().min(res - 1.0), gz.floor().min(res - 1.0));
+        let (fx, fz) = (gx - cx, gz - cz);
+        let at = |dx: u32, dz: u32| {
+            let i = (cz as u32 + dz) * (p.resolution + 1) + cx as u32 + dx;
+            positions[i as usize][1]
+        };
+        let (tl, tr, bl, br) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+        if fx + fz <= 1.0 {
+            tl + fx * (tr - tl) + fz * (bl - tl)
+        } else {
+            br + (1.0 - fx) * (bl - br) + (1.0 - fz) * (tr - br)
+        }
+    }
+
+    #[test]
+    fn a_height_query_is_the_drawn_surface() {
+        for (noise_type, resolution, size) in [
+            (NoiseType::Perlin, 16, Vec2::new(40.0, 30.0)),
+            (NoiseType::Simplex, 8, Vec2::new(100.0, 100.0)),
+            (NoiseType::Perlin, 128, Vec2::new(100.0, 100.0)),
+        ] {
+            let params = TerrainParams {
+                noise_type,
+                resolution,
+                size,
+                seed: Some(7),
+                position: Vec3::new(10.0, 2.0, -5.0),
+                ..default()
+            };
+            let mesh = generate_terrain_mesh(&params);
+            let positions = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .and_then(|a| a.as_float3())
+                .unwrap()
+                .to_vec();
+            let terrain = Terrain {
+                size,
+                resolution,
+                height_scale: params.height_scale,
+                noise_type,
+                noise_frequency: params.noise_frequency,
+                noise_octaves: params.noise_octaves,
+                seed: 7,
+            };
+            let at = Transform::from_translation(params.position);
+            // At every vertex, the vertex's height.
+            for [x, y, z] in &positions {
+                let world = at.translation + Vec3::new(*x, 0.0, *z);
+                let h = terrain.sample_height(world, &at);
+                assert!(
+                    (h - (y + 2.0)).abs() < 1e-3,
+                    "{noise_type:?} at ({x}, {z}): query {h}, mesh {}",
+                    y + 2.0
+                );
+            }
+            // Between them, the triangle that draws the point.
+            let step = size / resolution as f32;
+            for (i, [x, _, z]) in positions.iter().enumerate().step_by(3) {
+                let (x, z) = (
+                    x + step.x * (0.25 + (i % 5) as f32 * 0.1),
+                    z + step.y * (0.6 - (i % 7) as f32 * 0.07),
+                );
+                if x > size.x / 2.0 || z > size.y / 2.0 {
+                    continue;
+                }
+                let world = at.translation + Vec3::new(x, 0.0, z);
+                let h = terrain.sample_height(world, &at);
+                let drawn = mesh_height(&positions, &params, x, z) + 2.0;
+                assert!(
+                    (h - drawn).abs() < 1e-3,
+                    "{noise_type:?} between vertices at ({x}, {z}): query {h}, drawn {drawn}"
+                );
+            }
+        }
     }
 }
