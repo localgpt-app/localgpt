@@ -173,14 +173,17 @@ and never from a world's `assets/`: save a world to keep its files.
 An undo or a redo brings a terrain, a path and a foliage patch back with what
 their placing tool made beside the mesh, kept in memory beside the undo
 history and not saved: the terrain's parameters, so `gen_query_terrain_height`
-answers from that terrain and terrain followers (NPCs, and primitives placed
-with `gen_spawn_primitive` or `gen_spawn_batch`, which follow the height of
-the scene's only terrain) stand on it; a path's `Path` marker with its width
-and a patch's `Foliage` marker with its kind, which the save reads. A loaded
-world does not get these: its terrain, paths and foliage patches draw from
-their files, but the saved record holds none of the placing tool's settings,
-so the height query and terrain followers do not see a loaded terrain at all;
-one placed after the load is seen.
+answers from that terrain, terrain followers (NPCs, and primitives placed with
+`gen_spawn_primitive` or `gen_spawn_batch`, which follow the height of the
+scene's only terrain) stand on it, and its collider is built from them, so it
+is solid without waiting for its file to load; a path's `Path` marker with its
+width and a patch's `Foliage` marker with its kind, which the save reads. A
+loaded world does not get these: its terrain, paths and foliage patches draw
+from their files, but the saved record holds none of the placing tool's
+settings, so the height query and terrain followers do not see a loaded
+terrain at all; one placed after the load is seen. A loaded terrain still
+collides through what it draws: its mesh file once that loads, or a flat one's
+plane, whose box collider for now covers only the middle half of each side.
 
 Water, flat terrain and the blockout's region volumes and hero slots are the
 format's own shapes (a plane, a box), so they are saved whole; water's waves
