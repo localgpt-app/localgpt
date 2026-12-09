@@ -2823,6 +2823,17 @@ fn process_gen_commands(
 
             // Tier 12: Terrain & Landscape (P3)
             GenCommand::AddTerrain(p) => 'terrain: {
+                // A side of 0 has no area to draw or to stand on, and its
+                // heights would divide by it.
+                if !(p.size.x > 0.0 && p.size.y > 0.0 && p.size.is_finite()) {
+                    break 'terrain GenResponse::Error {
+                        message: format!(
+                            "Terrain not placed: its size must be two positive numbers of \
+                             metres [x, z], not [{}, {}]",
+                            p.size.x, p.size.y
+                        ),
+                    };
+                }
                 let mut p = p.with_seed();
                 p.resolution = p.resolution.clamp(1, crate::terrain::MAX_RESOLUTION);
                 let (wid, name) =
@@ -3057,18 +3068,21 @@ fn process_gen_commands(
                     .collect();
                 terrains.sort_by_key(|(id, ..)| std::cmp::Reverse(*id));
                 if !terrains.is_empty() {
+                    // Each terrain's noise generator once for every point.
+                    let samplers: Vec<crate::terrain::TerrainSampler> =
+                        terrains.iter().map(|(_, t, _)| t.sampler()).collect();
                     let heights: Vec<[f32; 3]> = points
                         .iter()
                         .map(|[x, z]| {
                             let holds =
-                                |(_, t, at): &&(u64, &crate::terrain::Terrain, &Transform)| {
+                                |(_, t, at): &(u64, &crate::terrain::Terrain, &Transform)| {
                                     let half = t.size / 2.0;
                                     (x - at.translation.x).abs() <= half.x
                                         && (z - at.translation.z).abs() <= half.y
                                 };
-                            let (_, terrain, transform) =
-                                terrains.iter().find(holds).unwrap_or(&terrains[0]);
-                            let y = terrain.sample_height(Vec3::new(*x, 0.0, *z), transform);
+                            let i = terrains.iter().position(holds).unwrap_or(0);
+                            let y = samplers[i]
+                                .height(Vec3::new(*x, 0.0, *z), terrains[i].2.translation);
                             [*x, y, *z]
                         })
                         .collect();
@@ -17217,24 +17231,42 @@ mod tests {
         let early = answer_name(&step(&mut app, &mut link, terrain(0.0, 1, 30.0))).unwrap();
         let late = answer_name(&step(&mut app, &mut link, terrain(10.0, 2, 4.0))).unwrap();
         app.update();
-        // Only the early one, both, only the late one.
-        let points = [[-8.0, 2.0], [5.0, -3.0], [18.0, 4.0]];
+        // Only the early one, both, only the late one: grid points of the
+        // terrains that hold them (a cell is 2.5 m).
+        let points = [[-7.5, 2.5], [5.0, -2.5], [17.5, 5.0]];
+        // The height of the vertex the terrain's drawn mesh has at a point.
         let sample = |app: &App, name: &str, [x, z]: [f32; 2]| {
             let e = live_named(app, name).unwrap();
             let w = app.world();
-            let t = w.get::<crate::terrain::Terrain>(e).unwrap();
-            t.sample_height(Vec3::new(x, 0.0, z), w.get::<Transform>(e).unwrap())
+            let at = w.get::<Transform>(e).unwrap().translation;
+            let child = w.get::<Children>(e).unwrap()[0];
+            let mesh = w
+                .resource::<Assets<Mesh>>()
+                .get(&w.get::<Mesh3d>(child).unwrap().0)
+                .unwrap();
+            let positions = mesh
+                .attribute(Mesh::ATTRIBUTE_POSITION)
+                .and_then(|a| a.as_float3())
+                .unwrap();
+            let p = positions
+                .iter()
+                .find(|p| (p[0] + at.x - x).abs() < 1e-4 && (p[2] + at.z - z).abs() < 1e-4)
+                .expect("a grid point");
+            p[1] + at.y
         };
         let want = terrain_heights(&mut app, &mut link, &points);
-        assert_eq!(
-            want,
-            vec![
-                sample(&app, &early, points[0]),
-                sample(&app, &late, points[1]),
-                sample(&app, &late, points[2]),
-            ]
+        let drawn = [
+            sample(&app, &early, points[0]),
+            sample(&app, &late, points[1]),
+            sample(&app, &late, points[2]),
+        ];
+        for (got, drawn) in want.iter().zip(drawn) {
+            assert!((got - drawn).abs() < 1e-4, "{want:?}, drawn {drawn}");
+        }
+        assert!(
+            (sample(&app, &early, points[1]) - want[1]).abs() > 0.01,
+            "the two differ"
         );
-        assert_ne!(sample(&app, &early, points[1]), want[1], "the two differ");
         let mut check = |app: &mut App, link: &mut CommandLink, when: &str| {
             app.update();
             let now = terrain_heights(app, link, &points);
@@ -17466,6 +17498,24 @@ mod tests {
             check(&mut app, "after the parent's creation replace undone");
         }
         frame_done(v);
+    }
+
+    /// A terrain with a side of 0, or one not finite, is refused with why.
+    #[test]
+    fn a_terrain_without_area_is_refused() {
+        let (mut app, mut link) = lone_boat("terrain-zero-side");
+        for size in [[0.0, 10.0], [10.0, 0.0], [-4.0, 10.0]] {
+            let r = link.send(
+                &mut app,
+                GenCommand::AddTerrain(
+                    serde_json::from_value(serde_json::json!({ "size": size })).unwrap(),
+                ),
+            );
+            assert!(
+                matches!(&r, GenResponse::Error { message } if message.contains("size")),
+                "{size:?}: {r:?}"
+            );
+        }
     }
     /// The blockout's hilly terrain, its paths and the trees a region is
     /// populated with are mesh files too; the trees share one.
