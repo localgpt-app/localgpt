@@ -18,6 +18,19 @@
 //! silhouette, so coverage is the projected box's, and a mesh asset, whose
 //! size the document does not state, is counted and left unmeasured.
 //!
+//! One rule, [`OVERLAP`], asks whether two shapes, not their boxes, share
+//! space, and it is the only rule that samples. It compares only the shapes
+//! this module can test a point against exactly (a cuboid, a sphere, a
+//! cylinder, a capsule, a cone: never a torus, pyramid, tetrahedron,
+//! icosahedron, wedge, prism, plane or mesh), and only two things that each
+//! rest on something: a ground, or another solid's top face. So it says
+//! nothing of a thing that floats, of one with no ground and no support under
+//! it, of one sunk into what holds it, or of one wholly inside another. For
+//! two unrotated cuboids its numbers are arithmetic. For any other pair a
+//! fixed grid decides whether to report, and it reports only what the grid
+//! proves, so near a threshold it stays silent, and it says "partly inside"
+//! with no depth, since a grid's depth is not exact.
+//!
 //! The codes are listed in [`RULES`]; the package guide and the user
 //! documentation are held to that list by tests.
 
@@ -67,6 +80,7 @@ pub const SHOT_TIMING: &str = "shot-timing";
 pub const DUPLICATE: &str = "duplicate";
 pub const TINY_WORLD: &str = "tiny-world";
 pub const SUNK: &str = "sunk";
+pub const OVERLAP: &str = "overlap";
 pub const CARRIED_NOT_RUN: &str = "carried-not-run";
 pub const NOTHING_TO_DRAW: &str = "nothing-to-draw";
 
@@ -123,6 +137,11 @@ pub const RULES: &[Rule] = &[
         code: SUNK,
         severity: Severity::Note,
         what: "a shape's centre is at the top of the ground under it, so half of it is below: a position is a shape's centre",
+    },
+    Rule {
+        code: OVERLAP,
+        severity: Severity::Note,
+        what: "two things that each rest on something share space: one was put into the other",
     },
     Rule {
         code: CARRIED_NOT_RUN,
@@ -1117,6 +1136,7 @@ fn measure(manifest: &wt::WorldManifest) -> Report {
     lint_line(&cameras, manifest, out);
     lint_duplicates(&world, out);
     lint_ground(&world, out);
+    lint_overlaps(&world, out);
     lint_scale(&world, out);
     for placed in &world {
         out.extend(carried_not_run(placed.entity));
@@ -1390,8 +1410,9 @@ fn lint_line(cameras: &[Camera<'_>], manifest: &wt::WorldManifest, out: &mut Vec
     }
 }
 
-/// Two boxes' shared volume over the volume they span together.
-fn overlap(a: &[V3; 2], b: &[V3; 2]) -> f64 {
+/// How alike two boxes are: their shared volume over the volume they span
+/// together.
+fn likeness(a: &[V3; 2], b: &[V3; 2]) -> f64 {
     let mut shared = 1.0;
     let (mut va, mut vb) = (1.0, 1.0);
     for axis in 0..3 {
@@ -1407,22 +1428,24 @@ fn overlap(a: &[V3; 2], b: &[V3; 2]) -> f64 {
     shared / (va + vb - shared)
 }
 
-fn lint_duplicates(world: &[Placed<'_>], out: &mut Vec<Diagnostic>) {
+/// Whether two entities are one thing spawned twice: the same kind of
+/// shape, in boxes this alike.
+fn duplicates(a: &Placed<'_>, b: &Placed<'_>) -> bool {
     /// Boxes this alike are one thing spawned twice.
     const SAME: f64 = 0.9;
+    match (&a.entity.shape, &b.entity.shape, &a.bounds, &b.bounds) {
+        (Some(sa), Some(sb), Some(ba), Some(bb)) => {
+            sa.kind() == sb.kind() && likeness(ba, bb) >= SAME
+        }
+        _ => false,
+    }
+}
+
+fn lint_duplicates(world: &[Placed<'_>], out: &mut Vec<Diagnostic>) {
     let shaped: Vec<&Placed<'_>> = world.iter().filter(|p| p.bounds.is_some()).collect();
     for (i, a) in shaped.iter().enumerate() {
         for b in &shaped[i + 1..] {
-            let (Some(sa), Some(sb)) = (&a.entity.shape, &b.entity.shape) else {
-                continue;
-            };
-            if sa.kind() != sb.kind() {
-                continue;
-            }
-            let (Some(ba), Some(bb)) = (&a.bounds, &b.bounds) else {
-                continue;
-            };
-            if overlap(ba, bb) >= SAME {
+            if let (Some(shape), true) = (&a.entity.shape, duplicates(a, b)) {
                 out.push(Diagnostic::new(
                     DUPLICATE,
                     &[a.name(), b.name()],
@@ -1430,13 +1453,313 @@ fn lint_duplicates(world: &[Placed<'_>], out: &mut Vec<Diagnostic>) {
                         "{} and {} are the same {} in the same place",
                         a.name(),
                         b.name(),
-                        sa.kind()
+                        shape.kind()
                     ),
                     format!("delete one, or move {}", b.name()),
                 ));
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The ground, and what rests on it
+// ---------------------------------------------------------------------------
+
+/// The ground is anything flat and wide: no thicker than this, and at least
+/// this much floor, in metres.
+const FLAT: f64 = 0.5;
+const WIDE: f64 = 4.0;
+/// How near the top face a centre is to be on it: 2 cm, or 2% of the shape's
+/// height when that is more.
+const ON: f64 = 0.02;
+/// Faces this near touch, and a thing whose base is this near a top face
+/// rests on it: 2 cm. Positions are single precision, so things placed to
+/// touch share a micrometre or so, and a pot is set 5 mm into a counter.
+const TOUCH: f64 = 0.02;
+/// Or, when it is more, this share of the smaller thing's size (its box's
+/// longest side): a door set 4 cm into a wall two metres high touches it.
+const TOUCH_SHARE: f64 = 0.05;
+/// Less than this share of the smaller thing's volume, shared, is a joint:
+/// wall corners share 1–2%, a post through a canopy 3%, a socketed column 5%.
+/// A chair pushed into a table shares four tenths of itself.
+const SHARED: f64 = 0.10;
+
+/// An entity's box when it is a ground.
+fn ground_box(placed: &Placed<'_>) -> Option<[V3; 2]> {
+    let [min, max] = placed.bounds?;
+    (placed.entity.transform.visible
+        && max[1] - min[1] <= FLAT
+        && (max[0] - min[0]) * (max[2] - min[2]) >= WIDE)
+        .then_some([min, max])
+}
+
+/// Whether `thing` rests on `under`: on a ground, it stands over it with its
+/// base anywhere from the ground's underside to just above its top (a wall
+/// set into a floor slab stands on it); on any other solid, its base is at
+/// that solid's top face. Either way its centre is over it and it rises
+/// above it.
+fn rests_on(thing: &Placed<'_>, under: &Placed<'_>) -> bool {
+    if std::ptr::eq(thing, under) {
+        return false;
+    }
+    let (Some([min, max]), Some([umin, umax])) = (thing.bounds, under.bounds) else {
+        return false;
+    };
+    let centre = [(min[0] + max[0]) / 2.0, (min[2] + max[2]) / 2.0];
+    let over = (umin[0]..=umax[0]).contains(&centre[0]) && (umin[2]..=umax[2]).contains(&centre[1]);
+    let base = if ground_box(under).is_some() {
+        min[1] >= umin[1] - TOUCH && min[1] <= umax[1] + TOUCH
+    } else {
+        under.solid() && (min[1] - umax[1]).abs() <= TOUCH
+    };
+    over && base && max[1] > umax[1] + TOUCH
+}
+
+// ---------------------------------------------------------------------------
+// Two things put into each other
+// ---------------------------------------------------------------------------
+
+/// A shape's volume in its own frame, for the shapes this module can test a
+/// point against exactly ([`contains`]); every one of them is convex.
+fn volume(shape: &wt::Shape) -> Option<f64> {
+    use std::f64::consts::PI;
+    Some(match *shape {
+        wt::Shape::Cuboid { x, y, z } => f64::from(x) * f64::from(y) * f64::from(z),
+        wt::Shape::Sphere { radius } => 4.0 / 3.0 * PI * f64::from(radius).powi(3),
+        wt::Shape::Cylinder { radius, height } => {
+            PI * f64::from(radius).powi(2) * f64::from(height)
+        }
+        wt::Shape::Cone { radius, height } => {
+            PI * f64::from(radius).powi(2) * f64::from(height) / 3.0
+        }
+        wt::Shape::Capsule {
+            radius,
+            half_length,
+        } => {
+            let (r, h) = (f64::from(radius), f64::from(half_length));
+            PI * r * r * 2.0 * h + 4.0 / 3.0 * PI * r.powi(3)
+        }
+        _ => return None,
+    })
+}
+
+/// The grid a sampled pair is measured on: this many cells along each side
+/// of the two boxes' shared box. Fixed, so one document always gives one
+/// report; 16 makes a cell a sixteenth of the shared box, finer than the gap
+/// between a joint and a mistake (2 cm against 15 cm and more, a tenth of a
+/// volume against a sixth and more), and costs 17³ points per pair, only for
+/// the pairs every cheaper test has let through.
+const CELLS: usize = 16;
+
+/// How two shapes share space, as far as it is known: how deep (the
+/// thinnest side of the region inside both, along the world's axes) and how
+/// much (its volume). `exact` when it is arithmetic; else each is what the
+/// grid proves, never more than the truth.
+struct Shared {
+    depth: f64,
+    volume: f64,
+    exact: bool,
+}
+
+/// Whether an entity is turned at all in the world: its box is its cuboid
+/// only when every one of its axes lies along a world axis.
+fn turned(placed: &Placed<'_>) -> bool {
+    placed
+        .world
+        .axes
+        .iter()
+        .any(|axis| axis.iter().filter(|v| **v != 0.0).count() != 1)
+}
+
+/// What `a` and `b` share, given the box their boxes share.
+fn shared(a: &Placed<'_>, b: &Placed<'_>, lo: V3, hi: V3) -> Option<Shared> {
+    let cuboid = |p: &Placed<'_>| matches!(p.entity.shape, Some(wt::Shape::Cuboid { .. }));
+    if cuboid(a) && cuboid(b) && !turned(a) && !turned(b) {
+        // Two boxes as they stand: the shared box is the shared region.
+        let side = |k: usize| hi[k] - lo[k];
+        return Some(Shared {
+            depth: side(0).min(side(1)).min(side(2)),
+            volume: side(0) * side(1) * side(2),
+            exact: true,
+        });
+    }
+    // The region inside both is convex (each shape is), so every grid point
+    // in both is in it: its sides are at least the spread of those points,
+    // and its volume at least the cells whose eight corners are all in it.
+    let (shape_a, shape_b) = (a.entity.shape.as_ref()?, b.entity.shape.as_ref()?);
+    let (back_a, back_b) = (a.world.inverse()?, b.world.inverse()?);
+    let n = CELLS + 1;
+    let cell: V3 = std::array::from_fn(|k| (hi[k] - lo[k]) / CELLS as f64);
+    let mut inside = vec![false; n * n * n];
+    let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n {
+                let p = [
+                    lo[0] + cell[0] * i as f64,
+                    lo[1] + cell[1] * j as f64,
+                    lo[2] + cell[2] * k as f64,
+                ];
+                if contains(shape_a, back_a.apply(p))? && contains(shape_b, back_b.apply(p))? {
+                    inside[(i * n + j) * n + k] = true;
+                    for axis in 0..3 {
+                        min[axis] = min[axis].min(p[axis]);
+                        max[axis] = max[axis].max(p[axis]);
+                    }
+                }
+            }
+        }
+    }
+    let mut whole = 0usize;
+    for i in 0..CELLS {
+        for j in 0..CELLS {
+            for k in 0..CELLS {
+                let corner =
+                    |di: usize, dj: usize, dk: usize| inside[((i + di) * n + j + dj) * n + k + dk];
+                if (0..8).all(|c| corner(c & 1, c >> 1 & 1, c >> 2 & 1)) {
+                    whole += 1;
+                }
+            }
+        }
+    }
+    Some(Shared {
+        depth: (0..3)
+            .map(|axis| max[axis] - min[axis])
+            .fold(f64::INFINITY, f64::min)
+            .max(0.0),
+        volume: whole as f64 * cell[0] * cell[1] * cell[2],
+        exact: false,
+    })
+}
+
+/// Whether `a` is `b` or one of its ancestors.
+fn ancestor_of(world: &[Placed<'_>], a: &Placed<'_>, b: &Placed<'_>) -> bool {
+    let mut current = Some(b.entity);
+    for _ in 0..MAX_DEPTH {
+        let Some(entity) = current else {
+            return false;
+        };
+        if entity.id == a.entity.id {
+            return true;
+        }
+        current = entity
+            .parent
+            .and_then(|id| world.iter().find(|p| p.entity.id == id))
+            .map(|p| p.entity);
+    }
+    false
+}
+
+/// Two things that each rest on something, and share space: neither holds
+/// the other up, so one was put into the other. A thing held up by another
+/// (a canopy on its trunk, a roof on its walls, a lantern on its string) is
+/// joined to it, and not compared; so is a thing sunk into what holds it, and
+/// a thing that floats. The note names the smaller first (the later on a
+/// tie) and says what would clear it: the least move along the floor that
+/// parts the two boxes, which parts the shapes too.
+fn lint_overlaps(world: &[Placed<'_>], out: &mut Vec<Diagnostic>) {
+    // What this rule compares: a solid shape it can test exactly, that is not
+    // a ground, with its volume in the world.
+    let things: Vec<(&Placed<'_>, [V3; 2], f64)> = world
+        .iter()
+        .filter(|p| p.solid() && ground_box(p).is_none())
+        .filter_map(|p| {
+            let own = volume(p.entity.shape.as_ref()?)?;
+            let [x, y, z] = p.world.axes;
+            Some((p, p.bounds?, own * dot(x, cross(y, z)).abs()))
+        })
+        .collect();
+    let mut rests: Vec<Option<bool>> = vec![None; things.len()];
+    let mut rests_at = |i: usize, thing: &Placed<'_>| {
+        *rests[i].get_or_insert_with(|| world.iter().any(|under| rests_on(thing, under)))
+    };
+    let mut said: Vec<(&str, &str)> = Vec::new();
+    for i in 0..things.len() {
+        for j in i + 1..things.len() {
+            let ((a, ba, va), (b, bb, vb)) = (things[i], things[j]);
+            let lo: V3 = std::array::from_fn(|k| ba[0][k].max(bb[0][k]));
+            let hi: V3 = std::array::from_fn(|k| ba[1][k].min(bb[1][k]));
+            if (0..3).any(|k| hi[k] <= lo[k])
+                || duplicates(a, b)
+                || figure(a.name()) == figure(b.name())
+                || ancestor_of(world, a, b)
+                || ancestor_of(world, b, a)
+                || (0..3).all(|k| ba[0][k] >= bb[0][k] && ba[1][k] <= bb[1][k])
+                || (0..3).all(|k| bb[0][k] >= ba[0][k] && bb[1][k] <= ba[1][k])
+                || rests_on(a, b)
+                || rests_on(b, a)
+                || !rests_at(i, a)
+                || !rests_at(j, b)
+            {
+                continue;
+            }
+            // The smaller moves; on a tie, the later.
+            let (moved, other, own_box, other_box, smaller) = if va < vb {
+                (a, b, ba, bb, va)
+            } else {
+                (b, a, bb, ba, vb)
+            };
+            let size = (0..3)
+                .map(|k| own_box[1][k] - own_box[0][k])
+                .fold(0.0, f64::max);
+            let Some(region) = shared(a, b, lo, hi) else {
+                continue;
+            };
+            if region.depth <= TOUCH.max(TOUCH_SHARE * size) || region.volume <= SHARED * smaller {
+                continue;
+            }
+            let pair = (figure(moved.name()), figure(other.name()));
+            if said.contains(&pair) {
+                continue;
+            }
+            said.push(pair);
+            out.push(overlap_note(moved, other, own_box, other_box, &region));
+        }
+    }
+}
+
+/// The note for `moved` put into `other`: how deep when that is exact, and
+/// the least move along the floor that parts their boxes.
+fn overlap_note(
+    moved: &Placed<'_>,
+    other: &Placed<'_>,
+    own: [V3; 2],
+    theirs: [V3; 2],
+    region: &Shared,
+) -> Diagnostic {
+    let moves = [
+        (0, 1.0, theirs[1][0] - own[0][0]),
+        (0, -1.0, own[1][0] - theirs[0][0]),
+        (2, 1.0, theirs[1][2] - own[0][2]),
+        (2, -1.0, own[1][2] - theirs[0][2]),
+    ];
+    let (axis, sign, distance) = moves
+        .into_iter()
+        .fold(moves[0], |best, m| if m.2 < best.2 { m } else { best });
+    let name = ["x", "y", "z"][axis];
+    let along = format!(
+        "{} along {}{name}",
+        metres(distance),
+        if sign > 0.0 { "+" } else { "-" }
+    );
+    let message = if region.exact {
+        format!(
+            "{} is {} into {}",
+            moved.name(),
+            metres(region.depth),
+            other.name()
+        )
+    } else {
+        format!("{} is partly inside {}", moved.name(), other.name())
+    };
+    let hint = if moved.entity.parent.is_none() {
+        let at = f64::from(moved.entity.transform.position[axis]) + sign * distance;
+        format!("{name} {} clears {}: {along}", round(at, 3), other.name())
+    } else {
+        format!("{along} in the world clears {}", other.name())
+    };
+    Diagnostic::new(OVERLAP, &[moved.name(), other.name()], message, hint)
 }
 
 /// A position is a shape's centre, so a figure placed at the height of its
@@ -1446,19 +1769,9 @@ fn lint_duplicates(world: &[Placed<'_>], out: &mut Vec<Diagnostic>) {
 /// sea, a post through a counter and a tower sunk a metre for effect are
 /// cut by a top face too, anywhere but there, and are as meant.
 fn lint_ground(world: &[Placed<'_>], out: &mut Vec<Diagnostic>) {
-    /// No thicker than this, and at least this much floor, in metres.
-    const FLAT: f64 = 0.5;
-    const WIDE: f64 = 4.0;
-    /// How near the top face a centre is to be on it: 2 cm, or 2% of the
-    /// shape's height when that is more.
-    const ON: f64 = 0.02;
     let grounds: Vec<(&Placed<'_>, [V3; 2])> = world
         .iter()
-        .filter(|p| p.entity.transform.visible)
-        .filter_map(|p| Some((p, p.bounds?)))
-        .filter(|(_, [min, max])| {
-            max[1] - min[1] <= FLAT && (max[0] - min[0]) * (max[2] - min[2]) >= WIDE
-        })
+        .filter_map(|p| Some((p, ground_box(p)?)))
         .collect();
     for placed in world.iter().filter(|p| p.entity.transform.visible) {
         let Some([min, max]) = placed.bounds else {
@@ -2699,6 +3012,343 @@ mod tests {
             );
             assert_eq!(super::rule(rule.code), Some(rule));
         }
-        assert_eq!(RULES.len(), 12);
+        assert_eq!(RULES.len(), 13);
+    }
+
+    // --- overlap ---------------------------------------------------------
+
+    fn cylinder(id: u64, name: &str, radius: f32, height: f32, at: [f32; 3]) -> wt::WorldEntity {
+        entity(id, name, wt::Shape::Cylinder { radius, height }, at)
+    }
+
+    fn sphere(id: u64, name: &str, radius: f32, at: [f32; 3]) -> wt::WorldEntity {
+        entity(id, name, wt::Shape::Sphere { radius }, at)
+    }
+
+    fn floor() -> wt::WorldEntity {
+        cuboid(1, "floor", [10.0, 0.1, 10.0], [0.0, -0.05, 0.0])
+    }
+
+    /// A room's worth of things put into each other, as a batch might put
+    /// them: eight that are noted and three that are not.
+    fn mistakes() -> Vec<wt::WorldEntity> {
+        vec![
+            floor(),
+            cuboid(2, "table", [1.6, 0.75, 0.9], [0.0, 0.375, 0.0]),
+            cuboid(3, "chair", [0.5, 0.9, 0.5], [0.0, 0.45, 0.45]),
+            cuboid(4, "wall", [6.0, 3.0, 0.2], [0.0, 1.5, -3.0]),
+            entity(
+                5,
+                "KAI",
+                wt::Shape::Capsule {
+                    radius: 0.18,
+                    half_length: 0.67,
+                },
+                [1.0, 0.85, -3.0],
+            ),
+            sphere(6, "KAI.head", 0.12, [1.0, 1.6, -3.0]),
+            cuboid(7, "crate-big", [1.0, 1.0, 1.0], [3.0, 0.5, 2.0]),
+            cuboid(8, "crate-small", [0.6, 0.6, 0.6], [3.6, 0.3, 2.1]),
+            cuboid(9, "shelf", [0.4, 2.0, 1.2], [-3.0, 1.0, 2.0]),
+            sphere(10, "vase", 0.15, [-2.85, 1.3, 2.0]),
+            cylinder(11, "tree-trunk", 0.3, 3.0, [2.0, 1.5, -1.0]),
+            cuboid(12, "bench", [2.0, 0.45, 0.4], [2.6, 0.225, -1.0]),
+            cuboid(13, "toy", [0.2, 0.2, 0.2], [3.0, 0.5, 2.0]),
+            cuboid(14, "sofa", [2.0, 0.8, 0.9], [-1.0, 0.4, -2.6]),
+            sphere(15, "lamp", 0.2, [0.5, 0.85, 0.0]),
+            cylinder(16, "barrel", 0.4, 1.0, [-3.4, 0.5, -0.6]),
+            cylinder(17, "barrel-2", 0.4, 1.0, [-3.0, 0.5, -0.2]),
+            cuboid(30, "desk", [1.4, 0.75, 0.7], [-4.0, 0.375, -1.0]),
+            cuboid(31, "laptop", [0.34, 0.03, 0.24], [-4.0, 0.765, -1.0]),
+            cylinder(32, "mug", 0.045, 0.1, [-3.85, 0.8, -1.05]),
+        ]
+    }
+
+    /// The overlap notes, each as its entities, its message and its hint.
+    fn overlaps(report: &Report) -> Vec<(Vec<String>, String, String)> {
+        report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == OVERLAP)
+            .map(|d| (d.entities.clone(), d.message.clone(), d.hint.clone()))
+            .collect()
+    }
+
+    fn said(moved: &str, other: &str, message: &str, hint: &str) -> (Vec<String>, String, String) {
+        (
+            vec![moved.to_string(), other.to_string()],
+            message.to_string(),
+            hint.to_string(),
+        )
+    }
+
+    #[test]
+    fn two_things_put_into_each_other_are_noted_with_what_would_clear_them() {
+        let report = lint(&world(mistakes()));
+        assert!(
+            report.diagnostics.iter().all(|d| d.code == OVERLAP),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|d| d.severity == Severity::Note)
+        );
+        // Two unrotated cuboids are arithmetic, and say how deep; every other
+        // pair is sampled, and says only that it is partly inside. The
+        // smaller moves (the later of two equal barrels), along the floor, by
+        // the least that parts their boxes.
+        assert_eq!(
+            overlaps(&report),
+            vec![
+                said(
+                    "chair",
+                    "table",
+                    "chair is 0.25 m into table",
+                    "z 0.7 clears table: 0.25 m along +z"
+                ),
+                said(
+                    "KAI",
+                    "wall",
+                    "KAI is partly inside wall",
+                    "z -2.72 clears wall: 0.28 m along +z"
+                ),
+                said(
+                    "sofa",
+                    "wall",
+                    "sofa is 0.15 m into wall",
+                    "z -2.45 clears wall: 0.15 m along +z"
+                ),
+                said(
+                    "crate-small",
+                    "crate-big",
+                    "crate-small is 0.20 m into crate-big",
+                    "x 3.8 clears crate-big: 0.20 m along +x"
+                ),
+                said(
+                    "bench",
+                    "tree-trunk",
+                    "bench is partly inside tree-trunk",
+                    "z -0.5 clears tree-trunk: 0.50 m along +z"
+                ),
+                said(
+                    "barrel-2",
+                    "barrel",
+                    "barrel-2 is partly inside barrel",
+                    "x -2.6 clears barrel: 0.40 m along +x"
+                ),
+                said(
+                    "barrel",
+                    "desk",
+                    "barrel is partly inside desk",
+                    "z -0.25 clears desk: 0.35 m along +z"
+                ),
+                said(
+                    "mug",
+                    "laptop",
+                    "mug is partly inside laptop",
+                    "x -3.785 clears laptop: 0.06 m along +x"
+                ),
+            ]
+        );
+        let named = |name: &str| {
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.entities.iter().any(|e| e == name))
+        };
+        // Not this rule's, and silent on purpose; reporting any of them is a
+        // decision, not an accident. The lamp is sunk 10 cm into the table
+        // top that holds it up, so it rests on nothing. The vase floats
+        // against the shelf's side, resting on nothing. The toy is wholly
+        // inside the crate, and rests on nothing either.
+        for silent in ["lamp", "vase", "toy"] {
+            assert!(!named(silent), "{silent}: {:?}", report.diagnostics);
+        }
+        // KAI's head is in the wall too: one note for the figure.
+        assert!(!named("KAI.head"), "{:?}", report.diagnostics);
+    }
+
+    /// The chair pushed into the table, and one thing changed: each change
+    /// is an exemption doing its work, and the first case shows the pair is
+    /// noted without one.
+    #[test]
+    fn what_is_one_thing_touches_is_held_up_or_cannot_be_tested_is_not_noted() {
+        let table = || cuboid(2, "table", [1.6, 0.75, 0.9], [0.0, 0.375, 0.0]);
+        let chair = |at: [f32; 3]| cuboid(3, "chair", [0.5, 0.9, 0.5], at);
+        let into = [0.0, 0.45, 0.45];
+        let noted = |entities: Vec<wt::WorldEntity>| overlaps(&lint(&world(entities))).len();
+        assert_eq!(noted(vec![floor(), table(), chair(into)]), 1);
+
+        let mut hidden = chair(into);
+        hidden.transform.visible = false;
+        let mut glass = chair(into);
+        glass.material = Some(serde_json::from_value(json!({"color": [1, 1, 1, 0.3]})).unwrap());
+        let mut wedge = chair(into);
+        wedge.shape = Some(wt::Shape::Wedge {
+            x: 0.5,
+            y: 0.9,
+            z: 0.5,
+        });
+        let mut part = chair([0.0, 0.075, 0.45]);
+        part.parent = Some(wt::EntityId(2));
+        let mut figure_part = chair(into);
+        figure_part.name = wt::EntityName::new("table.chair");
+        let cases: Vec<(&str, Vec<wt::WorldEntity>)> = vec![
+            ("hidden", vec![floor(), table(), hidden]),
+            ("less than half opaque", vec![floor(), table(), glass]),
+            (
+                "a shape with no exact inside test",
+                vec![floor(), table(), wedge],
+            ),
+            ("a child of the table", vec![floor(), table(), part]),
+            (
+                "a part of the table's figure",
+                vec![floor(), table(), figure_part],
+            ),
+            // 1 cm in: touching.
+            ("touching", vec![floor(), table(), chair([0.0, 0.45, 0.69])]),
+            // 4 cm into a 2 m wall: within 5% of the door's size.
+            (
+                "set in",
+                vec![
+                    floor(),
+                    cuboid(2, "wall", [4.0, 3.0, 0.2], [0.0, 1.5, 0.0]),
+                    cuboid(3, "door", [0.9, 2.0, 0.1], [0.0, 1.0, 0.11]),
+                ],
+            ),
+            // Two walls meeting at a corner share 7% of either.
+            (
+                "a corner",
+                vec![
+                    floor(),
+                    cuboid(2, "wall-a", [3.0, 3.0, 0.2], [0.0, 1.5, 0.0]),
+                    cuboid(3, "wall-b", [0.2, 3.0, 3.0], [1.4, 1.5, 1.4]),
+                ],
+            ),
+            // The boxes share a corner; the barrels do not touch.
+            (
+                "shapes apart",
+                vec![
+                    floor(),
+                    cylinder(2, "barrel-a", 0.4, 1.0, [0.0, 0.5, 0.0]),
+                    cylinder(3, "barrel-b", 0.4, 1.0, [0.7, 0.5, 0.7]),
+                ],
+            ),
+            // A stage is a ground: what is in it is `sunk`'s, not this.
+            (
+                "a ground",
+                vec![
+                    floor(),
+                    cuboid(2, "stage", [4.0, 0.3, 4.0], [0.0, 0.15, 0.0]),
+                    chair([0.0, 0.45, 2.1]),
+                ],
+            ),
+            // Wholly inside: both stand on the floor, one in the other.
+            (
+                "contained",
+                vec![
+                    floor(),
+                    cuboid(2, "crate", [1.0, 1.0, 1.0], [0.0, 0.5, 0.0]),
+                    cuboid(3, "box", [0.4, 0.4, 0.4], [0.0, 0.2, 0.0]),
+                ],
+            ),
+            // Held up: the canopy rests on nothing, it is on its post.
+            (
+                "held up",
+                vec![
+                    floor(),
+                    cylinder(2, "post", 0.05, 3.0, [0.0, 1.5, 0.0]),
+                    cuboid(3, "canopy", [1.2, 0.08, 1.2], [0.0, 2.9, 0.0]),
+                ],
+            ),
+            // No ground and no support: nothing rests.
+            ("nothing under them", vec![table(), chair(into)]),
+        ];
+        for (what, entities) in cases {
+            assert_eq!(noted(entities), 0, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_pair_the_lint_calls_a_duplicate_is_not_also_an_overlap() {
+        let report = lint(&world(vec![
+            floor(),
+            cuboid(2, "crate", [1.0, 1.0, 1.0], [0.0, 0.5, 0.0]),
+            cuboid(3, "crate-2", [1.0, 1.0, 1.0], [0.02, 0.5, 0.0]),
+        ]));
+        assert_eq!(codes(&report), [DUPLICATE]);
+    }
+
+    #[test]
+    fn one_document_gives_one_report_and_a_time_gives_the_world_then() {
+        let first = lint(&world(mistakes())).lines();
+        assert_eq!(first, lint(&world(mistakes())).lines());
+        // A crate keyed from beside the other into it: at the start it is
+        // clear; two seconds in, it is in.
+        let mut moving = cuboid(3, "crate-small", [0.6, 0.6, 0.6], [5.0, 0.3, 0.0]);
+        moving.extra.insert(
+            cinema::EXTENSION_NAME.to_string(),
+            json!({"track": {"channels": {"translation": [
+                {"time_s": 0, "value": [5.0, 0.3, 0.0]},
+                {"time_s": 2, "value": [0.6, 0.3, 0.0]}]}}}),
+        );
+        let keyed = world(vec![
+            floor(),
+            cuboid(2, "crate-big", [1.0, 1.0, 1.0], [0.0, 0.5, 0.0]),
+            moving,
+        ]);
+        assert!(overlaps(&lint(&keyed)).is_empty());
+        assert!(overlaps(&lint_at(&keyed, Some(0.0)).unwrap()).is_empty());
+        assert_eq!(
+            overlaps(&lint_at(&keyed, Some(2.0)).unwrap()),
+            vec![said(
+                "crate-small",
+                "crate-big",
+                "crate-small is 0.20 m into crate-big",
+                "x 0.8 clears crate-big: 0.20 m along +x"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_sampled_pair_is_noted_only_past_its_thresholds_by_what_the_grid_proves() {
+        let barrels = |apart: f32| {
+            world(vec![
+                floor(),
+                cylinder(2, "barrel", 0.4, 1.0, [0.0, 0.5, 0.0]),
+                cylinder(3, "barrel-2", 0.4, 1.0, [apart, 0.5, 0.0]),
+            ])
+        };
+        // 0.63 m apart, the barrels share 11.4% of either, past the tenth;
+        // the grid proves 8.5%, so nothing is said.
+        assert!(overlaps(&lint(&barrels(0.63))).is_empty());
+        // 0.5 m apart they share 26%, and the grid proves 21%.
+        assert_eq!(
+            overlaps(&lint(&barrels(0.5))),
+            vec![said(
+                "barrel-2",
+                "barrel",
+                "barrel-2 is partly inside barrel",
+                "x 0.8 clears barrel: 0.30 m along +x"
+            )]
+        );
+        // Two cuboids are arithmetic, and need no margin: 11% shared is noted.
+        let boxes = world(vec![
+            floor(),
+            cuboid(2, "crate", [1.0, 1.0, 1.0], [0.0, 0.5, 0.0]),
+            cuboid(3, "crate-2", [1.0, 1.0, 1.0], [0.89, 0.5, 0.0]),
+        ]);
+        assert_eq!(
+            overlaps(&lint(&boxes)),
+            vec![said(
+                "crate-2",
+                "crate",
+                "crate-2 is 0.11 m into crate",
+                "x 1 clears crate: 0.11 m along +x"
+            )]
+        );
     }
 }

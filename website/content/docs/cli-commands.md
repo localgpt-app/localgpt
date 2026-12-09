@@ -114,8 +114,11 @@ A line per camera says what the camera is on, when it aims at an entity, then wh
 | `duplicate` | warning | two entities are the same shape in the same place |
 | `tiny-world` | warning | the whole world is smaller than 5 cm: probably not authored in metres |
 | `sunk` | note | a shape's centre is at the top of the ground under it, so half of it is below: a position is a shape's centre |
+| `overlap` | note | two things that each rest on something share space: one was put into the other |
 | `carried-not-run` | note | content the format carries and this app does not run: it is kept, and nothing happens |
 | `nothing-to-draw` | note | no entity has a shape or a mesh |
+
+`overlap` compares two things that each rest on something, a ground or another solid's top face, so it says nothing of a thing that floats, one sunk into what holds it, one wholly inside another, or a mesh; it compares cuboids, spheres, cylinders, capsules and cones only. Two unrotated cuboids say how deep (`chair is 0.25 m into table`); any other pair is decided on a fixed grid that reports only what it proves, so it is silent near its thresholds and says `partly inside`. The hint is what would clear it (`z 0.7 clears table: 0.25 m along +z`), since a joint can be meant.
 
 A code is never renamed. The cinematography rules read the same fields the [previs](/docs/gen/previs/) draft writes, and a draft passes them.
 

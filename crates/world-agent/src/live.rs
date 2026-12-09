@@ -2826,7 +2826,7 @@ the lint holds the result to `line-crossed` like any shot.
   warnings are `camera-inside`, `empty-frame`, `subject-hidden`,
   `focus-out-of-frame`, `dangling-target`, `line-crossed`, `shot-timing`,
   `duplicate` and `tiny-world`; the notes, which are often deliberate, are
-  `sunk`, `carried-not-run` and `nothing-to-draw`. `--at` as for `show`,
+  `sunk`, `overlap`, `carried-not-run` and `nothing-to-draw`. `--at` as for `show`,
   `--time-s 2` to read the world at that second (the authored transform,
   then the track, then the behaviors), `--strict` to exit 1 on a warning,
   `--json` for every number. A timed JSON report adds `time_s`, `poses`
