@@ -1237,6 +1237,8 @@ pub enum GenResponse {
     TerrainHeights {
         /// Results: [[x, y, z], ...] with y = sampled height
         heights: Vec<[f32; 3]>,
+        /// The points not answered, each with why.
+        refused: Vec<String>,
     },
 
     // WorldGen responses

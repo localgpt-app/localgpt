@@ -147,12 +147,17 @@ impl Tool for GenAddTerrainTool {
             noise_type,
             noise_octaves: args["noise_octaves"].as_u64().unwrap_or(4) as usize,
             noise_frequency: args["noise_frequency"].as_f64().unwrap_or(0.02) as f32,
-            seed: args["seed"].as_u64().map(|v| v as u32),
+            // Clamped from the number as given, so a seed past a u32 does
+            // not wrap.
+            seed: args["seed"]
+                .as_u64()
+                .map(|v| v.min(u64::from(terrain::MAX_SEED)) as u32),
             material,
             position,
         };
 
         let asked = params.resolution;
+        let asked_seed = args["seed"].as_u64();
         let wide_flat = matches!(params.noise_type, terrain::NoiseType::Flat)
             && !crate::gen3d::plugin::fits_plane(size);
         let cmd = GenCommand::AddTerrain(params);
@@ -170,6 +175,14 @@ impl Tool for GenAddTerrainTool {
                     answer.push_str(
                         " at resolution 1, the least a terrain is placed with (0 was asked for)",
                     );
+                }
+                if let Some(seed) = asked_seed.filter(|s| *s > u64::from(terrain::MAX_SEED)) {
+                    answer.push_str(&format!(
+                        ", with seed {}: a seed is clamped to {} at most, the highest the \
+                         noise builds all its octaves from ({seed} was asked for)",
+                        terrain::MAX_SEED,
+                        terrain::MAX_SEED
+                    ));
                 }
                 if wide_flat {
                     answer.push_str(
@@ -709,7 +722,7 @@ impl Tool for GenQueryTerrainHeightTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_query_terrain_height".to_string(),
-            description: "Query terrain height at one or more (x, z) coordinates. Returns the world Y of the surface the terrain's mesh draws at each point, read unturned and unscaled, for placing entities on it. With several terrains, a point samples the latest one whose area holds it; a point outside every terrain gets the latest terrain's surface continued beyond its edge. A terrain loaded from a folder is not seen: only one placed since.".to_string(),
+            description: "Query terrain height at one or more (x, z) coordinates. Returns the world Y of the surface the terrain's mesh draws at each point, read unturned and unscaled, for placing entities on it. With several terrains, a point samples the latest one whose area holds it; a point outside every terrain gets the latest terrain's surface continued beyond its edge. A terrain loaded from a folder is not seen: only one placed since. A point that is not two numbers, whose coordinates are not finite, or that lies beyond where the terrain's noise is defined, is left out of `heights` and listed under `refused` with why.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -741,14 +754,18 @@ impl Tool for GenQueryTerrainHeightTool {
         let args: Value = serde_json::from_str(arguments)?;
 
         let mut points: Vec<[f32; 2]> = Vec::new();
+        // Points that are not two numbers, each with why.
+        let mut malformed: Vec<String> = Vec::new();
 
         // Support batch: {"points": [[x,z], [x,z], ...]}
         if let Some(pts) = args["points"].as_array() {
             for p in pts {
-                if let Some(arr) = p.as_array() {
-                    let x = arr[0].as_f64().unwrap_or(0.0) as f32;
-                    let z = arr[1].as_f64().unwrap_or(0.0) as f32;
-                    points.push([x, z]);
+                match p.as_array().map(|a| a.as_slice()) {
+                    Some([x, z]) if x.is_number() && z.is_number() => points.push([
+                        x.as_f64().unwrap_or_default() as f32,
+                        z.as_f64().unwrap_or_default() as f32,
+                    ]),
+                    _ => malformed.push(format!("{p}: not two numbers [x, z]")),
                 }
             }
         }
@@ -761,6 +778,11 @@ impl Tool for GenQueryTerrainHeightTool {
         }
 
         if points.is_empty() {
+            if !malformed.is_empty() {
+                return Ok(serde_json::to_string_pretty(
+                    &json!({"heights": [], "refused": malformed}),
+                )?);
+            }
             return Err(anyhow::anyhow!(
                 "Provide either 'points' array or 'x'+'z' for a single query"
             ));
@@ -769,12 +791,20 @@ impl Tool for GenQueryTerrainHeightTool {
         let cmd = GenCommand::QueryTerrainHeight { points };
         let response = self.bridge.send(cmd).await?;
         match response {
-            GenResponse::TerrainHeights { heights } => {
+            GenResponse::TerrainHeights {
+                heights,
+                mut refused,
+            } => {
+                refused.splice(0..0, malformed);
                 let results: Vec<Value> = heights
                     .iter()
                     .map(|[x, y, z]| json!({"x": *x, "y": *y, "z": *z}))
                     .collect();
-                Ok(serde_json::to_string_pretty(&json!({"heights": results}))?)
+                let mut answer = json!({"heights": results});
+                if !refused.is_empty() {
+                    answer["refused"] = json!(refused);
+                }
+                Ok(serde_json::to_string_pretty(&answer)?)
             }
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Unexpected response".to_string()),
@@ -807,5 +837,82 @@ mod tests {
             assert!(answer.contains("opacity 1.5"), "{answer}");
             assert!(!water_answer("Water", size, 0.7).contains("opacity"));
         }
+    }
+
+    /// Bevy's side for a tool test: answers every height query with each
+    /// point at height 1, and every terrain with its name, keeping what it
+    /// was sent.
+    fn stand_in() -> (
+        Arc<GenBridge>,
+        std::sync::Arc<std::sync::Mutex<Vec<GenCommand>>>,
+    ) {
+        let (bridge, mut channels) = crate::gen3d::create_gen_channels();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = sent.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = channels.cmd_rx.recv().await {
+                let answer = match &cmd {
+                    GenCommand::QueryTerrainHeight { points } => GenResponse::TerrainHeights {
+                        heights: points.iter().map(|[x, z]| [*x, 1.0, *z]).collect(),
+                        refused: Vec::new(),
+                    },
+                    _ => GenResponse::Spawned {
+                        name: "Terrain".into(),
+                        entity_id: 1,
+                    },
+                };
+                keep.lock().unwrap().push(cmd);
+                let _ = channels.resp_tx.send(answer);
+            }
+        });
+        (bridge, sent)
+    }
+
+    /// A point that is not two numbers is refused, with why, and the others
+    /// are answered; one alone answers nothing rather than failing.
+    #[tokio::test]
+    async fn the_height_query_tool_refuses_a_point_that_is_not_two_numbers() {
+        let (bridge, _) = stand_in();
+        let tool = GenQueryTerrainHeightTool::new(bridge);
+        let out: Value = serde_json::from_str(
+            &tool
+                .execute(r#"{"points": [[3], [1, 2], [4, "a"], [5, 6, 7]]}"#)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["heights"].as_array().unwrap().len(), 1, "{out}");
+        let refused = out["refused"].as_array().unwrap();
+        assert_eq!(refused.len(), 3, "{out}");
+        assert!(
+            refused[0].as_str().unwrap().contains("two numbers"),
+            "{out}"
+        );
+        let out: Value =
+            serde_json::from_str(&tool.execute(r#"{"points": [[3]]}"#).await.unwrap()).unwrap();
+        assert_eq!(out["heights"].as_array().unwrap().len(), 0, "{out}");
+        assert_eq!(out["refused"].as_array().unwrap().len(), 1, "{out}");
+    }
+
+    /// A seed past a u32 is clamped, not wrapped, and the answer names it
+    /// as it was asked for.
+    #[tokio::test]
+    async fn a_seed_past_a_u32_is_clamped_as_asked() {
+        let (bridge, sent) = stand_in();
+        let tool = GenAddTerrainTool::new(bridge);
+        let asked = u64::from(u32::MAX) + 5;
+        let answer = tool
+            .execute(&format!(r#"{{"size": [10, 10], "seed": {asked}}}"#))
+            .await
+            .unwrap();
+        assert!(
+            answer.contains(&format!("({asked} was asked for)")),
+            "{answer}"
+        );
+        let seed = match &sent.lock().unwrap()[0] {
+            GenCommand::AddTerrain(p) => p.seed,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(seed, Some(terrain::MAX_SEED));
     }
 }

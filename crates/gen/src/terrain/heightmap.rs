@@ -174,7 +174,8 @@ impl Terrain {
     /// terrain's transform) and triangles: the grid and the triangles
     /// `generate_terrain_mesh` writes, from the parameters alone; a flat
     /// terrain's is its two triangles, whatever its resolution. `None` for
-    /// a terrain with no area.
+    /// a terrain with no area, or one whose noise is not defined over its
+    /// grid ([`noise_covers_grid`]).
     pub fn surface(&self) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
         if !(self.size.x > 0.0 && self.size.y > 0.0 && self.size.is_finite()) {
             return None;
@@ -200,6 +201,10 @@ impl Terrain {
             self.height_scale,
             resolution,
         );
+        let r = resolution as f32;
+        if !(noise.defined(0.0, 0.0) && noise.defined(r, r)) {
+            return None;
+        }
         let heights = grid_heights(&noise, resolution);
         let vertices = grid_positions(self.size, resolution, &heights)
             .into_iter()
@@ -226,17 +231,26 @@ impl TerrainSampler {
     /// terrain whose origin is at `origin`: the mesh's vertex heights at
     /// its grid points, and between them the triangle of the cell that
     /// holds the point, as `generate_terrain_mesh` splits it. Beyond the
-    /// terrain's area the same grid goes on. A flat terrain, or one with
-    /// no area, is `origin`'s height everywhere.
-    pub fn height(&self, world_pos: Vec3, origin: Vec3) -> f32 {
+    /// terrain's area the same grid goes on, out to its
+    /// [`reach`](Self::reach). A flat terrain, or one with no area, is
+    /// `origin`'s height everywhere. `None` for a point that is not a
+    /// number, one beyond the reach, or a height that is not a number.
+    pub fn try_height(&self, world_pos: Vec3, origin: Vec3) -> Option<f32> {
+        if !(world_pos.x.is_finite() && world_pos.z.is_finite() && origin.is_finite()) {
+            return None;
+        }
         let Some(noise) = &self.noise else {
-            return origin.y;
+            return Some(origin.y);
         };
         // Grid coordinates, as the mesh lays its vertices.
         let local = world_pos - origin;
         let gx = (local.x + self.half_size.x) / self.step.x;
         let gz = (local.z + self.half_size.y) / self.step.y;
         let (x0, z0) = (gx.floor(), gz.floor());
+        // The cell's corners, each axis's nearer and farther.
+        if !(noise.defined(x0, z0) && noise.defined(x0 + 1.0, z0 + 1.0)) {
+            return None;
+        }
         let (fx, fz) = (gx - x0, gz - z0);
         let corner = |dx: f32, dz: f32| noise.at(x0 + dx, z0 + dz);
         // The cell's two triangles share the diagonal from its top right
@@ -248,7 +262,28 @@ impl TerrainSampler {
             let (tr, bl, br) = (corner(1.0, 0.0), corner(0.0, 1.0), corner(1.0, 1.0));
             br + (1.0 - fx) * (bl - br) + (1.0 - fz) * (tr - br)
         };
-        height + origin.y
+        Some(height + origin.y).filter(|y| y.is_finite())
+    }
+
+    /// [`try_height`](Self::try_height), or `origin`'s height where it has
+    /// none.
+    pub fn height(&self, world_pos: Vec3, origin: Vec3) -> f32 {
+        self.try_height(world_pos, origin).unwrap_or(origin.y)
+    }
+
+    /// How far from the terrain's middle, in metres along x and along z,
+    /// its noise is defined (a cell short of where it stops, since a point
+    /// reads its cell's far corners; 0 when not even the middle is):
+    /// `None` when it is everywhere.
+    pub fn reach(&self) -> Option<Vec2> {
+        let noise = self.noise.as_ref()?;
+        let cells = (noise.reach() - 1.0).max(0.0);
+        cells.is_finite().then(|| {
+            Vec2::new(
+                (cells * f64::from(self.step.x)) as f32,
+                (cells * f64::from(self.step.y)) as f32,
+            )
+        })
     }
 }
 
@@ -266,6 +301,34 @@ struct HeightNoise {
     frequency: f32,
     height_scale: f32,
     half_res: f32,
+    /// What the last octave multiplies a point by: noise-0.9's `Fbm`
+    /// multiplies it by its lacunarity, 2π/3, each octave, from 1.
+    last_octave: f64,
+}
+
+/// The most a terrain's seed may be. noise-0.9 seeds its octaves `seed`,
+/// `seed + 1`, … (up to 32 of them, and the 6 an `Fbm` is first built
+/// with), which overflows past this; a larger seed is read as this one.
+pub const MAX_SEED: u32 = u32::MAX - (Fbm::<Perlin>::MAX_OCTAVES as u32 - 1);
+
+/// The farthest from 0, on each axis, that any octave's noise is read.
+/// noise-0.9 floors a point to an `isize` and unwraps it: measured, Perlin
+/// panics at 2^63 on an axis and SuperSimplex, which first skews the point
+/// by 0.37 of its coordinates' sum, at 2^62.55 on an axis and 2^62.21 on
+/// the diagonal. 2^62 is within both.
+const NOISE_BOUND: f64 = 4_611_686_018_427_387_904.0;
+
+/// The seed noise-0.9 is given for `seed`: see [`MAX_SEED`].
+pub fn noise_seed(seed: u32) -> u32 {
+    seed.min(MAX_SEED)
+}
+
+/// Whether a terrain's noise is defined over its whole grid, from its
+/// corner to the far one, as `generate_terrain_mesh` reads it.
+pub fn noise_covers_grid(resolution: u32, frequency: f32, octaves: usize) -> bool {
+    let noise = HeightNoise::new(NoiseType::Flat, 0, octaves, frequency, 1.0, resolution);
+    let r = resolution as f32;
+    noise.defined(0.0, 0.0) && noise.defined(r, r)
 }
 
 impl HeightNoise {
@@ -277,17 +340,32 @@ impl HeightNoise {
         height_scale: f32,
         resolution: u32,
     ) -> Self {
+        let seed = noise_seed(seed);
         let source = match noise_type {
             NoiseType::Perlin => NoiseSource::Perlin(Fbm::new(seed).set_octaves(octaves)),
             NoiseType::Simplex => NoiseSource::Simplex(Fbm::new(seed).set_octaves(octaves)),
             NoiseType::Flat => NoiseSource::Flat,
         };
+        let octaves = octaves.clamp(1, Fbm::<Perlin>::MAX_OCTAVES);
         Self {
             source,
             frequency,
             height_scale,
             half_res: resolution as f32 / 2.0,
+            last_octave: Fbm::<Perlin>::DEFAULT_LACUNARITY.powi(octaves as i32 - 1),
         }
+    }
+
+    /// Whether the noise is defined at grid point (x, z): each octave's
+    /// point within [`NOISE_BOUND`] on both axes, as [`Self::at`] reads it.
+    fn defined(&self, x: f32, z: f32) -> bool {
+        let within = |n: f32| n.is_finite() && f64::from(n).abs() * self.last_octave < NOISE_BOUND;
+        within((x - self.half_res) * self.frequency) && within((z - self.half_res) * self.frequency)
+    }
+
+    /// How far from the grid's middle, in cells, the noise is defined.
+    fn reach(&self) -> f64 {
+        NOISE_BOUND / self.last_octave / f64::from(self.frequency.abs())
     }
 
     /// The height at grid point (x, z), counted from the terrain's corner
@@ -305,12 +383,18 @@ impl HeightNoise {
     }
 }
 
-/// The height at every grid point, row by row along x.
+/// The height at every grid point, row by row along x; 0 where the noise
+/// is not defined, which `gen_add_terrain` refuses to place.
 fn grid_heights(noise: &HeightNoise, resolution: u32) -> Vec<f32> {
     let mut heights = Vec::with_capacity(((resolution + 1) * (resolution + 1)) as usize);
     for z in 0..=resolution {
         for x in 0..=resolution {
-            heights.push(noise.at(x as f32, z as f32));
+            let (x, z) = (x as f32, z as f32);
+            heights.push(if noise.defined(x, z) {
+                noise.at(x, z)
+            } else {
+                0.0
+            });
         }
     }
     heights
@@ -521,7 +605,10 @@ pub(crate) fn terrain_follow_system(
             continue;
         };
         let at = parent_at + transform.translation;
-        transform.translation.y = sampler.height(at, origin) - parent_at.y;
+        // One where the terrain has no height stays where it is.
+        if let Some(height) = sampler.try_height(at, origin) {
+            transform.translation.y = height - parent_at.y;
+        }
     }
 }
 
@@ -808,5 +895,123 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Where noise-0.9 stops, as measured: it floors each octave's point
+    /// to an `isize` and unwraps, so Perlin panics at 2^63 on an axis, and
+    /// SuperSimplex, which first skews a point by 0.37 of the sum of its
+    /// coordinates, at about 2^62.55 on an axis and 2^62.21 on the
+    /// diagonal. The terrain keeps every octave within 2^62 on each axis,
+    /// which both answer.
+    #[test]
+    fn the_noise_is_defined_within_its_bound() {
+        let perlin = |p: [f64; 2]| {
+            std::panic::catch_unwind(|| Fbm::<Perlin>::new(0).set_octaves(1).get(p)).is_ok()
+        };
+        let simplex = |p: [f64; 2]| {
+            std::panic::catch_unwind(|| Fbm::<SuperSimplex>::new(0).set_octaves(1).get(p)).is_ok()
+        };
+        let edge = NOISE_BOUND;
+        for p in [
+            [edge, edge],
+            [-edge, -edge],
+            [edge, -edge],
+            [edge, 0.0],
+            [0.0, -edge],
+        ] {
+            assert!(perlin(p) && simplex(p), "{p:?}");
+        }
+        assert!(!perlin([2f64.powi(63), 0.0]));
+        assert!(!simplex([1.2 * edge, 1.2 * edge]));
+        assert!(!simplex([1.5 * edge, 0.0]));
+        // With every octave, a point is multiplied by the lacunarity, 2π/3,
+        // 31 times before the last reads it.
+        let last = Fbm::<Perlin>::DEFAULT_LACUNARITY.powi(31);
+        let all = |p: [f64; 2]| {
+            std::panic::catch_unwind(|| Fbm::<SuperSimplex>::new(0).set_octaves(32).get(p)).is_ok()
+        };
+        let inner = edge / last;
+        assert!(all([inner, inner]) && all([-inner, inner]));
+        assert!(!all([1.2 * inner, 1.2 * inner]));
+    }
+
+    /// A seed at the top of its range builds a terrain: noise-0.9 adds an
+    /// octave's index to the seed, which would overflow.
+    #[test]
+    fn a_seed_at_the_top_of_its_range_builds() {
+        let params = TerrainParams {
+            size: Vec2::new(10.0, 10.0),
+            resolution: 4,
+            noise_octaves: 32,
+            seed: Some(u32::MAX),
+            ..default()
+        };
+        assert_eq!(generate_terrain_mesh(&params).count_vertices(), 25);
+    }
+
+    /// A terrain answers out to its reach, where its last octave's noise
+    /// meets the bound, and not two metres past it: there the noise would
+    /// panic.
+    #[test]
+    fn a_terrain_answers_out_to_its_reach() {
+        let terrain = Terrain {
+            size: Vec2::new(10.0, 10.0),
+            resolution: 10,
+            height_scale: 5.0,
+            noise_type: NoiseType::Simplex,
+            // 32 octaves at this frequency reach the bound about half a
+            // kilometre out, where an f32 still holds the metre.
+            noise_frequency: 1.0e6,
+            noise_octaves: 32,
+            seed: 9,
+        };
+        let sampler = terrain.sampler();
+        let reach = sampler.reach().expect("a terrain with noise has a reach");
+        // A square terrain's cells are as long on both axes.
+        assert_eq!(reach.x, reach.y);
+        let reach = reach.x;
+        assert!((250.0..1000.0).contains(&reach), "{reach}");
+        for (x, z) in [(reach - 2.0, 0.0), (0.0, -(reach - 2.0))] {
+            assert!(
+                sampler
+                    .try_height(Vec3::new(x, 0.0, z), Vec3::ZERO)
+                    .is_some(),
+                "({x}, {z})"
+            );
+        }
+        for (x, z) in [(reach + 2.0, 0.0), (0.0, -(reach + 2.0)), (f32::NAN, 0.0)] {
+            assert!(
+                sampler
+                    .try_height(Vec3::new(x, 0.0, z), Vec3::ZERO)
+                    .is_none(),
+                "({x}, {z})"
+            );
+        }
+    }
+
+    /// The reach is each axis's own, and 0 rather than less when not even
+    /// the terrain's middle is defined.
+    #[test]
+    fn the_reach_is_per_axis_and_never_negative() {
+        let long = Terrain {
+            size: Vec2::new(10.0, 1000.0),
+            resolution: 10,
+            height_scale: 5.0,
+            noise_type: NoiseType::Simplex,
+            noise_frequency: 1.0e6,
+            noise_octaves: 32,
+            seed: 9,
+        };
+        let sampler = long.sampler();
+        let reach = sampler.reach().unwrap();
+        // Its cells are 1 m along x and 100 m along z.
+        assert!((reach.y / reach.x - 100.0).abs() < 1e-3, "{reach}");
+        let far = Vec3::new(0.0, 0.0, reach.x * 50.0);
+        assert!(sampler.try_height(far, Vec3::ZERO).is_some(), "{reach}");
+        let undefined = Terrain {
+            noise_frequency: 3.0e9,
+            ..long
+        };
+        assert_eq!(undefined.sampler().reach(), Some(Vec2::ZERO));
     }
 }
