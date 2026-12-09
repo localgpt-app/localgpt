@@ -117,7 +117,7 @@ impl TerrainParams {
 }
 
 /// Marker component for terrain entities.
-#[derive(Component, Reflect)]
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
 #[reflect(Component)]
 pub struct Terrain {
     /// Size of the terrain.

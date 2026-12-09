@@ -8,7 +8,7 @@ use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 /// Type of foliage to spawn.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, Reflect)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Reflect)]
 #[serde(rename_all = "lowercase")]
 pub enum FoliageType {
     #[default]
@@ -103,7 +103,7 @@ impl Default for FoliageParams {
 }
 
 /// Marker component for foliage entities.
-#[derive(Component, Reflect)]
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
 #[reflect(Component)]
 pub struct Foliage {
     /// Type of foliage.
