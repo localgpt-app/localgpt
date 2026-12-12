@@ -852,6 +852,17 @@ impl FileServer {
     pub fn in_use(&self) -> usize {
         self.lock().per_peer.values().sum()
     }
+
+    /// Readers holding a transfer of `peer`'s: its files being sent, and
+    /// its ended transfers whose reader has not let go yet. A reader that
+    /// has let go is no longer the guest's, though its thread may still
+    /// be running.
+    #[cfg(test)]
+    pub fn holding(&self, peer: PeerId) -> usize {
+        let state = self.lock();
+        state.sending.values().filter(|t| t.peer == peer).count()
+            + state.ending.values().filter(|p| **p == peer).count()
+    }
 }
 
 /// The file `digest` names, from the first of `dirs` that holds it as a
@@ -2169,8 +2180,13 @@ pub(crate) mod tests {
     }
 
     /// Ask, cancel, ask, cancel: a reader whose ask was cancelled still
-    /// counts against its guest until it leaves, so the guest never runs
-    /// more than its own share of readers.
+    /// counts against its guest until it lets go of the transfer, so the
+    /// guest never has more than its share of readers holding its files,
+    /// and the server never more than its readers. What is counted is the
+    /// readers holding one of the guest's transfers, not the threads
+    /// running: a reader that has let go of a file is briefly still
+    /// running before it takes its next request or leaves, and the guest's
+    /// next ask may start a reader in that moment.
     #[test]
     fn asking_and_cancelling_over_and_over_runs_no_more_than_a_guests_share() {
         let dir = tempfile::tempdir().unwrap();
@@ -2179,22 +2195,27 @@ pub(crate) mod tests {
         let g = guest();
         let dirs = || vec![dir.path().to_path_buf()];
         let start = Instant::now();
-        let (mut req, mut peak_readers, mut busy) = (0u32, 0, 0);
+        let (mut req, mut peak_held, mut peak_readers, mut busy) = (0u32, 0, 0, 0);
+        let mut look = || {
+            peak_held = peak_held.max(server.holding(1));
+            peak_readers = peak_readers.max(server.readers());
+        };
         while start.elapsed() < Duration::from_millis(400) {
             req += 1;
             if server.request(1, &d, req, dirs(), g.conn.clone()).is_err() {
                 busy += 1;
             }
-            peak_readers = peak_readers.max(server.readers());
+            look();
             std::thread::sleep(Duration::from_millis(1));
             server.cancel(1, &d, req);
-            peak_readers = peak_readers.max(server.readers());
+            look();
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            peak_readers <= MAX_READS_PER_PEER,
-            "{peak_readers} readers for one guest"
+            peak_held <= MAX_READS_PER_PEER,
+            "{peak_held} readers holding one guest's files"
         );
+        assert!(peak_readers <= MAX_READS, "{peak_readers} readers running");
         assert!(busy > 0, "told busy while its readers were still at work");
         server.forget(1);
         wait_until("the readers leave", || server.readers() == 0);
