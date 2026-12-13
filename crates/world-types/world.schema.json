@@ -581,7 +581,7 @@
               "type": "object",
               "properties": {
                 "axis": {
-                  "description": "Orbit axis (normalized). Default: Y-up.",
+                  "description": "Orbit axis, of any length, normalized when read, in the parent\nframe. Default: Y-up, where the orbit starts on +Z of the centre.",
                   "type": "array",
                   "default": [
                     0.0,
@@ -596,7 +596,7 @@
                   "minItems": 3
                 },
                 "center": {
-                  "description": "Entity to orbit around (mutually exclusive with `center_point`).",
+                  "description": "Entity to orbit around (mutually exclusive with `center_point`).\nThe centre is that entity's authored position, or the origin when\nit does not resolve.",
                   "anyOf": [
                     {
                       "$ref": "#/$defs/EntityRef"
@@ -608,7 +608,7 @@
                   "x-entity-ref": "bindable"
                 },
                 "center_point": {
-                  "description": "Fixed point to orbit around `[x,y,z]` (used if `center` is None).",
+                  "description": "Fixed point to orbit around `[x,y,z]`, used when `center` is absent.",
                   "type": [
                     "array",
                     "null"
@@ -639,7 +639,7 @@
                   "default": 36.0
                 },
                 "tilt": {
-                  "description": "Orbit tilt in degrees (inclination from the axis plane).",
+                  "description": "Orbit tilt in degrees: the inclination of the plane, which tips\nabout −forward (the start direction crossed with the axis,\nright × axis), keeping the radius, so the start leans toward\n+axis.",
                   "type": "number",
                   "format": "float",
                   "default": 0.0
@@ -752,7 +752,7 @@
           ]
         },
         {
-          "description": "Continuously look at / follow another entity.",
+          "description": "Turn the entity's local +Z toward the target entity's origin,\nreplacing the rotation.",
           "type": "object",
           "properties": {
             "LookAt": {
@@ -830,12 +830,12 @@
               "type": "object",
               "properties": {
                 "mode": {
-                  "description": "Loop mode: \"loop\" wraps back to start, \"ping_pong\" reverses.",
+                  "description": "Loop mode: \"loop\" walks the closing leg back to the first\nwaypoint, \"ping_pong\" reverses at each end, \"once\" stops at the\nlast waypoint.",
                   "$ref": "#/$defs/PathMode",
                   "default": "loop"
                 },
                 "orient_to_path": {
-                  "description": "Smoothly interpolate rotation toward movement direction.",
+                  "description": "Face the way it goes (local +Z), snapping at each corner.",
                   "type": "boolean",
                   "default": false
                 },
@@ -846,7 +846,7 @@
                   "default": 2.0
                 },
                 "waypoints": {
-                  "description": "Ordered waypoints `[[x,y,z], ...]`.",
+                  "description": "Ordered waypoints `[[x,y,z], ...]`, absolute positions in the parent frame.",
                   "type": "array",
                   "items": {
                     "type": "array",
@@ -877,7 +877,7 @@
               "type": "object",
               "properties": {
                 "damping": {
-                  "description": "Energy retained per bounce (0.0-1.0).",
+                  "description": "Energy retained per bounce, clamped to `0..=1`: a rebound's speed\nkeeps √damping.",
                   "type": "number",
                   "format": "float",
                   "default": 0.699999988079071
@@ -889,7 +889,7 @@
                   "default": 9.800000190734863
                 },
                 "height": {
-                  "description": "Height of initial/max bounce.",
+                  "description": "The height it is dropped from, above `surface_y`.",
                   "type": "number",
                   "format": "float",
                   "default": 3.0
@@ -1730,7 +1730,7 @@
       ]
     },
     "PathMode": {
-      "description": "Path follow loop mode.",
+      "description": "Path follow loop mode: \"loop\" goes round the waypoints and back along\nthe closing leg to the first; \"ping_pong\" goes to the last waypoint and\nback, reversing at each end; \"once\" goes to the last waypoint, and stays\nthere.",
       "type": "string",
       "enum": [
         "loop",

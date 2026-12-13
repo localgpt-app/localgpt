@@ -7341,9 +7341,9 @@ dependencies = [
 
 [[package]]
 name = "openworldformat"
-version = "0.5.3"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5156b08d63bc7b86db9fc6c62cd541eb1bc7b658940102dc77cace48c030ce7"
+checksum = "97adde27322feaf2293b431275fc09dcf9a38b520239674aa948d7f0d9c03751"
 dependencies = [
  "schemars",
  "serde",
