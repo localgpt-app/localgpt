@@ -47,6 +47,155 @@ pub const BUFFER_GEOMETRY_UTILS_JS: &str =
 /// The three.js release the viewer is written against.
 pub const THREE_VERSION: &str = "0.170.0";
 
+/// The content type every file of [`JOIN_PAGE_FILES`] is served with.
+pub const JS_CONTENT_TYPE: &str = "text/javascript; charset=utf-8";
+
+/// Every file the join page loads, by its path relative to the page: the
+/// whole set a session server serves beside [`SESSION_JOIN_PAGE_HTML`]
+/// (a hosting Gen at `/<path>`, the relay at `/r/<code>/<path>`), each as
+/// [`JS_CONTENT_TYPE`]. [`join_page_requests`] is what a browser asks for.
+pub const JOIN_PAGE_FILES: [(&str, &str); 7] = [
+    ("session-client.js", SESSION_CLIENT_JS),
+    ("world-viewer.js", WORLD_VIEWER_JS),
+    ("cinematography.js", CINEMATOGRAPHY_JS),
+    ("vendor/three.module.js", THREE_MODULE_JS),
+    (
+        "vendor/three/addons/controls/OrbitControls.js",
+        ORBIT_CONTROLS_JS,
+    ),
+    ("vendor/three/addons/loaders/GLTFLoader.js", GLTF_LOADER_JS),
+    (
+        "vendor/three/addons/utils/BufferGeometryUtils.js",
+        BUFFER_GEOMETRY_UTILS_JS,
+    ),
+];
+
+/// The paths a browser requests to load the join page served at
+/// `page_path` (a folder's path, ending in `/`), after the page itself, as
+/// it resolves them: the page's import map and module script, then each
+/// module's static imports, read from [`JOIN_PAGE_FILES`] where the path
+/// names one of them under `page_path`. A path that names none is listed
+/// and not followed. For the servers' tests: each must serve every path.
+pub fn join_page_requests(page_path: &str) -> Vec<String> {
+    let page = SESSION_JOIN_PAGE_HTML;
+    let between = |open: &str| {
+        page.split(open)
+            .nth(1)
+            .and_then(|rest| rest.split("</script>").next())
+            .unwrap_or_default()
+    };
+    // The import map's addresses resolve against the page.
+    let map: serde_json::Value = serde_json::from_str(between("<script type=\"importmap\">"))
+        .expect("the page's import map");
+    let map: Vec<(String, String)> = map["imports"]
+        .as_object()
+        .expect("the import map's imports")
+        .iter()
+        .map(|(key, to)| {
+            let to = to.as_str().expect("an import map address");
+            (key.clone(), resolve_url(page_path, to))
+        })
+        .collect();
+    let resolve = |spec: &str, importer: &str| -> String {
+        if let Some((_, to)) = map.iter().find(|(key, _)| key == spec) {
+            return to.clone();
+        }
+        if let Some((key, to)) = map
+            .iter()
+            .find(|(key, _)| key.ends_with('/') && spec.starts_with(key.as_str()))
+        {
+            return format!("{to}{}", &spec[key.len()..]);
+        }
+        resolve_url(importer, spec)
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let mut queue: Vec<(String, String)> = module_imports(between("<script type=\"module\">"))
+        .into_iter()
+        .map(|spec| (spec, page_path.to_string()))
+        .collect();
+    while let Some((spec, importer)) = queue.pop() {
+        let url = resolve(&spec, &importer);
+        if out.contains(&url) {
+            continue;
+        }
+        out.push(url.clone());
+        let source = url.strip_prefix(page_path).and_then(|rel| {
+            JOIN_PAGE_FILES
+                .iter()
+                .find(|(path, _)| *path == rel)
+                .map(|(_, body)| *body)
+        });
+        if let Some(source) = source {
+            queue.extend(
+                module_imports(source)
+                    .into_iter()
+                    .map(|spec| (spec, url.clone())),
+            );
+        }
+    }
+    out
+}
+
+/// The specifiers of a module's static imports and re-exports
+/// (`import … from '…'`, `} from '…'` closing a multi-line one, `export …
+/// from '…'` and `import '…'`): lines that start such a statement, so a
+/// comment or a string with "from" in it is not one.
+fn module_imports(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let line = line.trim_start();
+        if !["import ", "export ", "}"]
+            .iter()
+            .any(|start| line.starts_with(start))
+        {
+            continue;
+        }
+        let rest = if let Some(at) = line.find("from ") {
+            &line[at + "from ".len()..]
+        } else if let Some(rest) = line.strip_prefix("import ") {
+            rest
+        } else {
+            continue;
+        };
+        let Some(quote) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') else {
+            continue;
+        };
+        if let Some(spec) = rest[1..].split(quote).next() {
+            out.push(spec.to_string());
+        }
+    }
+    out
+}
+
+/// `spec` as a browser resolves it against the path `base`: from the root
+/// when it starts with `/`, else from `base`'s folder, with `.` and `..`
+/// segments folded.
+fn resolve_url(base: &str, spec: &str) -> String {
+    let joined = if spec.starts_with('/') {
+        spec.to_string()
+    } else {
+        let folder = &base[..=base.rfind('/').unwrap_or(0)];
+        format!("{folder}{spec}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    let segments: Vec<&str> = joined.split('/').skip(1).collect();
+    for (i, segment) in segments.iter().enumerate() {
+        match *segment {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+        // A trailing `.` or `..` leaves the path a folder.
+        if i + 1 == segments.len() && matches!(*segment, "." | "..") {
+            parts.push("");
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
 /// Knobs for [`generate_html`].
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
@@ -221,6 +370,8 @@ fn html_escape(s: &str) -> String {
 /// The session join page, served by a hosting Gen at `/` and by
 /// `localgpt-relay` at `/r/<code>/`. Logic lives in
 /// [`SESSION_CLIENT_JS`]; the WebSocket URL derives from the page path.
+/// Every file it loads is named relative to the page, so a server serves
+/// [`JOIN_PAGE_FILES`] beside it, wherever the page is.
 pub const SESSION_JOIN_PAGE_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -266,8 +417,8 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #0b0e14; c
 <script type="importmap">
 {
   "imports": {
-    "three": "/vendor/three.module.js",
-    "three/addons/": "/vendor/three/addons/"
+    "three": "./vendor/three.module.js",
+    "three/addons/": "./vendor/three/addons/"
   }
 }
 </script>
@@ -288,7 +439,7 @@ html, body { width: 100%; height: 100%; overflow: hidden; background: #0b0e14; c
   </div>
 </div>
 <script type="module">
-import { startSessionClient } from '/session-client.js';
+import { startSessionClient } from './session-client.js';
 startSessionClient();
 </script>
 </body>
@@ -405,6 +556,41 @@ mod tests {
         );
         assert!(html.contains("\"three\": \"vendor/three/build/three.module.js\""));
         assert!(html.contains("assetBase: \"\","));
+    }
+
+    /// What a browser asks for to load the join page is exactly
+    /// [`JOIN_PAGE_FILES`], beside the page wherever it is served: at a
+    /// host's root, and under a relay's room. A page or a module that
+    /// named a file from the site's root (which a relay does not serve),
+    /// or a file missing from the set, fails here.
+    #[test]
+    fn the_join_page_loads_its_files_from_beside_itself() {
+        for page in ["/", "/r/Q8QJVD/"] {
+            let mut asked: Vec<String> = join_page_requests(page);
+            asked.sort();
+            let mut files: Vec<String> = JOIN_PAGE_FILES
+                .iter()
+                .map(|(path, _)| format!("{page}{path}"))
+                .collect();
+            files.sort();
+            assert_eq!(asked, files, "the join page at {page}");
+        }
+    }
+
+    #[test]
+    fn urls_resolve_as_a_browser_resolves_them() {
+        assert_eq!(resolve_url("/r/X/", "./a.js"), "/r/X/a.js");
+        assert_eq!(resolve_url("/r/X/", "/a.js"), "/a.js");
+        assert_eq!(resolve_url("/r/X/v/b/c.js", "../u/d.js"), "/r/X/v/u/d.js");
+        assert_eq!(resolve_url("/r/X/", "./vendor/"), "/r/X/vendor/");
+        assert_eq!(resolve_url("/", "../../a.js"), "/a.js");
+        assert_eq!(
+            module_imports(
+                "import {\n  A\n} from 'three';\n// loaded from 'x'\n\
+                 console.warn(`from \"srgb\"`);\nimport './b.js';\nexport { c } from \"./c.js\";"
+            ),
+            ["three", "./b.js", "./c.js"]
+        );
     }
 
     #[test]

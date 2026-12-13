@@ -11,7 +11,9 @@
 //! Endpoints:
 //! - `POST /rooms` → create a room: `{code, host_secret}`
 //! - `GET  /rooms/<code>/host?secret=…` (WS) — the host's one connection
-//! - `GET  /r/<code>/` — the join page (same client a host serves)
+//! - `GET  /r/<code>/` — the join page (same client a host serves), and
+//!   beside it the fixed set of files it loads (`JOIN_PAGE_FILES`);
+//!   `/r/<code>` redirects there
 //! - `GET  /r/<code>/session` (WS) — a guest connection
 //!
 //! Envelope on the host connection (JSON text frames):
@@ -29,7 +31,8 @@ use std::sync::{Arc, RwLock};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::http::header::CONTENT_TYPE;
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
 use localgpt_world_export::html as export_html;
@@ -133,13 +136,14 @@ impl Envelope {
     }
 }
 
+/// The letters of a room code: unambiguous (no 0/O, 1/I/L).
+const ROOM_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
 fn room_code() -> String {
-    // Unambiguous alphabet (no 0/O, 1/I/L).
-    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
     let bytes: [u8; 6] = rand::random();
     bytes
         .iter()
-        .map(|b| ALPHABET[(b % ALPHABET.len() as u8) as usize] as char)
+        .map(|b| ROOM_CODE_ALPHABET[(b % ROOM_CODE_ALPHABET.len() as u8) as usize] as char)
         .collect()
 }
 
@@ -174,30 +178,30 @@ async fn main() {
     axum::serve(listener, app).await.expect("relay serve");
 }
 
-/// The relay's routes over its rooms.
+/// The relay's routes over its rooms. Under a room's path it serves the
+/// join page and the fixed set of files the page loads beside itself
+/// ([`export_html::JOIN_PAGE_FILES`]), each at its own route; any other
+/// path is not found, so nothing else (no folder, no `..`, no other file)
+/// can be named.
 fn router(state: RelayState) -> axum::Router {
-    axum::Router::new()
+    let mut router = axum::Router::new()
         .route("/rooms", post(create_room))
         .route("/rooms/{code}/host", get(host_ws))
         .route("/r/{code}/", get(join_page))
-        .route("/r/{code}", get(join_page))
-        .route("/r/{code}/session", get(guest_ws))
-        .route("/r/{code}/world-viewer.js", get(viewer_js))
-        .route("/r/{code}/cinematography.js", get(cinematography_js))
-        .route("/r/{code}/session-client.js", get(client_js))
-        .route("/r/{code}/vendor/three.module.js", get(vendor_three))
-        .route(
-            "/r/{code}/vendor/three/addons/controls/OrbitControls.js",
-            get(vendor_orbit),
-        )
-        .route(
-            "/r/{code}/vendor/three/addons/loaders/GLTFLoader.js",
-            get(vendor_gltf),
-        )
-        .route(
-            "/r/{code}/vendor/three/addons/utils/BufferGeometryUtils.js",
-            get(vendor_bgu),
-        )
+        .route("/r/{code}", get(to_join_page))
+        .route("/r/{code}/session", get(guest_ws));
+    for (path, body) in export_html::JOIN_PAGE_FILES {
+        router = router.route(
+            &format!("/r/{{code}}/{path}"),
+            get(move |Path(code): Path<String>| async move {
+                if !is_room_code(&code) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                ([(CONTENT_TYPE, export_html::JS_CONTENT_TYPE)], body).into_response()
+            }),
+        );
+    }
+    router
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)
 }
@@ -459,46 +463,27 @@ async fn run_guest(
 // The join page + statics (the same client a host serves itself)
 // ---------------------------------------------------------------------------
 
-async fn join_page() -> impl IntoResponse {
-    Html(export_html::SESSION_JOIN_PAGE_HTML)
+/// Whether `code` could name a room: as [`room_code`] makes them.
+fn is_room_code(code: &str) -> bool {
+    code.len() == 6 && code.bytes().all(|b| ROOM_CODE_ALPHABET.contains(&b))
 }
 
-async fn viewer_js() -> impl IntoResponse {
-    js(export_html::WORLD_VIEWER_JS)
+/// The join page, for a path a room code could name. Its files are named
+/// relative to it, so it is served only at the folder's path.
+async fn join_page(Path(code): Path<String>) -> Response {
+    if !is_room_code(&code) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Html(export_html::SESSION_JOIN_PAGE_HTML).into_response()
 }
 
-async fn cinematography_js() -> impl IntoResponse {
-    js(export_html::CINEMATOGRAPHY_JS)
-}
-
-async fn client_js() -> impl IntoResponse {
-    js(export_html::SESSION_CLIENT_JS)
-}
-
-async fn vendor_three() -> impl IntoResponse {
-    js(export_html::THREE_MODULE_JS)
-}
-
-async fn vendor_orbit() -> impl IntoResponse {
-    js(export_html::ORBIT_CONTROLS_JS)
-}
-
-async fn vendor_gltf() -> impl IntoResponse {
-    js(export_html::GLTF_LOADER_JS)
-}
-
-async fn vendor_bgu() -> impl IntoResponse {
-    js(export_html::BUFFER_GEOMETRY_UTILS_JS)
-}
-
-fn js(body: &'static str) -> impl IntoResponse {
-    (
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "text/javascript; charset=utf-8",
-        )],
-        body,
-    )
+/// `/r/<code>` to `/r/<code>/`, where the page's relative paths resolve
+/// under the room (a browser keeps the link's `#t=…` across it).
+async fn to_join_page(Path(code): Path<String>) -> Response {
+    if !is_room_code(&code) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Redirect::permanent(&format!("/r/{code}/")).into_response()
 }
 
 #[cfg(test)]
@@ -531,6 +516,111 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
         (addr, code, secret)
+    }
+
+    /// A GET through the relay's own router: the status, the content type
+    /// and the body.
+    async fn get_path(path: &str) -> (StatusCode, String, String, Option<String>) {
+        use tower::ServiceExt as _;
+        let request = axum::http::Request::get(path)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router(RelayState::default())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let header = |name| {
+            response
+                .headers()
+                .get(name)
+                .map(|v: &axum::http::HeaderValue| v.to_str().unwrap().to_string())
+        };
+        let (content_type, location) = (
+            header(CONTENT_TYPE).unwrap_or_default(),
+            header(axum::http::header::LOCATION),
+        );
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            content_type,
+            String::from_utf8(body.to_vec()).unwrap(),
+            location,
+        )
+    }
+
+    /// A browser guest opening a relay link gets the page, and every file
+    /// a browser asks for to load it (the page's script, the viewer and
+    /// three.js with its addons, as their imports name them) under the
+    /// room, as JavaScript. A page that named a file from the site's root,
+    /// or a file the relay stopped serving, fails here.
+    #[tokio::test]
+    async fn a_relay_link_serves_the_join_page_and_everything_it_loads() {
+        let code = room_code();
+        let page = format!("/r/{code}/");
+        let (status, content_type, body, _) = get_path(&page).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(content_type.starts_with("text/html"), "{content_type}");
+        assert_eq!(body, export_html::SESSION_JOIN_PAGE_HTML);
+
+        let asked = export_html::join_page_requests(&page);
+        assert_eq!(asked.len(), export_html::JOIN_PAGE_FILES.len(), "{asked:?}");
+        for url in asked {
+            let (status, content_type, body, _) = get_path(&url).await;
+            assert_eq!(status, StatusCode::OK, "{url}");
+            assert_eq!(content_type, "text/javascript; charset=utf-8", "{url}");
+            let (_, want) = export_html::JOIN_PAGE_FILES
+                .iter()
+                .find(|(path, _)| url == format!("{page}{path}"))
+                .unwrap();
+            assert_eq!(body, *want, "{url}");
+        }
+
+        // A link without the closing slash goes to the page's folder, where
+        // its relative paths resolve under the room.
+        let (status, _, _, location) = get_path(&format!("/r/{code}")).await;
+        assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(location.as_deref(), Some(page.as_str()));
+    }
+
+    /// The relay serves nothing but the page and its fixed files: not the
+    /// files from the site's root, not a folder, not a path climbing out
+    /// with `..`, not a name a room code could not be.
+    #[tokio::test]
+    async fn a_path_outside_the_page_and_its_files_is_not_found() {
+        let code = room_code();
+        for path in [
+            "/".to_string(),
+            "/session-client.js".into(),
+            "/vendor/three.module.js".into(),
+            "/r/".into(),
+            format!("/r/{code}/vendor/"),
+            format!("/r/{code}/vendor/three/addons/"),
+            format!("/r/{code}/vendor/three/addons/controls/"),
+            format!("/r/{code}/index.html"),
+            format!("/r/{code}/session-info"),
+            format!("/r/{code}/../../Cargo.toml"),
+            format!("/r/{code}/vendor/../../{code}/session-client.js"),
+            format!("/r/{code}/%2e%2e/%2e%2e/etc/passwd"),
+            format!("/r/{code}/vendor/three/addons/controls/..%2f..%2f..%2fsession-client.js"),
+            format!("/r/{code}/session-client.js/x"),
+            "/r/not-a-room/".into(),
+            "/r/not-a-room".into(),
+            "/r/..%2f..%2f/session-client.js".into(),
+            "/r/abcdef/session-client.js".into(),
+            "/r/Q8QJV0/".into(),
+            "/rooms".into(),
+        ] {
+            let (status, _, body, location) = get_path(&path).await;
+            assert!(
+                status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+                "{path}: {status} {location:?} ({} bytes)",
+                body.len()
+            );
+            assert!(body.len() < 64, "{path}: {body}");
+        }
     }
 
     /// The next envelope the host is sent.
