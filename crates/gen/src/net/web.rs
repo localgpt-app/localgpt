@@ -578,26 +578,21 @@ pub fn primary_lan_ip() -> Option<Ipv4Addr> {
 // ---------------------------------------------------------------------------
 
 /// The web routes, merged into the session HTTP server.
+/// The join page at `/` and the files it loads beside it
+/// (`JOIN_PAGE_FILES`, the set the relay serves under a room), so the
+/// page works with no internet.
 pub fn web_router(bridge: WebBridge) -> axum::Router {
-    axum::Router::new()
+    use localgpt_world_export::html::{JOIN_PAGE_FILES, JS_CONTENT_TYPE};
+    let mut router = axum::Router::new()
         .route("/", get(join_page))
-        .route("/world-viewer.js", get(viewer_js))
-        .route("/cinematography.js", get(cinematography_js))
-        .route("/session-client.js", get(client_js))
-        .route("/session-info", get(session_info))
-        .route("/vendor/three.module.js", get(vendor_three))
-        .route(
-            "/vendor/three/addons/controls/OrbitControls.js",
-            get(vendor_orbit),
-        )
-        .route(
-            "/vendor/three/addons/loaders/GLTFLoader.js",
-            get(vendor_gltf),
-        )
-        .route(
-            "/vendor/three/addons/utils/BufferGeometryUtils.js",
-            get(vendor_bgu),
-        )
+        .route("/session-info", get(session_info));
+    for (path, body) in JOIN_PAGE_FILES {
+        router = router.route(
+            &format!("/{path}"),
+            get(move || async move { ([(header::CONTENT_TYPE, JS_CONTENT_TYPE)], body) }),
+        );
+    }
+    router
         .route(SESSION_ROUTE, get(session_ws))
         .with_state(bridge)
 }
@@ -657,21 +652,6 @@ async fn join_page() -> impl IntoResponse {
     Html(localgpt_world_export::html::SESSION_JOIN_PAGE_HTML)
 }
 
-async fn viewer_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        localgpt_world_export::html::WORLD_VIEWER_JS,
-    )
-}
-
-/// The `./cinematography.js` the viewer imports, next to it.
-async fn cinematography_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        localgpt_world_export::html::CINEMATOGRAPHY_JS,
-    )
-}
-
 /// What a joiner needs to know before saying hello (protocol version,
 /// session name, whether a secret is required).
 async fn session_info(State(bridge): State<WebBridge>) -> impl IntoResponse {
@@ -680,42 +660,6 @@ async fn session_info(State(bridge): State<WebBridge>) -> impl IntoResponse {
         "name": bridge.session_name,
         "secret_required": bridge.token.is_some(),
     }))
-}
-
-async fn client_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        localgpt_world_export::html::SESSION_CLIENT_JS,
-    )
-}
-
-/// Vendored three.js, served so the join page works with no internet.
-async fn vendor_three() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        localgpt_world_export::html::THREE_MODULE_JS,
-    )
-}
-
-async fn vendor_orbit() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        localgpt_world_export::html::ORBIT_CONTROLS_JS,
-    )
-}
-
-async fn vendor_gltf() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        localgpt_world_export::html::GLTF_LOADER_JS,
-    )
-}
-
-async fn vendor_bgu() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        localgpt_world_export::html::BUFFER_GEOMETRY_UTILS_JS,
-    )
 }
 
 async fn session_ws(
@@ -1429,6 +1373,64 @@ mod tests {
         }
         // The connection's frame channel is reachable from the bridge.
         assert!(bridge.conns.lock().unwrap().contains_key(&id));
+    }
+
+    /// A guest's browser on the host's own link gets the join page at `/`
+    /// and every file a browser asks for to load it, as JavaScript, from
+    /// the same table the relay serves under a room.
+    #[test]
+    fn a_hosts_link_serves_the_join_page_and_everything_it_loads() {
+        use localgpt_world_export::html::{JOIN_PAGE_FILES, join_page_requests};
+        let (bridge, _rx) = WebBridge::new(Some("tok".into()), "test");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, web_router(bridge)).await.unwrap();
+            });
+            let client = reqwest::Client::new();
+            let get = |path: String| {
+                let client = client.clone();
+                async move {
+                    let response = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        client.get(format!("http://{addr}{path}")).send(),
+                    )
+                    .await
+                    .expect("an answer in time")
+                    .unwrap();
+                    let status = response.status().as_u16();
+                    let content_type = response
+                        .headers()
+                        .get("content-type")
+                        .map(|v| v.to_str().unwrap().to_string())
+                        .unwrap_or_default();
+                    (status, content_type, response.text().await.unwrap())
+                }
+            };
+            let (status, content_type, body) = get("/".into()).await;
+            assert_eq!(status, 200);
+            assert!(content_type.starts_with("text/html"), "{content_type}");
+            assert_eq!(body, localgpt_world_export::html::SESSION_JOIN_PAGE_HTML);
+            let asked = join_page_requests("/");
+            assert_eq!(asked.len(), JOIN_PAGE_FILES.len(), "{asked:?}");
+            for url in asked {
+                let (status, content_type, body) = get(url.clone()).await;
+                assert_eq!(status, 200, "{url}");
+                assert_eq!(content_type, "text/javascript; charset=utf-8", "{url}");
+                assert!(
+                    JOIN_PAGE_FILES
+                        .iter()
+                        .any(|(path, file)| url == format!("/{path}") && body == *file),
+                    "{url}"
+                );
+            }
+            server.abort();
+        });
     }
 
     /// A PIN session with the invite token `tok`, its package in `workspace`.

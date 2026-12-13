@@ -88,7 +88,7 @@ localgpt-relay 9911                                   # on the server; put a TLS
 localgpt-gen --host --relay https://relay.example.com # prints: Internet guests: https://relay.example.com/r/Q8QJVD/#t=<token>
 ```
 
-The relay forwards frames by room code and keeps no world state, but it encrypts nothing and serves the join page itself, so whoever runs a relay can read its rooms: run your own, and relay only a world you would show anyone. LAN guests and relay guests share the same room.
+The relay forwards frames by room code and keeps no world state, but it encrypts nothing and serves the join page itself, so whoever runs a relay can read its rooms: run your own, and relay only a world you would show anyone. LAN guests and relay guests share the same room. The page and the scripts it loads come from the relay too, built into it, so a relay serves the join page of the release it was built from: rebuild and restart it after you update. How to build and run one is in [the relay's README](https://github.com/localgpt-app/localgpt/blob/main/crates/relay/README.md).
 
 ## Security
 

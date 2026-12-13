@@ -122,6 +122,17 @@ could serve a page of its own. A TLS terminator in front of it protects the
 hops to the relay, not the room from it: run your own. The host still checks
 the invite token. Local LAN guests and relay guests share the same room.
 
+The join page names every file it loads relative to itself (its import map,
+its module script, `session-client.js`'s import of `./world-viewer.js`), so
+one page loads at a host's `/` and at the relay's `/r/<code>/`. Both serve
+the same fixed list beside it, `localgpt-world-export`'s `JOIN_PAGE_FILES`,
+each at its own route as `text/javascript`: the relay serves nothing else
+(no folder, no other path), and only under a name a room code could be;
+`/r/<code>` redirects to `/r/<code>/`. `join_page_requests` lists what a
+browser asks for, and each server's test requests all of it. The page and
+its files are built into the relay, so a relay serves those of the release
+it was built from; building and running one is in `crates/relay/README.md`.
+
 ## Trust model
 
 - Rooms are guarded by **bearer secrets**: the PIN (native joiners) and the
