@@ -6,13 +6,14 @@
  * receives the world, applies committed ops live, shows peers as avatars,
  * and sends presence, chat and prompts.
  *
- * The host serves this file at /session-client.js next to the join page;
- * the page's importmap provides "three" and "./world-viewer.js" is served
- * at /world-viewer.js.
+ * Served next to the join page (at /session-client.js by a host, at
+ * /r/<code>/session-client.js by a relay), with world-viewer.js beside it;
+ * the page's importmap provides "three". Every import is relative, so the
+ * page loads wherever it is served.
  */
 
 import * as THREE from 'three';
-import { createWorldViewer } from '/world-viewer.js';
+import { createWorldViewer } from './world-viewer.js';
 
 const AVATAR_COLORS = [0x5b8dd9, 0xd95f5f, 0x5fd98a, 0xd9b45f, 0xa55fd9, 0x5fd1d9, 0xd95fa1, 0x8ed95f];
 

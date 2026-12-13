@@ -25,6 +25,8 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 # A host and a guest against the relay, as Gen's `--join` connects.
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
+# Requests through the relay's own router, as a browser makes them.
+tower = { version = "0.5", features = ["util"] }
 
 [[bin]]
 name = "localgpt-relay"
