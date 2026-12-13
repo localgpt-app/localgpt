@@ -436,6 +436,20 @@ fn grid_indices(resolution: u32) -> Vec<u32> {
 #[reflect(Component)]
 pub struct TerrainFollower;
 
+/// How far above the terrain a follower's origin stands: an NPC's capsule
+/// is drawn about its centre, so it stands that high to be on the ground.
+/// A follower without one has its origin on the terrain.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroundOffset(pub f32);
+
+/// Every terrain follower, with how far above the terrain it stands.
+type Followers<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, Option<&'static GroundOffset>),
+    (With<TerrainFollower>, Without<Terrain>),
+>;
+
 /// Generate terrain mesh from noise parameters, centred on the origin: the
 /// terrain's transform places it at `params.position`. A caller that keeps
 /// the seed resolves it first ([`TerrainParams::with_seed`]).
@@ -560,7 +574,7 @@ impl Plugin for TerrainPlugin {
 /// read.
 pub(crate) fn terrain_follow_system(
     terrains: Query<(Entity, &Terrain)>,
-    followers: Query<Entity, (With<TerrainFollower>, Without<Terrain>)>,
+    followers: Followers,
     mut transforms: Query<(&'static mut Transform, Option<&'static ChildOf>)>,
 ) {
     type Transforms<'w, 's> = Query<'w, 's, (&'static mut Transform, Option<&'static ChildOf>)>;
@@ -592,13 +606,13 @@ pub(crate) fn terrain_follow_system(
     let sampler = terrain.sampler();
     // Parents before their children, so a follower under a follower reads
     // where its parent stands this frame.
-    let mut order: Vec<(usize, Entity)> = followers
+    let mut order: Vec<(usize, Entity, f32)> = followers
         .iter()
-        .filter(|f| !carriers.contains(f))
-        .map(|f| (chain(f, &transforms).len(), f))
+        .filter(|(f, _)| !carriers.contains(f))
+        .map(|(f, offset)| (chain(f, &transforms).len(), f, offset.map_or(0.0, |o| o.0)))
         .collect();
-    order.sort_unstable();
-    for (_, follower) in order {
+    order.sort_unstable_by_key(|(depth, follower, _)| (*depth, *follower));
+    for (_, follower, offset) in order {
         let up = chain(follower, &transforms);
         let parent_at = world(&up[1..], &transforms).translation();
         let Ok((mut transform, _)) = transforms.get_mut(follower) else {
@@ -607,7 +621,7 @@ pub(crate) fn terrain_follow_system(
         let at = parent_at + transform.translation;
         // One where the terrain has no height stays where it is.
         if let Some(height) = sampler.try_height(at, origin) {
-            transform.translation.y = height - parent_at.y;
+            transform.translation.y = height + offset - parent_at.y;
         }
     }
 }

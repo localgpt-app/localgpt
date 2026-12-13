@@ -49,7 +49,7 @@ By area, for game-like world building:
 |------|-------------|
 | `gen_spawn_player` | Spawn a controllable player character with movement, camera, and collision |
 | `gen_set_spawn_point` | Set spawn/respawn location for the player |
-| `gen_add_npc` | Create an NPC with idle, patrol, or wander behavior |
+| `gen_add_npc` | Create an NPC with idle, patrol, or wander behavior; `gen_save_world` saves it as the format's `ext-npc` extension |
 | `gen_set_npc_dialogue` | Attach a branching conversation tree to an NPC |
 | `gen_set_camera_mode` | Switch camera mode (first_person, third_person, top_down, fixed) |
 

@@ -2238,6 +2238,11 @@ fn process_gen_commands(
                     &params.creation_library,
                     &params.save_marks,
                     &params.pending_gltf,
+                    &super::world::NpcQueries {
+                        npcs: &params.npcs,
+                        walks: &params.npc_behaviors.as_readonly(),
+                        dialogues: &params.dialogues,
+                    },
                 );
                 // Its mesh files are found there from now on.
                 if let GenResponse::WorldSaved { path, .. } = &saved {
@@ -2365,6 +2370,12 @@ fn process_gen_commands(
                                 &mut params.pending_gltf,
                                 Some(&world_dir),
                                 Some(&mut pending),
+                            );
+                            make_loaded_npcs(
+                                &world_load.world_entities,
+                                &mut commands,
+                                &params.registry,
+                                &mut pending,
                             );
                         }
 
@@ -10301,16 +10312,26 @@ fn restore_npcs(
             if let Some(restore) = npcs.get(&we.id)
                 && let Some(entity) = registry.get_entity_by_id(&we.id)
             {
-                let mat = we.material.clone().unwrap_or_default();
-                let (material, _) = textured_material(&mat, None, asset_server);
-                crate::character::npc::make_npc(
-                    commands,
-                    entity,
-                    meshes,
-                    restore.npc.clone(),
-                    restore.behavior.clone(),
-                    materials.add(material),
-                );
+                if we.shape.is_some() || we.mesh_asset.is_some() {
+                    // A body of its own, which the respawn drew.
+                    crate::character::npc::make_character(
+                        commands,
+                        entity,
+                        restore.npc.clone(),
+                        restore.behavior.clone(),
+                    );
+                } else {
+                    let mat = we.material.clone().unwrap_or_default();
+                    let (material, _) = textured_material(&mat, None, asset_server);
+                    crate::character::npc::make_npc(
+                        commands,
+                        entity,
+                        meshes,
+                        restore.npc.clone(),
+                        restore.behavior.clone(),
+                        materials.add(material),
+                    );
+                }
                 if let Some(dialogue) = &restore.dialogue {
                     commands.entity(entity).insert(dialogue.clone());
                     pending.dialogues.insert(entity, dialogue.clone());
@@ -10321,6 +10342,61 @@ fn restore_npcs(
             }
         }
         _ => {}
+    }
+}
+
+/// Make each loaded entity whose record holds an `ext-npc` block that
+/// reads an NPC again: its walk, its ground, its dialogue and nameplate,
+/// on the body its record drew. A block that is not an object makes no
+/// character and rides along in the record; one that cannot be read in
+/// part makes a character without that part (`ext_npc::read`).
+fn make_loaded_npcs(
+    world_entities: &[wt::WorldEntity],
+    commands: &mut Commands,
+    registry: &NameRegistry,
+    pending: &mut PendingEdits,
+) {
+    use crate::character::ext_npc;
+    for we in world_entities {
+        let Some(block) = we.extra.get(ext_npc::EXTENSION) else {
+            continue;
+        };
+        let Some(read) = ext_npc::read(block) else {
+            tracing::warn!(
+                "'{}': its {} is not an object, so it is no character; it is kept as written",
+                we.name.as_str(),
+                ext_npc::EXTENSION
+            );
+            continue;
+        };
+        // One skipped for a name already in the scene is not this record.
+        let Some(entity) = registry
+            .get_entity(we.name.as_str())
+            .filter(|e| registry.get_id(*e) == Some(we.id))
+        else {
+            continue;
+        };
+        let (npc, behavior, dialogue) = crate::character::npc::from_block(
+            block,
+            read,
+            we.name.as_str(),
+            Vec3::from_array(we.transform.position),
+            we.id.0,
+        );
+        crate::character::npc::make_character(commands, entity, npc.clone(), behavior.clone());
+        if let Some(dialogue) = &dialogue {
+            commands.entity(entity).insert(dialogue.clone());
+            pending.dialogues.insert(entity, dialogue.clone());
+        }
+        // An edit later this frame reads these: the inserts are deferred.
+        pending.npcs.insert(
+            entity,
+            NpcRestore {
+                npc,
+                behavior,
+                dialogue,
+            },
+        );
     }
 }
 
@@ -16060,8 +16136,9 @@ mod tests {
         assert!(files >= 2, "the blockout drew too little: {saved:?}");
     }
 
-    /// An NPC, a spawn point and an imported glTF are left out of the save,
-    /// and the save says so for each; the defaults the scene starts with
+    /// A spawn point and an imported glTF are left out of the save, and the
+    /// save says so for each; an NPC is saved, as the format's `ext-npc`
+    /// extension, and not warned about; the defaults the scene starts with
     /// are not warned about.
     #[test]
     fn a_save_warns_for_each_placed_entity_it_leaves_out() {
@@ -16086,14 +16163,20 @@ mod tests {
             .resource_mut::<NameRegistry>()
             .insert("ship".into(), ship);
         let warnings = save_warnings(&mut app, &mut link, "save_warns_skipped");
-        for name in ["guard", "start", "ship"] {
+        assert!(
+            !warnings.iter().any(|w| w.contains("'guard'")),
+            "{warnings:?}"
+        );
+        let saved = saved_manifest(&app, "save_warns_skipped");
+        assert!(saved_named(&saved, "guard").extra.contains_key("ext-npc"));
+        for name in ["start", "ship"] {
             let n = warnings
                 .iter()
                 .filter(|w| w.contains(&format!("'{name}'")) && w.contains("saved world"))
                 .count();
             assert_eq!(n, 1, "'{name}' warned {n} times: {warnings:?}");
         }
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
     }
 
     /// A node of a glTF scene that is saved by its source comes back with
@@ -21488,5 +21571,539 @@ mod tests {
             );
         }
         frame_done(v);
+    }
+
+    // NPCs saved and loaded as the format's `ext-npc` extension.
+
+    /// What makes `name` an NPC, as the scene has it after a frame: its
+    /// marker, its walk from its start, its dialogue, and how many
+    /// nameplates hang under it.
+    fn npc_of(
+        app: &mut App,
+        name: &str,
+    ) -> (
+        crate::character::Npc,
+        crate::character::NpcBehavior,
+        Option<crate::character::DialogueTree>,
+        usize,
+    ) {
+        use crate::character::npc::{Npc, NpcBehavior, NpcNameplate};
+        app.update();
+        let e = live_named(app, name).unwrap_or_else(|| panic!("no '{name}'"));
+        let world = app.world();
+        let npc = world
+            .get::<Npc>(e)
+            .unwrap_or_else(|| panic!("'{name}' is no NPC"))
+            .clone();
+        let walk = world.get::<NpcBehavior>(e).unwrap().restarted();
+        let dialogue = world.get::<crate::character::DialogueTree>(e).cloned();
+        let plates = world
+            .get::<Children>(e)
+            .map(|c| {
+                c.iter()
+                    .filter(|c| world.get::<NpcNameplate>(*c).is_some())
+                    .count()
+            })
+            .unwrap_or(0);
+        (npc, walk, dialogue, plates)
+    }
+
+    /// The manifest saved under `world` in the workspace's skills.
+    fn saved_manifest(app: &App, world: &str) -> wt::WorldManifest {
+        let dir = app
+            .world()
+            .resource::<GenWorkspace>()
+            .path
+            .join("skills")
+            .join(world);
+        ron::from_str(&std::fs::read_to_string(dir.join("world.ron")).unwrap()).unwrap()
+    }
+
+    fn saved_named<'a>(manifest: &'a wt::WorldManifest, name: &str) -> &'a wt::WorldEntity {
+        manifest
+            .entities
+            .iter()
+            .find(|e| e.name.as_str() == name)
+            .unwrap_or_else(|| panic!("'{name}' is not saved"))
+    }
+
+    fn add_npc(app: &mut App, link: &mut CommandLink, spec: serde_json::Value) {
+        let resp = step(
+            app,
+            link,
+            GenCommand::SpawnNpc(serde_json::from_value(spec).unwrap()),
+        );
+        assert!(matches!(resp, GenResponse::Spawned { .. }), "{resp:?}");
+    }
+
+    /// One NPC of each walk, the idle one with a dialogue.
+    fn three_npcs(case: &str) -> (App, CommandLink) {
+        let (mut app, mut link) = lone_boat(case);
+        add_npc(
+            &mut app,
+            &mut link,
+            serde_json::json!({"name": "keeper", "position": [0.0, 0.0, 3.0]}),
+        );
+        add_npc(
+            &mut app,
+            &mut link,
+            serde_json::json!({"name": "guard", "position": [1.0, 0.0, 0.0],
+                "behavior": "patrol", "patrol_speed": 2.5,
+                "patrol_points": [[1.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 0.0, 4.0]]}),
+        );
+        add_npc(
+            &mut app,
+            &mut link,
+            serde_json::json!({"name": "goat", "position": [-4.0, 0.0, 2.0],
+                "behavior": "wander", "patrol_speed": 2.0}),
+        );
+        let dialogue: crate::character::SetDialogueParams =
+            serde_json::from_value(serde_json::json!({
+                "npc_id": "keeper", "start_node": "hello", "trigger": "proximity",
+                "trigger_radius": 4.0,
+                "nodes": [
+                    {"id": "hello", "text": "Mind the steps.",
+                     "choices": [{"text": "Which steps?", "next_node_id": "steps"},
+                                 {"text": "Bye."}]},
+                    {"id": "steps", "speaker": "Keeper", "text": "The ones by the water."}],
+            }))
+            .unwrap();
+        step(&mut app, &mut link, GenCommand::SetNpcDialogue(dialogue));
+        app.update();
+        (app, link)
+    }
+
+    /// Saved and loaded back, each NPC is the same NPC: the same walk kind
+    /// and values, ground, dialogue and one nameplate, field by field.
+    #[test]
+    fn an_npc_saves_and_loads_back_as_the_same_npc() {
+        let (mut app, mut link) = three_npcs("npc-round-trip");
+        let before: Vec<_> = ["keeper", "guard", "goat"]
+            .map(|name| npc_of(&mut app, name))
+            .into();
+        save_clear_load(&mut app, &mut link, "npc_round_trip");
+        for (name, (npc, walk, dialogue, _)) in ["keeper", "guard", "goat"].into_iter().zip(before)
+        {
+            let (loaded, loaded_walk, loaded_dialogue, plates) = npc_of(&mut app, name);
+            assert_eq!(loaded.name, npc.name, "{name}");
+            assert_eq!(loaded.follows_ground, npc.follows_ground, "{name}");
+            assert_eq!(loaded.ground_offset, npc.ground_offset, "{name}");
+            assert_eq!(loaded_walk, walk, "{name}");
+            assert_eq!(loaded_dialogue, dialogue, "{name}");
+            assert_eq!(plates, 1, "{name}: one nameplate");
+            assert!(loaded.loaded.is_some(), "{name}: the block rides on it");
+            let e = entity_named(&app, name);
+            assert!(
+                app.world()
+                    .get::<crate::terrain::TerrainFollower>(e)
+                    .is_some(),
+                "{name} follows the ground"
+            );
+        }
+        let (_, _, dialogue, _) = npc_of(&mut app, "keeper");
+        let dialogue = dialogue.expect("the keeper talks");
+        assert_eq!(
+            dialogue.trigger,
+            crate::character::DialogueTrigger::Proximity
+        );
+        assert_eq!(dialogue.trigger_radius, 4.0);
+        assert_eq!(dialogue.nodes["steps"].speaker.as_deref(), Some("Keeper"));
+        // And saved again unchanged, the blocks are the same blocks.
+        let first = saved_manifest(&app, "npc_round_trip");
+        let path = save_clear_load(&mut app, &mut link, "npc_round_trip_again");
+        assert!(path.exists());
+        let again = saved_manifest(&app, "npc_round_trip_again");
+        for name in ["keeper", "guard", "goat"] {
+            assert_eq!(
+                saved_named(&again, name).extra,
+                saved_named(&first, name).extra,
+                "{name}"
+            );
+        }
+    }
+
+    /// Each walk `gen_add_npc` makes is saved in the page's shape, on a
+    /// capsule body with the NPC's colour, with no warning.
+    #[test]
+    fn each_walk_kind_is_saved_in_the_ext_npc_shape() {
+        let (mut app, mut link) = three_npcs("npc-shapes");
+        let warnings = save_warnings(&mut app, &mut link, "npc_shapes");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let manifest = saved_manifest(&app, "npc_shapes");
+        let block = |name: &str| saved_named(&manifest, name).extra["ext-npc"].clone();
+        assert_eq!(
+            block("keeper"),
+            serde_json::json!({
+                "walk": {"kind": "idle", "radius": 10.0},
+                "follows_ground": true, "ground_offset": 0.9,
+                "dialogue": {"start": "hello",
+                    "trigger": {"event": "proximity", "radius": 4.0},
+                    "nodes": [
+                        {"id": "hello", "text": "Mind the steps.",
+                         "choices": [{"text": "Which steps?", "next": "steps"},
+                                     {"text": "Bye.", "next": null}]},
+                        {"id": "steps", "speaker": "Keeper",
+                         "text": "The ones by the water."}]}})
+        );
+        assert_eq!(
+            block("guard")["walk"],
+            serde_json::json!({"kind": "patrol",
+                "points": [[1.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 0.0, 4.0]],
+                "speed": 2.5, "wait": 1.0, "mode": "loop", "phase": 0.0})
+        );
+        let goat = saved_named(&manifest, "goat");
+        assert_eq!(
+            block("goat")["walk"],
+            serde_json::json!({"kind": "wander", "center": [-4.0, 0.0, 2.0],
+                "radius": 8.0, "speed": 1.2, "wait": [2.0, 5.0], "seed": goat.id.0,
+                "legs": 64, "phase": 0.0})
+        );
+        for name in ["keeper", "guard", "goat"] {
+            let we = saved_named(&manifest, name);
+            assert_eq!(
+                we.shape,
+                Some(wt::Shape::Capsule {
+                    radius: 0.3,
+                    half_length: 0.6
+                }),
+                "{name}"
+            );
+            assert_eq!(
+                we.material.as_ref().map(|m| m.color),
+                Some(crate::character::npc::NPC_COLOR),
+                "{name}"
+            );
+        }
+        // Where the walk has taken it is not where it was placed.
+        assert_eq!(goat.transform.position, [-4.0, 0.0, 2.0]);
+    }
+
+    /// The saved world passes the format's Strict Mode and the world lint
+    /// with no error; the same world with the key misspelt `ext-npx` fails
+    /// Strict Mode, and the lint names the extension meant.
+    #[test]
+    fn a_saved_npc_passes_strict_mode_and_a_misspelt_key_fails_it() {
+        let (mut app, mut link) = three_npcs("npc-strict");
+        save_warnings(&mut app, &mut link, "npc_strict");
+        let manifest = saved_manifest(&app, "npc_strict");
+        let text = serde_json::to_string(&manifest).unwrap();
+        assert!(text.contains("\"ext-npc\""));
+        openworldformat::strict::parse_manifest_strict(&text)
+            .unwrap_or_else(|e| panic!("strict: {e}"));
+        // The lint has no warning about a character: what it says of one
+        // is a note.
+        let report = localgpt_world_agent::lint::lint(&manifest);
+        let npcs = ["keeper", "guard", "goat"];
+        assert!(
+            report.diagnostics.iter().all(|d| {
+                d.severity != localgpt_world_agent::lint::Severity::Warning
+                    || !d.entities.iter().any(|e| npcs.contains(&e.as_str()))
+            }),
+            "{:?}",
+            report.diagnostics
+        );
+        let misspelt = text.replace("\"ext-npc\"", "\"ext-npx\"");
+        let refused = openworldformat::strict::parse_manifest_strict(&misspelt)
+            .expect_err("ext-npx is no registered extension");
+        assert!(refused.to_string().contains("ext-npx"), "{refused}");
+        let misspelt: wt::WorldManifest = serde_json::from_str(&misspelt).unwrap();
+        let report = localgpt_world_agent::lint::lint(&misspelt);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("did you mean `ext-npc`")),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    /// Loaded, an NPC stays the NPC it was through every history step
+    /// after the load: an edit of it undone and redone, an edit of another
+    /// entity undone, its deletion undone. One nameplate throughout, and
+    /// the block it was loaded from still rides on it.
+    #[test]
+    fn undo_after_a_load_keeps_the_npcs() {
+        let (mut app, mut link) = three_npcs("npc-undo-after-load");
+        save_clear_load(&mut app, &mut link, "npc_undo_after_load");
+        let names = ["keeper", "guard", "goat"];
+        let loaded: Vec<_> = names.map(|name| npc_of(&mut app, name)).into();
+        let same = |app: &mut App, when: &str| {
+            for (name, (npc, walk, dialogue, _)) in names.iter().zip(&loaded) {
+                let (now, now_walk, now_dialogue, plates) = npc_of(app, name);
+                assert_eq!(&now_walk, walk, "{when}: {name}'s walk");
+                assert_eq!(&now_dialogue, dialogue, "{when}: {name}'s dialogue");
+                assert_eq!(now.follows_ground, npc.follows_ground, "{when}: {name}");
+                assert_eq!(now.ground_offset, npc.ground_offset, "{when}: {name}");
+                assert_eq!(
+                    now.loaded.as_ref().map(|l| &l.0),
+                    npc.loaded.as_ref().map(|l| &l.0),
+                    "{when}: {name}'s block"
+                );
+                assert_eq!(plates, 1, "{when}: {name}'s nameplates");
+            }
+        };
+        let mut recolour = modify_cmd("keeper");
+        recolour.color = Some([1.0, 0.0, 0.0, 1.0]);
+        step(&mut app, &mut link, GenCommand::ModifyEntity(recolour));
+        same(&mut app, "keeper recoloured");
+        step(&mut app, &mut link, GenCommand::Undo);
+        same(&mut app, "recolour undone");
+        step(&mut app, &mut link, GenCommand::Redo);
+        same(&mut app, "recolour redone");
+        let mut moved = modify_cmd("boat");
+        moved.position = Some([3.0, 0.0, 0.0]);
+        step(&mut app, &mut link, GenCommand::ModifyEntity(moved));
+        step(&mut app, &mut link, GenCommand::Undo);
+        same(&mut app, "the boat's move undone");
+        for name in names {
+            step(
+                &mut app,
+                &mut link,
+                GenCommand::DeleteEntity { name: name.into() },
+            );
+            step(&mut app, &mut link, GenCommand::Undo);
+        }
+        same(&mut app, "the deletes undone");
+        // And saved, each is written as it was loaded.
+        let first = saved_manifest(&app, "npc_undo_after_load");
+        save_warnings(&mut app, &mut link, "npc_undo_after_load_saved");
+        let again = saved_manifest(&app, "npc_undo_after_load_saved");
+        for name in names {
+            assert_eq!(
+                saved_named(&again, name).extra["ext-npc"],
+                saved_named(&first, name).extra["ext-npc"],
+                "{name}"
+            );
+        }
+    }
+
+    /// Write `entities` as a world named `world` and load it.
+    fn load_entities(
+        app: &mut App,
+        link: &mut CommandLink,
+        world: &str,
+        entities: Vec<wt::WorldEntity>,
+    ) {
+        let dir = app
+            .world()
+            .resource::<GenWorkspace>()
+            .path
+            .join("skills")
+            .join(world);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut manifest = wt::WorldManifest::new(world);
+        manifest.entities = entities;
+        std::fs::write(
+            dir.join("world.ron"),
+            ron::ser::to_string_pretty(&manifest, ron::ser::PrettyConfig::default()).unwrap(),
+        )
+        .unwrap();
+        let resp = link.send(
+            app,
+            GenCommand::LoadWorld {
+                path: dir.to_string_lossy().into_owned(),
+                clear: true,
+            },
+        );
+        assert!(matches!(resp, GenResponse::WorldLoaded { .. }), "{resp:?}");
+        app.update();
+    }
+
+    fn capsule(id: u64, name: &str, block: Option<serde_json::Value>) -> wt::WorldEntity {
+        let mut we = wt::WorldEntity::new(id, name);
+        we.transform.position = [id as f32, 0.0, 0.0];
+        we.shape = Some(crate::character::npc::npc_shape());
+        if let Some(block) = block {
+            we.extra.insert("ext-npc".into(), block);
+        }
+        we
+    }
+
+    /// An entity without the block loads as before: the same record, and
+    /// no NPC made of it.
+    #[test]
+    fn an_entity_without_the_block_loads_unchanged() {
+        let (mut app, mut link) = lone_boat("npc-no-block");
+        let plain = capsule(1, "statue", None);
+        load_entities(&mut app, &mut link, "npc_no_block", vec![plain.clone()]);
+        let e = entity_named(&app, "statue");
+        assert!(app.world().get::<crate::character::Npc>(e).is_none());
+        assert!(
+            app.world()
+                .get::<crate::terrain::TerrainFollower>(e)
+                .is_none()
+        );
+        assert_eq!(record_named(&app, "statue"), plain);
+        save_warnings(&mut app, &mut link, "npc_no_block_saved");
+        let saved = saved_manifest(&app, "npc_no_block_saved");
+        let statue = saved_named(&saved, "statue");
+        assert!(statue.extra.is_empty(), "{:?}", statue.extra);
+        assert_eq!(statue.shape, plain.shape);
+        assert_eq!(statue.transform.position, plain.transform.position);
+    }
+
+    /// Blocks Gen cannot read in part load as the page's "Reading" table
+    /// says, without a panic, and a save writes each block back unchanged:
+    /// an unknown walk kind and a seed that is no integer stand still; a
+    /// dialogue whose start names no node says nothing; a key the page
+    /// does not name rides along; a block that is no object is no NPC.
+    #[test]
+    fn blocks_gen_cannot_read_load_as_the_page_says_and_save_unchanged() {
+        use crate::character::NpcBehavior;
+        let (mut app, mut link) = lone_boat("npc-unreadable");
+        let blocks = [
+            (
+                "flyer",
+                serde_json::json!({"walk": {"kind": "fly", "height": 3}}),
+            ),
+            (
+                "gambler",
+                serde_json::json!({"walk": {"kind": "wander", "seed": 12.5}}),
+            ),
+            (
+                "mute",
+                serde_json::json!({"walk": {"kind": "idle", "radius": 3},
+                    "dialogue": {"start": "bye", "nodes": [{"id": "hello", "text": "Hi."}]}}),
+            ),
+            (
+                "moody",
+                serde_json::json!({"walk": {"kind": "idle", "radius": 2}, "mood": "grumpy",
+                    "follows_ground": false}),
+            ),
+            ("word", serde_json::json!("guard")),
+        ];
+        let entities = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, (name, block))| capsule(i as u64 + 1, name, Some(block.clone())))
+            .collect();
+        load_entities(&mut app, &mut link, "npc_unreadable", entities);
+        let still = NpcBehavior::Idle { radius: 0.0 };
+        for name in ["flyer", "gambler"] {
+            let (_, walk, dialogue, plates) = npc_of(&mut app, name);
+            assert_eq!(walk, still, "{name} stands and does not turn");
+            assert!(dialogue.is_none());
+            assert_eq!(plates, 1);
+        }
+        let (_, walk, dialogue, _) = npc_of(&mut app, "mute");
+        assert_eq!(walk, NpcBehavior::Idle { radius: 3.0 });
+        assert!(dialogue.is_none(), "a start that names no node");
+        let (npc, walk, _, _) = npc_of(&mut app, "moody");
+        assert_eq!(walk, NpcBehavior::Idle { radius: 2.0 });
+        assert!(!npc.follows_ground);
+        let moody = entity_named(&app, "moody");
+        assert!(
+            app.world()
+                .get::<crate::terrain::TerrainFollower>(moody)
+                .is_none()
+        );
+        let word = entity_named(&app, "word");
+        assert!(app.world().get::<crate::character::Npc>(word).is_none());
+
+        save_warnings(&mut app, &mut link, "npc_unreadable_saved");
+        let saved = saved_manifest(&app, "npc_unreadable_saved");
+        for (name, block) in &blocks {
+            assert_eq!(
+                saved_named(&saved, name).extra.get("ext-npc"),
+                Some(block),
+                "{name}"
+            );
+        }
+    }
+
+    /// Loaded walks Gen cannot play, run for five seconds of frames by the
+    /// walk systems: a wander of radius 0, -3 or beyond `f32`, a patrol or
+    /// wander of speed 0 or -1, and a patrol with a point beyond `f32` each
+    /// stand where they were loaded; a wander of radius 1.5 walks within
+    /// it; nothing panics and no transform is not finite. A patrol at speed
+    /// 1 walks, which shows the systems ran.
+    #[test]
+    fn loaded_walks_gen_cannot_play_stand_without_a_panic() {
+        use crate::character::npc::{NpcBehavior, npc_patrol_system, npc_wander_system};
+        let (mut app, mut link) = lone_boat("npc-walks-held");
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(100),
+        ))
+        .add_systems(Update, (npc_patrol_system, npc_wander_system));
+        let patrol = |x: f64, speed: f64| {
+            serde_json::json!({"walk": {"kind": "patrol", "speed": speed,
+                "points": [[x, 0.0, 0.0], [x + 4.0, 0.0, 0.0]]}})
+        };
+        let wander = |radius: f64, speed: f64| {
+            serde_json::json!({"walk": {"kind": "wander", "radius": radius, "speed": speed,
+                "wait": [0.0, 0.0], "seed": 3}})
+        };
+        let walks = [
+            ("ring0", wander(0.0, 1.0), true),
+            ("ring_small", wander(1.5, 2.0), false),
+            ("ring_negative", wander(-3.0, 1.0), true),
+            ("ring_huge", wander(1e39, 1.0), true),
+            ("drifter", wander(4.0, -1.0), true),
+            ("idler", wander(4.0, 0.0), true),
+            ("backwards", patrol(7.0, -1.0), true),
+            ("stopped", patrol(8.0, 0.0), true),
+            (
+                "far_point",
+                serde_json::json!({"walk": {"kind": "patrol", "points": [[9, 0, 0], [1e39, 0, 0]]}}),
+                true,
+            ),
+            ("walker", patrol(10.0, 1.0), false),
+        ];
+        let entities = walks
+            .iter()
+            .enumerate()
+            .map(|(i, (name, block, _))| {
+                let mut we = capsule(i as u64 + 1, name, Some(block.clone()));
+                we.transform.position = [i as f32 + 1.0, 0.0, 0.0];
+                we
+            })
+            .collect();
+        load_entities(&mut app, &mut link, "npc_walks_held", entities);
+        // Unreadable beyond f32: no walk, standing without turning.
+        for name in ["ring_huge", "far_point"] {
+            let (_, walk, _, _) = npc_of(&mut app, name);
+            assert_eq!(walk, NpcBehavior::Idle { radius: 0.0 }, "{name}");
+        }
+        let start: Vec<Vec3> = walks
+            .iter()
+            .map(|(name, _, _)| {
+                app.world()
+                    .get::<Transform>(entity_named(&app, name))
+                    .unwrap()
+                    .translation
+            })
+            .collect();
+        for _ in 0..50 {
+            app.update();
+        }
+        for ((name, _, holds), from) in walks.iter().zip(start) {
+            let t = *app
+                .world()
+                .get::<Transform>(entity_named(&app, name))
+                .unwrap();
+            assert!(
+                t.translation.is_finite() && t.rotation.is_finite() && t.scale.is_finite(),
+                "{name}: {t:?}"
+            );
+            if *holds {
+                assert_eq!(t.translation, from, "{name} stands");
+            }
+        }
+        let walker = app
+            .world()
+            .get::<Transform>(entity_named(&app, "walker"))
+            .unwrap()
+            .translation;
+        assert!(walker.x > 10.5, "the walk systems ran: {walker:?}");
+        let small = app
+            .world()
+            .get::<Transform>(entity_named(&app, "ring_small"))
+            .unwrap()
+            .translation;
+        assert!(
+            small.distance(Vec3::new(2.0, 0.0, 0.0)) <= 1.5 + 0.2,
+            "within its radius: {small:?}"
+        );
     }
 }

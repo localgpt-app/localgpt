@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// A single node in a dialogue tree.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DialogueNode {
     /// Unique node identifier.
     pub id: String,
@@ -22,7 +22,7 @@ pub struct DialogueNode {
 }
 
 /// A choice option in a dialogue node.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DialogueChoice {
     /// Choice text shown to player.
     pub text: String,
@@ -32,7 +32,7 @@ pub struct DialogueChoice {
 }
 
 /// Component storing a dialogue tree on an NPC.
-#[derive(Component, Clone, Default)]
+#[derive(Component, Clone, Debug, Default, PartialEq)]
 pub struct DialogueTree {
     /// All dialogue nodes, keyed by ID.
     pub nodes: HashMap<String, DialogueNode>,

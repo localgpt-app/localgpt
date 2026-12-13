@@ -126,6 +126,72 @@ pub type SaveMarks = (
     ),
 );
 
+/// The queries that make an entity an NPC, which a save reads.
+pub struct NpcQueries<'a, 'w, 's> {
+    pub npcs: &'a Query<'w, 's, &'static crate::character::Npc>,
+    pub walks: &'a Query<'w, 's, &'static crate::character::NpcBehavior>,
+    pub dialogues: &'a Query<'w, 's, &'static crate::character::DialogueTree>,
+}
+
+/// What makes an entity an NPC, as the scene has it.
+pub struct NpcParts<'a> {
+    pub npc: &'a crate::character::Npc,
+    pub walk: &'a crate::character::NpcBehavior,
+    pub dialogue: Option<&'a crate::character::DialogueTree>,
+}
+
+impl NpcQueries<'_, '_, '_> {
+    pub fn of(&self, entity: Entity) -> Option<NpcParts<'_>> {
+        Some(NpcParts {
+            npc: self.npcs.get(entity).ok()?,
+            walk: self.walks.get(entity).ok()?,
+            dialogue: self.dialogues.get(entity).ok(),
+        })
+    }
+}
+
+/// Write an NPC as the `ext-npc` extension has it: its body as the core's
+/// capsule when it has no shape or mesh of its own, and its walk, ground
+/// and dialogue in the block. A patrol or wander is a walk that sets the
+/// position, which the page forbids beside an orbit, a path follow or a
+/// bounce: those are left out of the saved record, and the save says so,
+/// as it does for a `dialogue_id`, which the format has no field for.
+pub fn save_npc(we: &mut wt::WorldEntity, parts: &NpcParts, warnings: &mut Vec<String>) {
+    use crate::character::NpcBehavior;
+    if we.shape.is_none() && we.mesh_asset.is_none() {
+        we.shape = Some(crate::character::npc::npc_shape());
+    }
+    let name = we.name.as_str().to_string();
+    if matches!(
+        parts.walk,
+        NpcBehavior::Patrol { .. } | NpcBehavior::Wander { .. }
+    ) {
+        let before = we.behaviors.len();
+        we.behaviors.retain(|b| {
+            !matches!(
+                b,
+                wt::BehaviorDef::Orbit { .. }
+                    | wt::BehaviorDef::PathFollow { .. }
+                    | wt::BehaviorDef::Bounce { .. }
+            )
+        });
+        if we.behaviors.len() < before {
+            warnings.push(format!(
+                "'{name}' is saved without its orbit, path_follow or bounce behaviors: \
+                 they move a character that walks, which the ext-npc extension forbids"
+            ));
+        }
+    }
+    if let Some(id) = &parts.npc.dialogue_id {
+        warnings.push(format!(
+            "'{name}' is saved without its dialogue_id \"{id}\", which the format has no field for"
+        ));
+    }
+    let block = crate::character::npc::save_block(parts.npc, parts.walk, parts.dialogue, we.id.0);
+    we.extra
+        .insert(crate::character::ext_npc::EXTENSION.to_string(), block);
+}
+
 /// What an entity saved as `saved` will load without: its warning for the
 /// save's answer, or none when it comes back whole. An entity drawn by a
 /// mesh warns when it is saved with neither a shape nor a mesh asset, unless
@@ -281,6 +347,7 @@ pub(crate) fn handle_save_world(
     creations: &super::extras::CreationLibrary,
     save_marks: &Query<SaveMarks>,
     pending_gltf: &super::plugin::PendingGltfLoads,
+    npcs: &NpcQueries,
 ) -> GenResponse {
     // Resolve output directory
     let skill_dir = if let Some(ref path) = cmd.path {
@@ -387,22 +454,26 @@ pub(crate) fn handle_save_world(
     let mut warnings_carry: Vec<String> = Vec::new();
 
     for (name, bevy_entity) in registry.all_names() {
-        // Skip infrastructure entities (camera, default scene objects)
-        let Some(gen_ent) = gen_entities.get(bevy_entity).ok() else {
-            // A live entity a tool placed (an NPC, a glTF import, the
-            // player, a spawn point) has no id, so it is not written: say so.
-            if let Ok((_, left)) = save_marks.get(bevy_entity) {
-                loads_empty_warnings.push(left_out(name, left));
-            }
-            continue;
+        let npc = npcs.of(bevy_entity);
+        let entity_id = match gen_entities.get(bevy_entity) {
+            // Skip camera — stored separately
+            Ok(gen_ent) if gen_ent.entity_type == GenEntityType::Camera => continue,
+            Ok(gen_ent) => gen_ent.world_id,
+            Err(_) => match (&npc, registry.get_id(bevy_entity)) {
+                // An NPC `gen_add_npc` placed is written under the id it
+                // was registered with.
+                (Some(_), Some(id)) => id,
+                _ => {
+                    // A live entity a tool placed (a glTF import, the
+                    // player, a spawn point) has no id, so it is not
+                    // written: say so.
+                    if let Ok((_, left)) = save_marks.get(bevy_entity) {
+                        loads_empty_warnings.push(left_out(name, left));
+                    }
+                    continue;
+                }
+            },
         };
-
-        // Skip camera — stored separately
-        if gen_ent.entity_type == GenEntityType::Camera {
-            continue;
-        }
-
-        let entity_id = gen_ent.world_id;
         if entity_id.0 >= next_id {
             next_id = entity_id.0 + 1;
         }
@@ -435,9 +506,13 @@ pub(crate) fn handle_save_world(
         if let Ok(child_of) = parent_query.get(bevy_entity)
             && let Some(parent_name) = registry.get_name(child_of.parent())
             && let Some(parent_bevy) = registry.get_entity(parent_name)
-            && let Ok(parent_gen) = gen_entities.get(parent_bevy)
+            && let Some(parent_id) = gen_entities
+                .get(parent_bevy)
+                .map(|g| g.world_id)
+                .ok()
+                .or_else(|| registry.get_id(parent_bevy))
         {
-            we.parent = Some(parent_gen.world_id);
+            we.parent = Some(parent_id);
         }
 
         // Shape (from ParametricShape component — preserves dimensions!)
@@ -556,9 +631,12 @@ pub(crate) fn handle_save_world(
         // components can't hold.
         let mut part_of = None;
         if let Ok(record) = authored.get(bevy_entity) {
+            // An NPC's walk moves it as behaviors do: where it stands now
+            // is not an edit.
             let animated = !we.behaviors.is_empty()
                 || !we.modulations.is_empty()
-                || !record.entity.triggers.is_empty();
+                || !record.entity.triggers.is_empty()
+                || npc.is_some();
             let (out, drifted) = super::extras::reconcile(&record.entity, &we, animated);
             if !drifted.is_empty() {
                 tracing::debug!(
@@ -583,6 +661,9 @@ pub(crate) fn handle_save_world(
                 mesh.path = relative.clone();
             }
             mesh.sha256 = None;
+        }
+        if let Some(npc) = &npc {
+            save_npc(&mut we, npc, &mut loads_empty_warnings);
         }
         if let Some(link) = part_of {
             instance_parts

@@ -179,7 +179,7 @@ Every tool below is Gen's, except the audio models' at the end; the names are wh
 |------|-------------|-----------------|-----------------|
 | `gen_spawn_player` | Spawn a controllable player character with movement and collision | -- | `position`, `rotation`, `walk_speed`, `run_speed`, `jump_force`, `camera_mode`, `camera_distance`, `collision_radius`, `collision_height` |
 | `gen_set_spawn_point` | Set a spawn/respawn location | `position` | `rotation`, `name`, `is_default` |
-| `gen_add_npc` | Create an NPC with optional patrol or wander behavior | `position`, `name` | `model`, `behavior` (idle/patrol/wander), `patrol_points`, `patrol_speed`, `dialogue_id` |
+| `gen_add_npc` | Create an NPC with optional patrol or wander behavior; saved and loaded with its walk and dialogue as the format's `ext-npc` extension | `position`, `name` | `model`, `behavior` (idle/patrol/wander), `patrol_points`, `patrol_speed`, `dialogue_id` |
 | `gen_set_npc_dialogue` | Attach a branching conversation tree to an NPC | `npc_id`, `nodes`, `start_node` | `trigger` (proximity/click), `trigger_radius` |
 | `gen_set_camera_mode` | Switch camera mode (first_person, third_person, top_down, fixed) | `mode` | `distance`, `pitch`, `fov`, `transition_duration`, `fixed_position`, `fixed_look_at` |
 

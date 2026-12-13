@@ -5,6 +5,7 @@
 
 pub mod camera;
 pub mod dialogue;
+pub mod ext_npc;
 pub mod npc;
 pub mod player;
 pub mod spawn_point;

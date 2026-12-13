@@ -257,7 +257,9 @@ impl Tool for GenAddNpcTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_add_npc".to_string(),
-            description: "Create a non-player character with optional patrol or wander behavior."
+            description: "Create a non-player character with optional patrol or wander behavior. \
+                          gen_save_world saves it, with its walk and dialogue, as the format's \
+                          ext-npc extension, and gen_load_world brings it back."
                 .to_string(),
             parameters: json!({
                 "type": "object",

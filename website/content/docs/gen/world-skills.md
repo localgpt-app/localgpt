@@ -196,8 +196,39 @@ and is not warned about, unless a material edit of the scene wrote it a new
 file: that file is named by its digest, as the files Gen generates are, and
 the save takes it for one of those and warns about the nodes, though they come
 back with it. What the save leaves out altogether is warned about too, as not
-in the saved world: an NPC, a glTF loaded with `gen_load_gltf`, the player and
-a spawn point.
+in the saved world: a glTF loaded with `gen_load_gltf`, the player and a spawn
+point.
+
+An NPC is saved as its body, a capsule in its colour, with an `ext-npc` block
+on the entity: the format's extension for non-player characters
+([spec/extensions/npc.md](https://github.com/openworldformat/openworldformat/blob/rust-v0.6.1/spec/extensions/npc.md)).
+The block holds its walk (`idle` with the radius it turns to the player
+within; `patrol` with its points, speed, a one-second `wait` and `mode`
+`loop`; `wander` with its centre, radius, speed, a `wait` of 2 to 5 seconds
+and a `seed`), that it follows the ground 0.9 m above it, and its dialogue:
+the start node, the trigger (`click` with `max_distance`, or `proximity` with
+`radius`) and every node with its choices. Loading the world makes it the same
+NPC again, with its nameplate, and a world without the block loads as before.
+A block Gen cannot read in part loads as the page says: a walk it cannot read
+stands still, a dialogue it cannot read is left out, and what Gen does not run
+(a patrol's `phase`, a dialogue's `prompt`, a key the page does not name) is
+saved back as it was loaded. Two things the save does not keep, and says so:
+an NPC's `dialogue_id`, which the format has no field for, and an orbit, path
+follow or bounce on an NPC that patrols or wanders, which the extension does
+not allow beside a walk.
+
+Gen plays a loaded walk its own way, not as the page computes it. A patrol
+starts from where the NPC stands, loops, and waits one second at each point:
+Gen does not play a loaded `mode`, `wait` or `phase`, and a patrol or wander
+whose speed is 0 or less stands where it is (the page runs a negative patrol
+speed backwards). A wander picks random stops within its radius, not the
+page's seeded round, so an app that plays `ext-npc` as the page says walks the
+same character elsewhere; a wander whose radius is 0 or less stands. A walk
+whose points, centre, speed or radius are too large for the numbers Gen keeps
+(beyond about 3.4 × 10³⁸) is read as one it cannot read, and the NPC stands.
+Changing a loaded NPC's walk in Gen, by moving it for instance, rewrites those
+fields from what Gen runs: `mode` `loop`, `wait` 1 for a patrol, and the
+entity's id as a wander's `seed`.
 
 ## Loading Worlds
 
