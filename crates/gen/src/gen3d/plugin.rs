@@ -3187,7 +3187,7 @@ fn process_gen_commands(
                 }
             }
             GenCommand::SetSky(p) => {
-                let config = crate::terrain::SkyConfig::from_preset(p.preset).with_overrides(&p);
+                let config = crate::terrain::SkyConfig::from_params(&p);
                 // Apply sky config: update directional light and ambient
                 commands.insert_resource(config);
                 GenResponse::EnvironmentSet

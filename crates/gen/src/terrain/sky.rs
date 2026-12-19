@@ -171,6 +171,12 @@ impl SkyConfig {
         }
     }
 
+    /// The sky the tool's parameters ask for: the preset's, with each value
+    /// the caller gave over it.
+    pub fn from_params(params: &SkyParams) -> Self {
+        Self::from_preset(params.preset).with_overrides(params)
+    }
+
     /// Apply parameter overrides.
     pub fn with_overrides(mut self, params: &SkyParams) -> Self {
         if let Some(alt) = params.sun_altitude {

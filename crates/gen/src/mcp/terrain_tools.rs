@@ -912,13 +912,13 @@ mod tests {
         assert_eq!(seed, Some(terrain::MAX_SEED));
     }
 
-    /// The config the handler builds from what the tool sent: the preset's,
-    /// with the caller's values over it.
+    /// The sky the handler builds from what the tool sent, by the same
+    /// function.
     async fn sky_from(args: &str) -> terrain::SkyConfig {
         let (bridge, sent) = stand_in();
         GenSetSkyTool::new(bridge).execute(args).await.unwrap();
         match &sent.lock().unwrap()[0] {
-            GenCommand::SetSky(p) => terrain::SkyConfig::from_preset(p.preset).with_overrides(p),
+            GenCommand::SetSky(p) => terrain::SkyConfig::from_params(p),
             other => panic!("{other:?}"),
         }
     }
