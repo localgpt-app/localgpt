@@ -24,8 +24,8 @@ pub struct SkyParams {
     /// Preset to use.
     #[serde(default)]
     pub preset: SkyPreset,
-    /// Sun angle above the horizon in degrees, 90 overhead; at or below 0 the
-    /// sun is down and gives no light.
+    /// Sun angle above the horizon in degrees, from −90 to 90 (90 overhead,
+    /// negative under the horizon); at or below 0 the sun gives no light.
     #[serde(default)]
     pub sun_altitude: Option<f32>,
     /// Sun compass direction in degrees, clockwise seen from above: 0 = north
@@ -541,8 +541,8 @@ mod tests {
         }
     }
 
-    /// The sun's light comes from as high above the horizon as its altitude
-    /// says, for every preset: the night's, below the horizon, from below.
+    /// The sun stands as high above the horizon as its altitude says, for
+    /// every preset: the night's 10° below it (where it gives no light).
     #[test]
     fn the_sun_is_drawn_at_its_altitude() {
         use SkyPreset::*;

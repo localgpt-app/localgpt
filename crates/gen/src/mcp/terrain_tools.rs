@@ -608,7 +608,7 @@ impl Tool for GenSetSkyTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_set_sky".to_string(),
-            description: "Configure sky, sun direction, ambient light, and fog. A preset sets all of them; a value given here replaces the preset's.".to_string(),
+            description: "Configure sky, sun direction, ambient light, and fog. A preset sets the sun, the ambient light and the fog; a value given here replaces the preset's.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -620,7 +620,7 @@ impl Tool for GenSetSkyTool {
                     },
                     "sun_altitude": {
                         "type": "number",
-                        "description": "Sun angle above the horizon in degrees, 90 overhead; at 0 or below (negative is under the horizon) the sun is down and gives no light"
+                        "description": "Sun angle above the horizon in degrees, from -90 to 90 (90 overhead, negative under the horizon); at 0 or below the sun is down and gives no light"
                     },
                     "sun_azimuth": {
                         "type": "number",
