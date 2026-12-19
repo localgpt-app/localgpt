@@ -27,7 +27,8 @@ pub struct SkyParams {
     /// Sun angle above horizon (0-90 degrees).
     #[serde(default)]
     pub sun_altitude: Option<f32>,
-    /// Sun compass direction (0=north).
+    /// Sun compass direction in degrees, clockwise seen from above: 0 = north
+    /// (−Z), 90 = east (+X).
     #[serde(default)]
     pub sun_azimuth: Option<f32>,
     /// Sun brightness multiplier.
@@ -207,15 +208,15 @@ impl SkyConfig {
 
     /// The direction toward the sun, from its altitude and azimuth.
     ///
-    /// The altitude is the angle above the horizon (negative below it), so
-    /// the height is its sine. The azimuth turns the sun about Y: 0 toward
-    /// −Z and 90 toward −X. Which axis is north, and which way a compass
-    /// bearing turns in Gen's frame, is not settled here.
+    /// Gen's world has north at −Z, east at +X and up at +Y, and an azimuth
+    /// is a compass bearing in it, clockwise from north seen from above. The
+    /// altitude is the angle above the horizon (negative below it), so the
+    /// height is its sine.
     pub fn sun_direction(&self) -> Vec3 {
         let alt_rad = self.sun_altitude.to_radians();
         let az_rad = self.sun_azimuth.to_radians();
         Vec3::new(
-            -alt_rad.cos() * az_rad.sin(),
+            alt_rad.cos() * az_rad.sin(),
             alt_rad.sin(),
             -alt_rad.cos() * az_rad.cos(),
         )
@@ -545,5 +546,57 @@ mod tests {
                 sky.sun_altitude
             );
         }
+    }
+
+    /// The drawn sun after one frame: the way its light travels, and its
+    /// brightness in lux.
+    fn drawn_sun(app: &mut App) -> (Vec3, f32) {
+        app.update();
+        let mut suns = app
+            .world_mut()
+            .query_filtered::<(&Transform, &DirectionalLight), With<SunLight>>();
+        let (transform, light) = suns.single(app.world()).unwrap();
+        (*transform.forward(), light.illuminance)
+    }
+
+    fn sky_app(sky: SkyConfig) -> App {
+        let mut app = App::new();
+        app.insert_resource(sky)
+            .add_systems(Update, sky_apply_system);
+        app
+    }
+
+    /// The format's rule: east +X, up +Y, north −Z, the azimuth clockwise
+    /// from north seen from above. Toward the sun is
+    /// (cos alt·sin az, sin alt, −cos alt·cos az); the beam is its negation.
+    #[test]
+    fn the_sun_shines_from_where_its_azimuth_says() {
+        use SkyPreset::*;
+        for (preset, beam) in [
+            (Day, Vec3::new(0.0, -0.8660, -0.5)),
+            (Sunset, Vec3::new(0.9962, -0.0872, 0.0)),
+            (Night, Vec3::new(0.0, 0.1736, 0.9848)),
+            (Overcast, Vec3::new(0.0, -0.7071, -0.7071)),
+            (Custom, Vec3::new(0.0, -0.7071, -0.7071)),
+        ] {
+            let (drawn, _) = drawn_sun(&mut sky_app(SkyConfig::from_preset(preset)));
+            assert!(
+                drawn.abs_diff_eq(beam, 1e-3),
+                "{preset:?}: the beam is {drawn:.4}, not {beam:.4}"
+            );
+        }
+        // Altitude 30, azimuth 90: the sun in the east, toward +X.
+        let east = SkyConfig::from_preset(Custom).with_overrides(&SkyParams {
+            sun_altitude: Some(30.0),
+            sun_azimuth: Some(90.0),
+            ..Default::default()
+        });
+        let (drawn, _) = drawn_sun(&mut sky_app(east));
+        let toward = Vec3::new(0.8660, 0.5, 0.0);
+        assert!(
+            (-drawn).abs_diff_eq(toward, 1e-3),
+            "azimuth 90: the sun stands toward {:.4}, not {toward:.4}",
+            -drawn
+        );
     }
 }

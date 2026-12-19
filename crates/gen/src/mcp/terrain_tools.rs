@@ -624,7 +624,7 @@ impl Tool for GenSetSkyTool {
                     },
                     "sun_azimuth": {
                         "type": "number",
-                        "description": "Sun compass direction (0=north)"
+                        "description": "Sun compass direction in degrees, clockwise seen from above: 0 = north (−Z), 90 = east (+X)"
                     },
                     "sun_intensity": {
                         "type": "number",
