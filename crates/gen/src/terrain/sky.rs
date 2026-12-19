@@ -637,4 +637,41 @@ mod tests {
         app.insert_resource(SkyConfig::from_preset(SkyPreset::Night));
         assert_eq!(drawn_sun(&mut app).1, 0.0);
     }
+
+    /// In the app the sun is drawn on the first frame, from the day preset,
+    /// so every later sky turns the sun already there: after each change
+    /// the drawn beam is the format's.
+    #[test]
+    fn the_sun_turns_when_the_sky_changes() {
+        let mut app = sky_app(SkyConfig::from_preset(SkyPreset::Day));
+        let (day, _) = drawn_sun(&mut app);
+        assert!(
+            day.abs_diff_eq(Vec3::new(0.0, -0.8660, -0.5), 1e-3),
+            "{day:.4}"
+        );
+        let east = SkyConfig::from_preset(SkyPreset::Custom).with_overrides(&SkyParams {
+            sun_altitude: Some(30.0),
+            sun_azimuth: Some(90.0),
+            ..Default::default()
+        });
+        for (name, sky, beam) in [
+            (
+                "sunset",
+                SkyConfig::from_preset(SkyPreset::Sunset),
+                Vec3::new(0.9962, -0.0872, 0.0),
+            ),
+            (
+                "altitude 30, azimuth 90",
+                east,
+                Vec3::new(-0.8660, -0.5, 0.0),
+            ),
+        ] {
+            app.insert_resource(sky);
+            let (drawn, _) = drawn_sun(&mut app);
+            assert!(
+                drawn.abs_diff_eq(beam, 1e-3),
+                "{name}: the beam is {drawn:.4}, not {beam:.4}"
+            );
+        }
+    }
 }
