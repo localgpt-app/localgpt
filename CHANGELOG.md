@@ -93,6 +93,7 @@ All notable changes to LocalGPT are documented in this file.
 - **The sky's fog is drawn.** `gen_set_sky` changed a camera's fog only where one was already there, and none of Gen's cameras carries one, so no call drew fog at all. The fog is now put on every 3D camera, one spawned later too, and taken off when the sky has none.
 - **The sun stands at the altitude `gen_set_sky` is given.** The sine and cosine of the altitude were swapped, so the sun was drawn at 90° less the altitude: `day`'s at 30° rather than 60°, `sunset`'s at 85° rather than 5°, and `night`'s, 10° below the horizon, at 80° above it, lighting the scene from overhead.
 - **The sun's azimuth is a compass bearing, with north at −Z and east at +X.** `gen_set_sky` turned the azimuth the other way round, so east and west were swapped: `sunset`, at azimuth 270, set in the east. Azimuth 90 now puts the sun in the east (+X), and the parameter's description names the axes and the turn.
+- **A sun at or below the horizon gives no light.** `gen_set_sky` lit the scene with a sun under the horizon at its full brightness, so the `night` preset's sun, 10° below, shone up from beneath at 1 000 lux. Its brightness is now 0 while its altitude is 0 or less, as a step at the horizon, and the parameter's description says what a negative altitude means.
 
 ## [0.7.0] - 2026-11-15
 

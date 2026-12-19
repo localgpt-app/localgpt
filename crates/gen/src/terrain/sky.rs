@@ -24,7 +24,8 @@ pub struct SkyParams {
     /// Preset to use.
     #[serde(default)]
     pub preset: SkyPreset,
-    /// Sun angle above horizon (0-90 degrees).
+    /// Sun angle above the horizon in degrees, 90 overhead; at or below 0 the
+    /// sun is down and gives no light.
     #[serde(default)]
     pub sun_altitude: Option<f32>,
     /// Sun compass direction in degrees, clockwise seen from above: 0 = north
@@ -206,6 +207,16 @@ impl SkyConfig {
         self
     }
 
+    /// The sun's brightness in lux: none while it is on or below the horizon
+    /// (a step there, not a fade), else `sun_intensity × 10 000`.
+    pub fn sun_illuminance(&self) -> f32 {
+        if self.sun_altitude.to_radians().sin() <= 0.0 {
+            0.0
+        } else {
+            self.sun_intensity * 10000.0
+        }
+    }
+
     /// The direction toward the sun, from its altitude and azimuth.
     ///
     /// Gen's world has north at −Z, east at +X and up at +Y, and an azimuth
@@ -268,7 +279,7 @@ pub fn sky_apply_system(
 
     // Update existing sun light, or spawn one if none exists
     if let Ok((mut light, mut transform)) = sun_query.single_mut() {
-        light.illuminance = sky.sun_intensity * 10000.0;
+        light.illuminance = sky.sun_illuminance();
         light.color = Color::WHITE;
         // Point the light in the sun direction (light shines in -Z of its local space)
         if sun_dir != Vec3::ZERO {
@@ -283,7 +294,7 @@ pub fn sky_apply_system(
         commands.spawn((
             SunLight,
             DirectionalLight {
-                illuminance: sky.sun_intensity * 10000.0,
+                illuminance: sky.sun_illuminance(),
                 shadow_maps_enabled: true,
                 color: Color::WHITE,
                 ..default()
@@ -598,5 +609,32 @@ mod tests {
             "azimuth 90: the sun stands toward {:.4}, not {toward:.4}",
             -drawn
         );
+    }
+
+    /// A sun at or below the horizon gives no light (the format's step at
+    /// the horizon); above it, its stated brightness.
+    #[test]
+    fn a_sun_at_or_below_the_horizon_gives_no_light() {
+        let (_, night) = drawn_sun(&mut sky_app(SkyConfig::from_preset(SkyPreset::Night)));
+        assert_eq!(night, 0.0, "the night's sun, 10° below the horizon");
+        let at = |altitude: f32| {
+            let mut sky = SkyConfig::from_preset(SkyPreset::Day);
+            sky.sun_altitude = altitude;
+            drawn_sun(&mut sky_app(sky)).1
+        };
+        assert_eq!(at(0.0), 0.0, "on the horizon");
+        assert_eq!(at(0.5), 10_000.0, "just above it");
+    }
+
+    /// The step works both ways on a sun already drawn: night, then day,
+    /// brings the light back.
+    #[test]
+    fn the_sun_comes_back_after_the_night() {
+        let mut app = sky_app(SkyConfig::from_preset(SkyPreset::Night));
+        assert_eq!(drawn_sun(&mut app).1, 0.0);
+        app.insert_resource(SkyConfig::from_preset(SkyPreset::Day));
+        assert_eq!(drawn_sun(&mut app).1, 10_000.0);
+        app.insert_resource(SkyConfig::from_preset(SkyPreset::Night));
+        assert_eq!(drawn_sun(&mut app).1, 0.0);
     }
 }

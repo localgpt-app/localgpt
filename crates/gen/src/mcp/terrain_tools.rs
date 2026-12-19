@@ -620,7 +620,7 @@ impl Tool for GenSetSkyTool {
                     },
                     "sun_altitude": {
                         "type": "number",
-                        "description": "Sun angle above horizon (0-90 degrees)"
+                        "description": "Sun angle above the horizon in degrees, 90 overhead; at 0 or below (negative is under the horizon) the sun is down and gives no light"
                     },
                     "sun_azimuth": {
                         "type": "number",
