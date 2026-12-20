@@ -145,8 +145,8 @@ pub struct UndoStack {
     skies: std::collections::HashMap<
         usize,
         (
-            Option<crate::terrain::SkyConfig>,
-            Option<crate::terrain::SkyConfig>,
+            Option<crate::terrain::SkyFog>,
+            Option<crate::terrain::SkyFog>,
         ),
     >,
 }
@@ -469,8 +469,8 @@ impl UndoStack {
     /// The sky the edit just recorded puts back on undo, and on redo.
     pub(crate) fn record_sky(
         &mut self,
-        undo: Option<crate::terrain::SkyConfig>,
-        redo: Option<crate::terrain::SkyConfig>,
+        undo: Option<crate::terrain::SkyFog>,
+        redo: Option<crate::terrain::SkyFog>,
     ) {
         if let Some(index) = self.history.edits.len().checked_sub(1) {
             self.skies.insert(index, (undo, redo));
@@ -478,14 +478,14 @@ impl UndoStack {
     }
 
     /// The sky the edit just undone puts back.
-    fn undone_sky(&self) -> Option<crate::terrain::SkyConfig> {
+    fn undone_sky(&self) -> Option<crate::terrain::SkyFog> {
         self.skies
             .get(&self.history.cursor)
             .and_then(|(undo, _)| undo.clone())
     }
 
     /// The sky the edit just redone puts back.
-    fn redone_sky(&self) -> Option<crate::terrain::SkyConfig> {
+    fn redone_sky(&self) -> Option<crate::terrain::SkyFog> {
         self.history
             .cursor
             .checked_sub(1)
@@ -1229,9 +1229,9 @@ struct GenCommandParams<'w, 's> {
     creation_library: ResMut<'w, super::extras::CreationLibrary>,
     save_marks: Query<'w, 's, super::world::SaveMarks>,
     not_drawn: Query<'w, 's, (), super::generated::NotDrawn>,
-    /// What the sky tool last asked for (absent where the sky plugin is not
-    /// added), and the cameras its fog is drawn on.
-    sky: Option<ResMut<'w, crate::terrain::SkyConfig>>,
+    /// The fog the sky tool last asked for (absent where the sky plugin is
+    /// not added), and the cameras it is drawn on.
+    sky: Option<ResMut<'w, crate::terrain::SkyFog>>,
     cameras_3d: Query<'w, 's, Entity, With<Camera3d>>,
 }
 
@@ -1239,11 +1239,11 @@ struct GenCommandParams<'w, 's> {
 /// camera added later draws none: a world opened, or a scene cleared, shows
 /// no fog it does not hold. The fog is Gen's own and never saved.
 fn take_sky_fog_off(params: &mut GenCommandParams, commands: &mut Commands) {
-    if let Some(sky) = params.sky.as_mut()
-        && sky.fog_enabled
+    if let Some(fog) = params.sky.as_mut()
+        && fog.enabled
     {
-        // Only the fog: the sky's other values stay as they were drawn.
-        sky.bypass_change_detection().fog_enabled = false;
+        // Without a change: the cameras are cleared here.
+        fog.bypass_change_detection().enabled = false;
     }
     for camera in &params.cameras_3d {
         commands
@@ -5777,7 +5777,13 @@ fn process_gen_commands(
                     params.dirty_tracker.mark_dirty(id);
                 }
             }
-            GenResponse::EnvironmentSet | GenResponse::CameraSet | GenResponse::SkySet { .. } => {
+            // A sky call changes the world's environment only when it sets
+            // the ambient light; its fog is not saved.
+            GenResponse::EnvironmentSet
+            | GenResponse::CameraSet
+            | GenResponse::SkySet {
+                ambient: Some(_), ..
+            } => {
                 params.dirty_tracker.world_meta_dirty = true;
             }
             GenResponse::WorldSaved { .. } => {
@@ -9186,6 +9192,10 @@ pub(crate) fn insert_light_component(
     localgpt_world_bevy::insert_light(entity_cmd, light)
 }
 
+/// The way a standalone directional light with no direction of its own
+/// shines: down and toward −Z.
+const DEFAULT_LIGHT_BEAM: [f32; 3] = [0.0, -1.0, -0.5];
+
 /// Spawn a standalone light entity (no shape).
 fn spawn_light_entity(
     light: &wt::LightDef,
@@ -9202,7 +9212,7 @@ fn spawn_light_entity(
     );
     match light.light_type {
         wt::LightType::Directional => {
-            let dir = light.direction.unwrap_or([0.0, -1.0, -0.5]);
+            let dir = light.direction.unwrap_or(DEFAULT_LIGHT_BEAM);
             let light_transform = Transform::from_translation(transform.translation)
                 .looking_at(transform.translation + Vec3::from_array(dir), Vec3::Y);
             commands

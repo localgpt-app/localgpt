@@ -1115,6 +1115,8 @@ pub struct SunEdit {
     pub id: u64,
     pub lux_before: f32,
     pub lux_after: f32,
+    /// Whether the sun stands above the horizon after the call.
+    pub above_horizon: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1175,13 +1177,14 @@ pub enum GenResponse {
         name: String,
     },
     EnvironmentSet,
-    /// The sky tool's edit: the scene's sun it drove (none when the scene
-    /// had none it could drive), the ambient brightness it set, and whether
-    /// it draws fog, which is not saved.
+    /// The sky tool's edit, a part for each part the call named: the sun it
+    /// drove (none when the scene had none it could drive), the ambient brightness it set, and whether it draws
+    /// fog, which is not saved. A part the call did not name is `None` and
+    /// was left as it was.
     SkySet {
         sun: Option<SunEdit>,
-        ambient: f32,
-        fog: bool,
+        ambient: Option<f32>,
+        fog: Option<bool>,
     },
     Exported {
         path: String,

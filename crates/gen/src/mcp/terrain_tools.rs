@@ -608,51 +608,50 @@ impl Tool for GenSetSkyTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_set_sky".to_string(),
-            description: "Configure sky, sun direction, ambient light, and fog. A preset sets the sun, the ambient light and the fog; a value given here replaces the preset's.".to_string(),
+            description: "Set the sky: the scene's sun, the ambient light and the fog, each only when the call names it. The sun is the scene's own: the lowest-id directional light with no parent, shape or mesh file; a scene with none has no sun to drive. A preset sets all three, each replaced by a value given here; without a preset (or with custom) only the values given change, and a part the call gives nothing for is left exactly as it was. One undo takes the call back. The fog is drawn on the cameras and is not saved with the world.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "preset": {
                         "type": "string",
                         "enum": ["day", "sunset", "night", "overcast", "custom"],
-                        "default": "day",
-                        "description": "Sky preset"
+                        "description": "Sky preset: sets the sun's angles and brightness, the ambient light and the fog to its values, whatever the scene held. Leave it out, or give custom (which has no values of its own), to change only the values given here."
                     },
                     "sun_altitude": {
                         "type": "number",
-                        "description": "Sun angle above the horizon in degrees, from -90 to 90 (90 overhead, negative under the horizon); at 0 or below the sun is down and gives no light"
+                        "description": "Sun angle above the horizon in degrees, from -90 to 90 (90 overhead, negative under the horizon); at 0 or below the sun is down and gives no light. Given without the azimuth and with no preset, the azimuth is read from the way the sun shines now"
                     },
                     "sun_azimuth": {
                         "type": "number",
-                        "description": "Sun compass direction in degrees, clockwise seen from above: 0 = north (−Z), 90 = east (+X)"
+                        "description": "Sun compass direction in degrees, clockwise seen from above: 0 = north (−Z), 90 = east (+X). Given without the altitude and with no preset, the altitude is read from the way the sun shines now, and the brightness stays as it is"
                     },
                     "sun_intensity": {
                         "type": "number",
-                        "description": "Sun brightness multiplier"
+                        "description": "Sun brightness, 0 or more: 1 is 10 000 lux (day's sun is 1, sunset's 0.8). Not given, with no preset, the sun keeps its own lux"
                     },
                     "ambient_color": {
                         "type": "string",
-                        "description": "Ambient light color (hex)"
+                        "description": "Ambient light color (hex, like #ffcc88)"
                     },
                     "ambient_intensity": {
                         "type": "number",
-                        "description": "Ambient light brightness"
+                        "description": "Ambient light brightness, 0 or more: 1 is 1000 in the unit gen_set_environment takes (day's 0.3 is 300)"
                     },
                     "fog_enabled": {
                         "type": "boolean",
-                        "description": "Enable distance fog (default: the preset's; sunset and overcast have fog)"
+                        "description": "Enable distance fog (default: the preset's, sunset and overcast having fog; with no preset, as it is now)"
                     },
                     "fog_color": {
                         "type": "string",
-                        "description": "Fog color (hex; default: the preset's)"
+                        "description": "Fog color (hex; default: the preset's, else as it is now)"
                     },
                     "fog_start": {
                         "type": "number",
-                        "description": "Fog start distance (default: the preset's)"
+                        "description": "Fog start distance (default: the preset's, else as it is now)"
                     },
                     "fog_end": {
                         "type": "number",
-                        "description": "Fog end distance (default: the preset's)"
+                        "description": "Fog end distance (default: the preset's, else as it is now)"
                     }
                 },
                 "required": []
@@ -663,12 +662,17 @@ impl Tool for GenSetSkyTool {
     async fn execute(&self, arguments: &str) -> Result<String> {
         let args: Value = serde_json::from_str(arguments)?;
 
-        let preset = match args["preset"].as_str().unwrap_or("day") {
-            "sunset" => terrain::SkyPreset::Sunset,
-            "night" => terrain::SkyPreset::Night,
-            "overcast" => terrain::SkyPreset::Overcast,
-            "custom" => terrain::SkyPreset::Custom,
-            _ => terrain::SkyPreset::Day,
+        // No preset changes only the values given; `custom` says the same.
+        let preset = match args["preset"].as_str() {
+            None => None,
+            Some("day") => Some(terrain::SkyPreset::Day),
+            Some("sunset") => Some(terrain::SkyPreset::Sunset),
+            Some("night") => Some(terrain::SkyPreset::Night),
+            Some("overcast") => Some(terrain::SkyPreset::Overcast),
+            Some("custom") => Some(terrain::SkyPreset::Custom),
+            Some(other) => anyhow::bail!(
+                "unknown sky preset '{other}': day, sunset, night, overcast or custom"
+            ),
         };
 
         let params = terrain::SkyParams {
@@ -683,7 +687,6 @@ impl Tool for GenSetSkyTool {
             fog_start: args["fog_start"].as_f64().map(|v| v as f32),
             fog_end: args["fog_end"].as_f64().map(|v| v as f32),
         };
-
         let cmd = GenCommand::SetSky(params);
         let response = self.bridge.send(cmd).await?;
         match response {
@@ -694,23 +697,53 @@ impl Tool for GenSetSkyTool {
     }
 }
 
-/// What the sky tool tells its caller: the light it drove, by name and id,
-/// with its brightness before and after; the ambient light; and whether
-/// fog is drawn, which is Gen's own and not saved with the world.
-fn sky_answer(sun: Option<&SunEdit>, ambient: f32, fog: bool) -> String {
-    let sun = match sun {
+/// What the sky tool tells its caller, a sentence for each part of the sky:
+/// the light it drove, by name and id, with its brightness in lux, why a
+/// sun gives no light when it gives none, and that one under the horizon
+/// still shines when it does; the ambient brightness, in the unit
+/// `gen_set_environment` takes; whether fog is drawn, which is Gen's own
+/// and not saved with the world; or that a part was left as it was.
+fn sky_answer(sun: Option<&SunEdit>, ambient: Option<f32>, fog: Option<bool>) -> String {
+    if sun.is_none() && ambient.is_none() && fog.is_none() {
+        return "Nothing changed: the call named no preset and no sun, ambient or fog value, or named only the sun in a scene with none to drive (a directional light with no parent, shape or mesh file).".to_string();
+    }
+    let mut parts = vec![match sun {
         Some(sun) => format!(
             "Drove the scene's sun '{}' (id {}): {} → {} lux.",
             sun.name, sun.id, sun.lux_before, sun.lux_after
         ),
-        None => "The scene has no sun to drive (a directional light with no parent, shape or mesh file): only the ambient light and the fog changed.".to_string(),
-    };
-    let fog = if fog {
-        "Fog is drawn on the cameras, but it is not saved with the world."
-    } else {
-        "No fog."
-    };
-    format!("Sky set. {sun} Ambient light {ambient}. {fog}")
+        None => "The sun was left as it was: the call named no sun value, or the scene has none to drive.".to_string(),
+    }];
+    if let Some(sun) = sun {
+        if sun.lux_after == 0.0 && !sun.above_horizon {
+            parts.push("The sun is down (at or below the horizon), so it gives no light.".into());
+        } else if sun.lux_after == 0.0 {
+            parts.push(
+                "The sun is up but gives no light: give sun_intensity (1 is 10 000 lux), or a preset, to light it."
+                    .into(),
+            );
+        } else if !sun.above_horizon {
+            parts.push(
+                "The sun shines from under the horizon: an azimuth alone leaves its brightness as it was, and a sun_altitude or sun_intensity applies the horizon."
+                    .into(),
+            );
+        }
+    }
+    parts.push(match ambient {
+        Some(brightness) => format!(
+            "Ambient light {brightness} (the brightness gen_set_environment takes; ambient_intensity 1 is 1000)."
+        ),
+        None => "The ambient light was left as it was.".to_string(),
+    });
+    parts.push(
+        match fog {
+            Some(true) => "Fog is drawn on the cameras, but it is not saved with the world.",
+            Some(false) => "No fog.",
+            None => "The fog was left as it was.",
+        }
+        .to_string(),
+    );
+    format!("Sky set. {}", parts.join(" "))
 }
 
 // ---------------------------------------------------------------------------
@@ -930,46 +963,137 @@ mod tests {
         assert_eq!(seed, Some(terrain::MAX_SEED));
     }
 
-    /// The sky the handler builds from what the tool sent, by the same
-    /// function.
-    async fn sky_from(args: &str) -> terrain::SkyConfig {
+    /// The fog the handler asks for from what the tool sent, over none
+    /// asked for yet, by the same function.
+    async fn sky_from(args: &str) -> terrain::SkyFog {
         let (bridge, sent) = stand_in();
         GenSetSkyTool::new(bridge).execute(args).await.unwrap();
         match &sent.lock().unwrap()[0] {
-            GenCommand::SetSky(p) => terrain::SkyConfig::from_params(p),
+            GenCommand::SetSky(p) => terrain::SkyFog::default().asked(p),
             other => panic!("{other:?}"),
         }
     }
 
-    /// The answer names the light the sky drove and its brightness before
-    /// and after, says when the scene had none, and says the fog is not
-    /// saved.
-    #[test]
-    fn the_sky_answer_names_the_sun_and_what_is_not_saved() {
-        let drove = SunEdit {
+    fn sun_edit(lux_before: f32, lux_after: f32, above_horizon: bool) -> SunEdit {
+        SunEdit {
             name: "main_light".into(),
             id: 3,
-            lux_before: 10_000.0,
-            lux_after: 0.0,
-        };
-        let text = sky_answer(Some(&drove), 50.0, false);
-        assert!(
-            text.contains("'main_light' (id 3): 10000 → 0 lux"),
-            "{text}"
-        );
-        assert!(text.contains("Ambient light 50"), "{text}");
-        assert!(text.contains("No fog."), "{text}");
-        let text = sky_answer(None, 400.0, true);
-        assert!(text.contains("no sun to drive"), "{text}");
-        assert!(text.contains("not saved"), "{text}");
+            lux_before,
+            lux_after,
+            above_horizon,
+        }
     }
 
-    fn fog(c: &terrain::SkyConfig) -> (bool, [f32; 3], f32, f32) {
-        (c.fog_enabled, c.fog_color, c.fog_start, c.fog_end)
+    /// The answer names the light the sky drove and its
+    /// brightness in lux, gives the ambient brightness in the unit
+    /// `gen_set_environment` takes, says the fog is not saved, and says
+    /// which parts the call left as they were.
+    #[test]
+    fn the_sky_answer_names_the_sun_and_what_is_not_saved() {
+        let text = sky_answer(
+            Some(&sun_edit(10_000.0, 8_000.0, true)),
+            Some(50.0),
+            Some(false),
+        );
+        assert!(
+            text.contains("'main_light' (id 3): 10000 → 8000 lux"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Ambient light 50 (the brightness gen_set_environment takes; ambient_intensity 1 is 1000)"),
+            "{text}"
+        );
+        assert!(text.contains("No fog."), "{text}");
+        assert!(!text.contains("gives no light"), "{text}");
+
+        let text = sky_answer(None, None, Some(true));
+        assert!(text.contains("not saved"), "{text}");
+        assert!(text.contains("The sun was left as it was"), "{text}");
+        assert!(
+            text.contains("The ambient light was left as it was."),
+            "{text}"
+        );
+        assert!(!text.contains("Drove"), "{text}");
+        let text = sky_answer(None, Some(300.0), None);
+        assert!(text.contains("The fog was left as it was."), "{text}");
+        let text = sky_answer(None, None, None);
+        assert!(text.starts_with("Nothing changed"), "{text}");
+    }
+
+    /// A sun the call leaves dark says why: one at or below the horizon is
+    /// down; one above it at 0 lux is up but unlit, and the answer says
+    /// what lights it. One under the horizon that still has its lux, which
+    /// an azimuth alone leaves, is said to shine from there, never to give
+    /// no light.
+    #[test]
+    fn the_sky_answer_says_why_a_sun_gives_no_light() {
+        let text = sky_answer(Some(&sun_edit(0.0, 0.0, true)), None, None);
+        assert!(
+            text.contains("The sun is up but gives no light: give sun_intensity (1 is 10 000 lux), or a preset, to light it."),
+            "{text}"
+        );
+        assert!(!text.contains("under the horizon"), "{text}");
+        let text = sky_answer(Some(&sun_edit(10_000.0, 0.0, false)), None, None);
+        assert!(
+            text.contains("The sun is down (at or below the horizon), so it gives no light."),
+            "{text}"
+        );
+        assert!(!text.contains("is up"), "{text}");
+        let text = sky_answer(Some(&sun_edit(9_000.0, 9_000.0, false)), None, None);
+        assert!(
+            text.contains("The sun shines from under the horizon: an azimuth alone leaves its brightness as it was, and a sun_altitude or sun_intensity applies the horizon."),
+            "{text}"
+        );
+        assert!(!text.contains("gives no light"), "{text}");
+    }
+
+    /// The units an agent reads back are the ones it sends: the tool's
+    /// descriptions state the scale of both brightnesses.
+    #[tokio::test]
+    async fn the_sky_tool_states_its_units() {
+        let schema = GenSetSkyTool::new(stand_in().0).schema();
+        let described = |name: &str| {
+            schema.parameters["properties"][name]["description"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            described("sun_intensity").contains("1 is 10 000 lux"),
+            "{}",
+            described("sun_intensity")
+        );
+        assert!(
+            described("ambient_intensity")
+                .contains("1 is 1000 in the unit gen_set_environment takes"),
+            "{}",
+            described("ambient_intensity")
+        );
+    }
+
+    /// A preset the tool does not know is refused where the tool reads it,
+    /// and nothing is sent.
+    #[tokio::test]
+    async fn an_unknown_sky_preset_is_refused() {
+        let (bridge, sent) = stand_in();
+        let err = GenSetSkyTool::new(bridge)
+            .execute(r#"{"preset": "dusk"}"#)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown sky preset 'dusk'"),
+            "{err}"
+        );
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    fn fog(f: &terrain::SkyFog) -> (bool, [f32; 3], f32, f32) {
+        (f.enabled, f.color, f.start, f.end)
     }
 
     /// A fog setting the caller leaves out is the preset's; one the caller
-    /// gives wins; with no preset, the day's applies.
+    /// gives wins; with no preset (or `custom`), the fog as it stands (here,
+    /// none asked for yet) keeps what is not given.
     #[tokio::test]
     async fn a_sky_preset_keeps_its_own_fog_unless_told_otherwise() {
         use terrain::SkyPreset::*;
@@ -978,15 +1102,14 @@ mod tests {
             ("sunset", Sunset),
             ("night", Night),
             ("overcast", Overcast),
-            ("custom", Custom),
         ] {
-            let stated = terrain::SkyConfig::from_preset(preset);
+            let stated = terrain::SkyConfig::from_preset(preset).unwrap().fog;
             let got = sky_from(&format!(r#"{{"preset": "{name}"}}"#)).await;
             assert_eq!(fog(&got), fog(&stated), "{name}, fog left out");
             let got = sky_from(&format!(r#"{{"preset": "{name}", "fog_enabled": true}}"#)).await;
             assert_eq!(
                 fog(&got),
-                (true, stated.fog_color, stated.fog_start, stated.fog_end),
+                (true, stated.color, stated.start, stated.end),
                 "{name}, fog turned on"
             );
         }
@@ -994,9 +1117,11 @@ mod tests {
             sky_from(r##"{"preset": "sunset", "fog_color": "#000000", "fog_end": 80}"##).await;
         assert_eq!(fog(&got), (true, [0.0; 3], 30.0, 80.0));
         let got = sky_from(r#"{"preset": "overcast", "fog_enabled": false}"#).await;
-        assert!(!got.fog_enabled);
-        let day = terrain::SkyConfig::from_preset(Day);
+        assert!(!got.enabled);
+        let none = terrain::SkyFog::default();
+        let got = sky_from(r#"{"preset": "custom"}"#).await;
+        assert_eq!(fog(&got), fog(&none), "custom");
         let got = sky_from(r#"{"fog_enabled": true}"#).await;
-        assert_eq!(fog(&got), (true, day.fog_color, day.fog_start, day.fog_end));
+        assert_eq!(fog(&got), (true, none.color, none.start, none.end));
     }
 }

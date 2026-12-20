@@ -163,9 +163,7 @@ fn a_new_scene_carries_its_own_day_ambient() {
 }
 
 /// A world whose file gives no ambient opens in Bevy's default, as the web
-/// viewer and the Document viewer draw it, not in the last scene's; one
-/// that gives the colour alone opens in its colour at the default
-/// brightness.
+/// viewer and the Document viewer draw it, not in the last scene's.
 #[test]
 fn a_world_with_no_ambient_opens_in_the_default_one() {
     let dir = workspace("noambient");
@@ -257,8 +255,9 @@ fn opening_a_world_or_clearing_the_scene_takes_the_sky_fog_off() {
     assert_eq!(fogged_cameras(&mut app), 0, "a cleared scene");
 }
 
-/// Replacing a light under its name keeps its id, so an id read before
-/// still names it; undo brings the old light back under the same id.
+/// Replacing a light under its name keeps its id, so what names the light
+/// by id (the sky's choice of sun among them) still means it; undo brings
+/// the old light back under the same id.
 #[test]
 fn set_light_keeps_the_id_of_the_light_it_replaces() {
     let dir = workspace("keepid");
@@ -561,8 +560,9 @@ fn the_sky_answer_names_the_sun_it_drove() {
             assert_eq!(sun.name, "main_light");
             assert_eq!(sun.id, 3);
             assert_eq!((sun.lux_before, sun.lux_after), (10_000.0, 0.0));
-            assert_eq!(ambient, 50.0);
-            assert!(!fog);
+            assert!(!sun.above_horizon);
+            assert_eq!(ambient, Some(50.0));
+            assert_eq!(fog, Some(false));
         }
         other => panic!("{other:?}"),
     }
@@ -669,10 +669,7 @@ fn one_undo_takes_back_a_whole_sky_call() {
     app.update();
     app.world_mut().resource_mut::<DirtyTracker>().clear();
     let undos = app.world().resource::<UndoStack>().history.undo_count();
-    let sky_before = app
-        .world()
-        .resource::<crate::terrain::SkyConfig>()
-        .fog_enabled;
+    let sky_before = app.world().resource::<crate::terrain::SkyFog>().enabled;
 
     send_ok(
         &mut link,
@@ -718,9 +715,7 @@ fn one_undo_takes_back_a_whole_sky_call() {
     assert!(close3(colour, [0.53, 0.81, 0.92]), "{colour:?}");
     assert_eq!(fogged_cameras(&mut app), 0, "the fog went with the undo");
     assert_eq!(
-        app.world()
-            .resource::<crate::terrain::SkyConfig>()
-            .fog_enabled,
+        app.world().resource::<crate::terrain::SkyFog>().enabled,
         sky_before
     );
 
@@ -816,4 +811,598 @@ fn a_hidden_sun_turned_by_the_sky_stays_hidden() {
     app.update();
     app.update();
     assert_eq!(hidden(&app), (true, Some(false)), "redone");
+}
+
+/// A preset sets the values it names, whatever the scene held; a call
+/// with no preset, or `custom`, changes only what it names and reads the
+/// rest from the scene: the other angle from the sun, the ambient, the fog.
+#[test]
+fn a_call_without_a_preset_changes_only_what_it_names() {
+    let dir = workspace("merge");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(
+        &mut link,
+        &mut app,
+        light(serde_json::json!({"name": "main_light", "intensity": 90000.0})),
+    );
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "day"})),
+    );
+    app.update();
+    assert_eq!(
+        the(&mut app, "main_light").0,
+        10_000.0,
+        "day's sun, as a value"
+    );
+
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(
+            serde_json::json!({"preset": "sunset", "sun_altitude": 40.0, "sun_azimuth": 90.0, "sun_intensity": 1.0}),
+        ),
+    );
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::SetEnvironment(EnvironmentCmd {
+            background_color: None,
+            ambient_light: Some(120.0),
+            ambient_color: Some([1.0, 1.0, 1.0, 1.0]),
+        }),
+    );
+    app.update();
+    assert_eq!(fogged_cameras(&mut app), 1);
+
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": 30.0})),
+    );
+    app.update();
+    let (lux, beam) = the(&mut app, "main_light");
+    assert_eq!(lux, 10_000.0, "the brightness stays");
+    beam_is(beam, [-0.8660, -0.5, 0.0], "the azimuth stays east");
+    let (brightness, colour) = ambient(&app).unwrap();
+    assert_eq!(brightness, 120.0, "the ambient stays");
+    assert!(close3(colour, [1.0, 1.0, 1.0]), "{colour:?}");
+    assert_eq!(fogged_cameras(&mut app), 1, "the fog stays");
+
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "custom", "sun_intensity": 0.5})),
+    );
+    app.update();
+    let (lux, beam) = the(&mut app, "main_light");
+    assert_eq!(lux, 5_000.0);
+    beam_is(beam, [-0.8660, -0.5, 0.0], "custom keeps the angles");
+    assert_eq!(ambient(&app).unwrap().0, 120.0);
+}
+
+/// Every directional light, by name, as bits: its brightness, its rotation
+/// and its record as authored.
+fn lights_as_bits(app: &mut App) -> Vec<(Option<String>, u32, [u32; 4], String)> {
+    let mut q = app.world_mut().query::<(
+        &DirectionalLight,
+        &Transform,
+        Option<&Name>,
+        Option<&crate::gen3d::extras::Authored>,
+    )>();
+    let mut out: Vec<_> = q
+        .iter(app.world())
+        .map(|(light, t, name, record)| {
+            let r = t.rotation;
+            (
+                name.map(|n| n.as_str().to_string()),
+                light.illuminance.to_bits(),
+                [r.x.to_bits(), r.y.to_bits(), r.z.to_bits(), r.w.to_bits()],
+                format!("{:?}", record.map(|r| &r.entity)),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn undo_count(app: &App) -> usize {
+    app.world().resource::<UndoStack>().history.undo_count()
+}
+
+/// The ambient light as it is held: its brightness's bits and its colour.
+fn ambient_as_held(app: &App) -> (u32, Color) {
+    let a = app.world().resource::<GlobalAmbientLight>();
+    (a.brightness.to_bits(), a.color)
+}
+
+/// A scene with an aimed sun, a second light and an ambient of its own.
+fn lit_scene(tag: &str) -> (App, CommandLink) {
+    let (mut app, mut link) = sky_scene(&workspace(tag));
+    send_ok(
+        &mut link,
+        &mut app,
+        light(
+            serde_json::json!({"name": "main_light", "intensity": 9000.0, "direction": [0.3, -0.7, 0.2]}),
+        ),
+    );
+    send_ok(
+        &mut link,
+        &mut app,
+        light(
+            serde_json::json!({"name": "fill", "intensity": 800.0, "direction": [0.0, -1.0, 1.0]}),
+        ),
+    );
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::SetEnvironment(EnvironmentCmd {
+            background_color: None,
+            ambient_light: Some(127.0),
+            ambient_color: Some([0.3, 0.6, 0.9, 1.0]),
+        }),
+    );
+    app.update();
+    app.update();
+    app.world_mut().resource_mut::<DirtyTracker>().clear();
+    (app, link)
+}
+
+/// A call with no preset and no sun value leaves every light as it was
+/// (brightness, rotation, record), marks none changed and adds none to a
+/// scene with no sun; it makes one undo entry when it names the ambient or
+/// the fog, which that undo puts back, and none when it names nothing.
+#[test]
+fn a_call_that_names_no_sun_leaves_every_light_as_it_was() {
+    for (call, entries) in [
+        (serde_json::json!({"fog_enabled": true}), 1),
+        (serde_json::json!({"ambient_intensity": 0.2}), 1),
+        (serde_json::json!({"preset": "custom"}), 0),
+        (serde_json::json!({}), 0),
+    ] {
+        let (mut app, mut link) = lit_scene("nosun");
+        let lights = lights_as_bits(&mut app);
+        let (undos, held, fogged) = (
+            undo_count(&app),
+            ambient_as_held(&app),
+            fogged_cameras(&mut app),
+        );
+        let resp = send_ok(&mut link, &mut app, sky(call.clone()));
+        app.update();
+        app.update();
+        assert!(
+            matches!(resp, GenResponse::SkySet { sun: None, .. }),
+            "{call}: {resp:?}"
+        );
+        assert_eq!(lights_as_bits(&mut app), lights, "{call}: the lights");
+        let dirty = app.world().resource::<DirtyTracker>();
+        assert!(!dirty.is_dirty(&wt::EntityId(3)), "{call}: marked changed");
+        assert_eq!(undo_count(&app), undos + entries, "{call}: undo entries");
+        if call.get("ambient_intensity").is_none() {
+            assert_eq!(ambient_as_held(&app), held, "{call}: the ambient");
+        }
+        if call.get("fog_enabled").is_none() {
+            assert_eq!(fogged_cameras(&mut app), fogged, "{call}: the fog");
+        }
+        if entries == 1 {
+            send_ok(&mut link, &mut app, GenCommand::Undo);
+            app.update();
+            app.update();
+            assert_eq!(lights_as_bits(&mut app), lights, "{call}: undone");
+            assert_eq!(ambient_as_held(&app).0, held.0, "{call}: undone");
+            assert_eq!(fogged_cameras(&mut app), fogged, "{call}: undone");
+        }
+
+        // The same call in a scene with no sun adds none.
+        let (mut app, mut link) = sky_scene(&workspace("nosun-none"));
+        send_ok(
+            &mut link,
+            &mut app,
+            GenCommand::DeleteEntity {
+                name: "main_light".into(),
+            },
+        );
+        app.update();
+        send_ok(&mut link, &mut app, sky(call.clone()));
+        app.update();
+        assert!(directional(&mut app).is_empty(), "{call}: a sun added");
+    }
+}
+
+/// A fog value given alone changes that value of the fog there is: after
+/// `sunset`, a colour keeps sunset's fog on, from 30 to 150 metres.
+#[test]
+fn a_fog_value_alone_keeps_the_rest_of_the_fog() {
+    let (mut app, mut link) = lit_scene("fog-colour");
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "sunset"})),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"fog_color": "#112233"})),
+    );
+    app.update();
+    let fog = app.world().resource::<crate::terrain::SkyFog>().clone();
+    assert!(fog.enabled, "{fog:?}");
+    assert_eq!((fog.start, fog.end), (30.0, 150.0), "{fog:?}");
+    assert!(
+        close3(fog.color, [17.0 / 255.0, 34.0 / 255.0, 51.0 / 255.0]),
+        "the colour given: {fog:?}"
+    );
+    assert_eq!(fogged_cameras(&mut app), 1, "drawn");
+}
+
+/// Under the horizon, an azimuth alone leaves the sun's brightness and a
+/// brightness alone applies the horizon: a light shining upward at 9000
+/// lux keeps 9000 when only turned, and gives none, down, when given 0.5.
+#[test]
+fn under_the_horizon_only_an_azimuth_keeps_the_brightness() {
+    let (mut app, mut link) = sky_scene(&workspace("upward"));
+    send_ok(
+        &mut link,
+        &mut app,
+        light(
+            serde_json::json!({"name": "main_light", "intensity": 9000.0, "direction": [0.3, 0.7, 0.2]}),
+        ),
+    );
+    app.update();
+    match send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_azimuth": 90.0})),
+    ) {
+        GenResponse::SkySet { sun: Some(sun), .. } => {
+            assert_eq!(sun.lux_after, 9_000.0);
+            assert!(!sun.above_horizon);
+        }
+        other => panic!("{other:?}"),
+    }
+    app.update();
+    assert_eq!(the(&mut app, "main_light").0, 9_000.0, "an azimuth alone");
+
+    match send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_intensity": 0.5})),
+    ) {
+        GenResponse::SkySet { sun: Some(sun), .. } => {
+            assert_eq!(sun.lux_after, 0.0);
+            assert!(!sun.above_horizon, "the answer says it is down");
+        }
+        other => panic!("{other:?}"),
+    }
+    app.update();
+    assert_eq!(the(&mut app, "main_light").0, 0.0, "a brightness alone");
+}
+
+/// An ambient value given alone leaves the other as it is held: a
+/// brightness keeps the colour, and a colour keeps a brightness of 127,
+/// which does not survive the sky's scale and back.
+#[test]
+fn an_ambient_value_alone_keeps_the_other() {
+    let (mut app, mut link) = lit_scene("ambient-one");
+    let held = ambient_as_held(&app);
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"ambient_intensity": 0.2})),
+    );
+    app.update();
+    assert_eq!(ambient_as_held(&app).1, held.1, "the colour");
+    assert_eq!(ambient(&app).unwrap().0, 200.0);
+
+    let (mut app, mut link) = lit_scene("ambient-colour");
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"ambient_color": "#336699"})),
+    );
+    app.update();
+    assert_eq!(
+        ambient_as_held(&app).0,
+        127.0f32.to_bits(),
+        "the brightness"
+    );
+}
+
+/// An altitude alone keeps the compass direction the sun shines from: the
+/// beam [0.3, −0.7, 0.2] raised to 30° is (0.7206, −0.5, 0.4804).
+#[test]
+fn an_altitude_alone_keeps_the_azimuth() {
+    let (mut app, mut link) = lit_scene("keep-azimuth");
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": 30.0})),
+    );
+    app.update();
+    beam_is(
+        the(&mut app, "main_light").1,
+        [0.7206, -0.5, 0.4804],
+        "the same azimuth, 30° up",
+    );
+}
+
+/// A sun a look-at behavior turns is drawn away from its record's rest
+/// pose: an altitude alone reads the azimuth from the light as drawn, and
+/// the record takes the beam it gives.
+#[test]
+fn an_animated_sun_reads_its_other_angle_from_the_light_as_drawn() {
+    let (mut app, mut link) = lit_scene("look-at");
+    send_ok(&mut link, &mut app, cube("target"));
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::ModifyEntity(
+            serde_json::from_value(
+                serde_json::json!({"name": "target", "position": [-40.0, 0.0, -10.0]}),
+            )
+            .unwrap(),
+        ),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::AddBehavior(
+            serde_json::from_value(serde_json::json!({
+                "entity": "main_light",
+                "behavior": {"type": "look_at", "target": "target"}
+            }))
+            .unwrap(),
+        ),
+    );
+    app.add_systems(Update, crate::gen3d::behaviors::behavior_tick);
+    for _ in 0..3 {
+        app.update();
+    }
+    // The compass direction a beam comes from, clockwise from north at −Z.
+    let azimuth = |beam: Vec3| (-beam.x).atan2(beam.z).to_degrees().rem_euclid(360.0);
+    let drawn = azimuth(the(&mut app, "main_light").1);
+    let rest = azimuth(Vec3::new(0.3, -0.7, 0.2));
+    let apart = (drawn - rest).abs().min(360.0 - (drawn - rest).abs());
+    assert!(
+        apart > 20.0,
+        "drawn {drawn}, rest {rest}: the behavior turns it"
+    );
+
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": 30.0})),
+    );
+    app.update();
+    let e = entity_named(&app, "main_light");
+    let record = app
+        .world()
+        .get::<crate::gen3d::extras::Authored>(e)
+        .unwrap();
+    let direction = record.entity.light.as_ref().unwrap().direction.unwrap();
+    let want = -crate::terrain::toward_sun(30.0, drawn);
+    beam_is(
+        Vec3::from_array(direction),
+        want.to_array(),
+        "30° up, from where it was drawn",
+    );
+}
+
+/// A call that gives only the brightness leaves the sun's rotation, and its
+/// record's transform, exactly as they were.
+#[test]
+fn a_brightness_alone_keeps_the_suns_rotation() {
+    let (mut app, mut link) = lit_scene("lux-only");
+    let rotation = |app: &App| {
+        let e = entity_named(app, "main_light");
+        let t = app.world().get::<Transform>(e).unwrap().rotation;
+        [t.x.to_bits(), t.y.to_bits(), t.z.to_bits(), t.w.to_bits()]
+    };
+    let before = rotation(&app);
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_intensity": 0.5})),
+    );
+    app.update();
+    app.update();
+    assert_eq!(the(&mut app, "main_light").0, 5_000.0);
+    assert_eq!(rotation(&app), before);
+}
+
+/// A call that names only a sun value keeps the ambient exactly: a
+/// brightness of 127, which does not survive the sky's scale and back, is
+/// still 127, bit for bit, in the same colour.
+#[test]
+fn a_call_naming_only_the_sun_keeps_the_ambient_exactly() {
+    let (mut app, mut link) = lit_scene("keep-ambient");
+    let held = ambient_as_held(&app);
+    assert_eq!(held.0, 127.0f32.to_bits());
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": 30.0})),
+    );
+    app.update();
+    assert_eq!(ambient_as_held(&app), held);
+}
+
+/// The sun's own brightness is kept exactly when the call gives none: 8001
+/// lux, which does not survive the sky's scale and back, is still 8001 after
+/// an altitude alone; and a light set to 90 000 after a sky call keeps its
+/// 90 000, not what the sky last asked for.
+#[test]
+fn the_suns_own_brightness_is_kept_exactly() {
+    let (mut app, mut link) = sky_scene(&workspace("keep-lux"));
+    send_ok(
+        &mut link,
+        &mut app,
+        light(
+            serde_json::json!({"name": "main_light", "intensity": 8001.0, "direction": [0.3, -0.7, 0.2]}),
+        ),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": 30.0})),
+    );
+    app.update();
+    assert_eq!(the(&mut app, "main_light").0.to_bits(), 8001.0f32.to_bits());
+
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "day"})),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        light(
+            serde_json::json!({"name": "main_light", "intensity": 90000.0, "direction": [0.3, -0.7, 0.2]}),
+        ),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": 20.0})),
+    );
+    app.update();
+    assert_eq!(the(&mut app, "main_light").0, 90_000.0);
+}
+
+/// One angle given, the other is read from the beam the light is drawn
+/// with, never from a sky asked for earlier: a light set with no direction
+/// shines along the spawn's default (63.4° up), and an azimuth alone keeps
+/// that altitude and the light's brightness.
+#[test]
+fn one_angle_given_reads_the_other_from_the_drawn_light() {
+    let (mut app, mut link) = sky_scene(&workspace("drawn-angle"));
+    send_ok(
+        &mut link,
+        &mut app,
+        light(serde_json::json!({"name": "main_light", "intensity": 10000.0})),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_azimuth": 90.0})),
+    );
+    app.update();
+    let (lux, beam) = the(&mut app, "main_light");
+    assert_eq!(lux, 10_000.0);
+    beam_is(beam, [-0.4472, -0.8944, 0.0], "63.4° up, from the east");
+}
+
+/// After `night` in one world, a world whose sun has no direction is
+/// opened: an azimuth alone keeps that sun's own brightness and the
+/// altitude it is drawn at, not night's.
+#[test]
+fn an_earlier_sky_does_not_reach_a_world_opened_after_it() {
+    let dir = workspace("after-night");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "night"})),
+    );
+    app.update();
+    let world = world_of(
+        &dir,
+        "undirected",
+        serde_json::json!([
+            {"id": 2, "name": "sun", "transform": {"position": [0.0, 30.0, 0.0]},
+             "light": {"light_type": "directional", "intensity": 9000.0}}
+        ]),
+    );
+    load(&mut link, &mut app, &world);
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_azimuth": 90.0})),
+    );
+    app.update();
+    let (lux, beam) = the(&mut app, "sun");
+    assert_eq!(lux, 9_000.0);
+    beam_is(beam, [-0.4472, -0.8944, 0.0], "63.4° up, from the east");
+}
+
+/// A sun shining straight down has no compass direction to read: an
+/// altitude alone turns it to the fixed azimuth, due south.
+#[test]
+fn a_vertical_sun_turned_by_its_altitude_faces_south() {
+    let (mut app, mut link) = sky_scene(&workspace("vertical"));
+    send_ok(
+        &mut link,
+        &mut app,
+        light(
+            serde_json::json!({"name": "main_light", "intensity": 9000.0, "direction": [0.0, -1.0, 0.0]}),
+        ),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": 30.0})),
+    );
+    app.update();
+    beam_is(
+        the(&mut app, "main_light").1,
+        [0.0, -0.5, -0.8660],
+        "from the south",
+    );
+}
+
+/// The horizon: an altitude given at or below it leaves no light; a sun
+/// raised by its altitude alone keeps its own brightness, 0 after `night`,
+/// and the answer marks it up; a brightness then lights it.
+#[test]
+fn the_horizon_applies_when_the_altitude_or_brightness_is_given() {
+    let (mut app, mut link) = lit_scene("horizon");
+    match send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": -5.0})),
+    ) {
+        GenResponse::SkySet { sun: Some(sun), .. } => {
+            assert_eq!(sun.lux_after, 0.0);
+            assert!(!sun.above_horizon);
+        }
+        other => panic!("{other:?}"),
+    }
+    app.update();
+    assert_eq!(the(&mut app, "main_light").0, 0.0);
+
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "night"})),
+    );
+    app.update();
+    match send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": 30.0})),
+    ) {
+        GenResponse::SkySet { sun: Some(sun), .. } => {
+            assert_eq!(sun.lux_after, 0.0);
+            assert!(sun.above_horizon, "up, but unlit");
+        }
+        other => panic!("{other:?}"),
+    }
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_intensity": 1.0})),
+    );
+    app.update();
+    assert_eq!(the(&mut app, "main_light").0, 10_000.0);
 }
