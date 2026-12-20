@@ -10,7 +10,7 @@
     ),
     environment: Some((
         background_color: Some((0.4, 0.7, 0.95, 1.0)),
-        ambient_intensity: Some(0.4),
+        ambient_intensity: Some(400.0),
         ambient_color: Some((0.95, 0.92, 0.85, 1.0)),
         fog_density: Some(0.008),
         fog_color: Some((0.6, 0.75, 0.9, 1.0)),

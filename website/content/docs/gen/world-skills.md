@@ -33,7 +33,7 @@ Example structure (simplified):
     meta: ( name: "forest-clearing", description: Some("A peaceful clearing") ),
     environment: Some((
         background_color: Some((0.53, 0.81, 0.92, 1.0)),
-        ambient_intensity: Some(0.3),
+        ambient_intensity: Some(300.0),
     )),
     camera: Some(( position: (0.0, 5.0, 10.0), look_at: (0.0, 0.0, 0.0), fov_degrees: 45.0 )),
     avatar: Some((
