@@ -21,6 +21,8 @@ use super::commands::*;
 use super::compat;
 use super::registry::*;
 
+mod sun;
+
 /// Bevy resource holding the workspace path for default export locations.
 #[derive(Resource, Clone)]
 pub struct GenWorkspace {
@@ -3244,12 +3246,7 @@ fn process_gen_commands(
                     instances: count,
                 }
             }
-            GenCommand::SetSky(p) => {
-                let config = crate::terrain::SkyConfig::from_params(&p);
-                // Apply sky config: update directional light and ambient
-                commands.insert_resource(config);
-                GenResponse::EnvironmentSet
-            }
+            GenCommand::SetSky(p) => sun::set_sky(p, &mut params, &mut commands, &mut pending),
             GenCommand::QueryTerrainHeight { points } => {
                 // Every named terrain as this frame has it (one placed or
                 // brought back this frame too), where it is in the world,

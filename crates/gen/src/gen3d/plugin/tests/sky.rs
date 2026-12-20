@@ -4,6 +4,7 @@
 use super::*;
 use bevy::ecs::system::RunSystemOnce;
 use bevy::pbr::DistanceFog;
+use std::f32::consts::FRAC_1_SQRT_2;
 
 /// A workspace of its own for each test.
 fn workspace(tag: &str) -> PathBuf {
@@ -303,6 +304,78 @@ fn set_light_keeps_the_id_of_the_light_it_replaces() {
     assert_eq!(lux(&mut app), 5000.0);
 }
 
+/// A world folder of `entities`, written as a save writes it.
+fn world_of(dir: &Path, name: &str, entities: serde_json::Value) -> String {
+    let mut manifest = wt::WorldManifest::new(name);
+    manifest.entities = serde_json::from_value(entities).unwrap();
+    let folder = dir.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let text = ron::ser::to_string_pretty(&manifest, ron::ser::PrettyConfig::default()).unwrap();
+    std::fs::write(folder.join("world.ron"), text).unwrap();
+    folder.to_string_lossy().into_owned()
+}
+
+/// Open a world of a shaped entity with a directional light, a directional
+/// light under a parent, and an entity drawn by a mesh file, then put a
+/// directional light on that one as an op's light patch does (a file's
+/// entity with both is drawn as a light alone): none is the scene's sun.
+fn open_no_root_sun(link: &mut CommandLink, app: &mut App, dir: &Path) {
+    let world = no_root_sun(dir);
+    load(link, app, &world);
+    let lamp = entity_named(app, "lamp");
+    let mut record = app
+        .world()
+        .get::<crate::gen3d::extras::Authored>(lamp)
+        .unwrap()
+        .clone();
+    record.entity.light = Some(wt::LightDef {
+        light_type: wt::LightType::Directional,
+        intensity: 600.0,
+        direction: Some([0.0, -1.0, 1.0]),
+        ..Default::default()
+    });
+    app.world_mut().entity_mut(lamp).insert((
+        record,
+        DirectionalLight {
+            illuminance: 600.0,
+            ..default()
+        },
+    ));
+    app.update();
+}
+
+fn no_root_sun(dir: &Path) -> String {
+    world_of(
+        dir,
+        "no_root_sun",
+        serde_json::json!([
+            {"id": 2, "name": "orb", "shape": {"Sphere": {"radius": 0.5}},
+             "light": {"light_type": "directional", "intensity": 500.0}},
+            {"id": 3, "name": "arm", "transform": {"position": [2.0, 3.0, 0.0]}},
+            {"id": 4, "name": "torch", "parent": 3,
+             "light": {"light_type": "directional", "intensity": 700.0,
+                       "direction": [1.0, -1.0, 0.0]}},
+            {"id": 5, "name": "lamp", "mesh_asset": {"path": "models/lamp.glb"}}
+        ]),
+    )
+}
+
+fn the(app: &mut App, name: &str) -> (f32, Vec3) {
+    directional(app)
+        .into_iter()
+        .find(|(n, ..)| n.as_deref() == Some(name))
+        .map(|(_, lux, beam)| (lux, beam))
+        .unwrap_or_else(|| panic!("no light named {name}: {:?}", directional(app)))
+}
+
+fn beam_is(beam: Vec3, want: [f32; 3], what: &str) {
+    assert!(
+        beam.abs_diff_eq(Vec3::from_array(want).normalize(), 1e-3),
+        "{what}: the beam is {beam:.4}, not {:.4}",
+        Vec3::from_array(want).normalize()
+    );
+}
+
 /// A new session draws only the scene's own light: no second sun, no fog,
 /// the scene's own ambient, in every mode the sky plugin runs in.
 #[test]
@@ -315,4 +388,119 @@ fn the_sky_draws_nothing_until_it_is_asked() {
     assert_eq!(lights[0].1, 10_000.0);
     assert_eq!(fogged_cameras(&mut app), 0);
     assert_eq!(ambient(&app).unwrap().0, 300.0);
+}
+
+/// The sky turns and brightens the scene's own sun, the lowest-id root
+/// directional light, by the format's compass; it keeps the light's colour
+/// and shadows and leaves every other light as it was.
+#[test]
+fn the_sky_drives_the_scenes_own_sun() {
+    let dir = workspace("drive");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(
+        &mut link,
+        &mut app,
+        light(
+            serde_json::json!({"name": "fill", "intensity": 2000.0, "direction": [1.0, -1.0, 0.0]}),
+        ),
+    );
+    app.update();
+    let fill = the(&mut app, "fill");
+    for (preset, beam, lux) in [
+        ("day", [0.0, -0.8660, -0.5], 10_000.0),
+        ("sunset", [0.9962, -0.0872, 0.0], 8_000.0),
+        ("night", [0.0, 0.1736, 0.9848], 0.0),
+        ("overcast", [0.0, -FRAC_1_SQRT_2, -FRAC_1_SQRT_2], 3_000.0),
+    ] {
+        send_ok(
+            &mut link,
+            &mut app,
+            sky(serde_json::json!({"preset": preset})),
+        );
+        app.update();
+        assert_eq!(
+            directional(&mut app).len(),
+            2,
+            "{preset}: {:?}",
+            directional(&mut app)
+        );
+        let (drawn_lux, drawn) = the(&mut app, "main_light");
+        assert_eq!(drawn_lux, lux, "{preset}");
+        beam_is(drawn, beam, preset);
+        assert_eq!(the(&mut app, "fill"), fill, "{preset}: the other light");
+    }
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "day", "sun_altitude": 30.0, "sun_azimuth": 90.0})),
+    );
+    app.update();
+    beam_is(
+        the(&mut app, "main_light").1,
+        [-0.8660, -0.5, 0.0],
+        "altitude 30, azimuth 90",
+    );
+    let light = app
+        .world()
+        .get::<DirectionalLight>(entity_named(&app, "main_light"))
+        .unwrap();
+    let c = light.color.to_srgba();
+    assert!(close3([c.red, c.green, c.blue], [1.0, 0.95, 0.9]), "{c:?}");
+    assert!(light.shadow_maps_enabled);
+}
+
+/// A sun whose shadows are off keeps them off when the sky drives it, and
+/// keeps its colour.
+#[test]
+fn a_driven_sun_keeps_its_shadows_off() {
+    let dir = workspace("noshadow");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(
+        &mut link,
+        &mut app,
+        light(serde_json::json!({
+            "name": "main_light", "intensity": 9000.0, "direction": [0.3, -0.7, 0.2],
+            "shadows": false, "color": [1.0, 0.5, 0.25, 1.0]
+        })),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "day"})),
+    );
+    app.update();
+    app.update();
+    let e = entity_named(&app, "main_light");
+    let light = app.world().get::<DirectionalLight>(e).unwrap();
+    assert!(!light.shadow_maps_enabled, "shadows stay off");
+    let c = light.color.to_srgba();
+    assert!(close3([c.red, c.green, c.blue], [1.0, 0.5, 0.25]), "{c:?}");
+    assert_eq!(light.illuminance, 10_000.0);
+}
+
+/// A directional light on a shape, under a parent or on a mesh file is
+/// never the sun: the sky leaves it as it was, and draws no unnamed light
+/// beside it.
+#[test]
+fn a_shaped_or_parented_light_is_never_driven() {
+    let dir = workspace("noroot");
+    let (mut app, mut link) = sky_scene(&dir);
+    open_no_root_sun(&mut link, &mut app, &dir);
+    let (orb, torch, lamp) = (
+        the(&mut app, "orb"),
+        the(&mut app, "torch"),
+        the(&mut app, "lamp"),
+    );
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "sunset"})),
+    );
+    app.update();
+    assert_eq!(the(&mut app, "orb"), orb);
+    assert_eq!(the(&mut app, "torch"), torch);
+    assert_eq!(the(&mut app, "lamp"), lamp, "a light on a mesh file");
+    let lights = directional(&mut app);
+    assert!(lights.iter().all(|(n, ..)| n.is_some()), "{lights:?}");
 }

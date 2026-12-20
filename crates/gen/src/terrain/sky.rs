@@ -1,6 +1,8 @@
 //! Sky and atmosphere configuration.
 //!
-//! Sets sun direction, ambient light, fog, and sky appearance.
+//! What the sky tool asks for: the sun's angles and brightness, the ambient
+//! light and the fog. The sky tool's edit turns the scene's own sun and sets
+//! its ambient (`gen3d::plugin`'s `sun` module); this plugin draws the fog.
 
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
@@ -96,16 +98,19 @@ pub struct SkyConfig {
     pub fog_start: f32,
     /// Fog end distance.
     pub fog_end: f32,
-    /// Whether a sky was asked for: until one is, the scene's own light
-    /// and ambient stand, and no fog is drawn.
-    pub asked: bool,
 }
 
+/// Lux of a sun of `sun_intensity` 1.
+pub const SUN_LUX: f32 = 10_000.0;
+
+/// Bevy's ambient brightness for an `ambient_intensity` of 1.
+pub const AMBIENT_SCALE: f32 = 1000.0;
+
 impl Default for SkyConfig {
-    /// No sky asked for.
+    /// No sky asked for: no fog. The sun and the ambient are the scene's
+    /// own; the sky only changes them when a call asks it to.
     fn default() -> Self {
         Self {
-            asked: false,
             fog_enabled: false,
             ..Self::from_preset(SkyPreset::Day)
         }
@@ -127,7 +132,6 @@ impl SkyConfig {
                 fog_color: [0.78, 0.82, 0.85],
                 fog_start: 50.0,
                 fog_end: 200.0,
-                asked: true,
             },
             SkyPreset::Sunset => Self {
                 preset,
@@ -140,7 +144,6 @@ impl SkyConfig {
                 fog_color: [0.9, 0.7, 0.6],
                 fog_start: 30.0,
                 fog_end: 150.0,
-                asked: true,
             },
             SkyPreset::Night => Self {
                 preset,
@@ -153,7 +156,6 @@ impl SkyConfig {
                 fog_color: [0.1, 0.1, 0.15],
                 fog_start: 20.0,
                 fog_end: 100.0,
-                asked: true,
             },
             SkyPreset::Overcast => Self {
                 preset,
@@ -166,7 +168,6 @@ impl SkyConfig {
                 fog_color: [0.78, 0.82, 0.85],
                 fog_start: 30.0,
                 fog_end: 120.0,
-                asked: true,
             },
             SkyPreset::Custom => Self {
                 preset,
@@ -179,7 +180,6 @@ impl SkyConfig {
                 fog_color: [0.78, 0.82, 0.85],
                 fog_start: 50.0,
                 fog_end: 200.0,
-                asked: true,
             },
         }
     }
@@ -232,7 +232,7 @@ impl SkyConfig {
         if self.sun_altitude.to_radians().sin() <= 0.0 {
             0.0
         } else {
-            self.sun_intensity * 10000.0
+            self.sun_intensity * SUN_LUX
         }
     }
 
@@ -273,14 +273,11 @@ pub fn parse_hex_color(hex: &str) -> Option<Color> {
     Some(Color::srgb(rgb[0], rgb[1], rgb[2]))
 }
 
-/// Marker component for directional light (sun).
-#[derive(Component)]
-pub struct SunLight;
-
-/// System to apply SkyConfig changes to the scene's directional light, ambient light, and fog.
+/// Draw the sky's fog on the cameras. The sun and the ambient light the sky
+/// asks for are the scene's own, set by the sky tool's edit of the scene;
+/// the fog is the sky's alone, and is not saved.
 pub fn sky_apply_system(
     sky: Res<SkyConfig>,
-    mut sun_query: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
     cameras: Query<Entity, With<Camera3d>>,
     new_cameras: Query<Entity, Added<Camera3d>>,
     mut commands: Commands,
@@ -294,58 +291,10 @@ pub fn sky_apply_system(
         return;
     }
 
-    // Until a sky is asked for, the scene's own light and ambient stand.
-    if sky.asked {
-        apply_sun_and_ambient(&sky, &mut sun_query, &mut commands);
-    }
-
     // Fog on every 3D camera: none of Gen's carries one of its own.
     for camera in &cameras {
         apply_fog(&sky, &mut commands, camera);
     }
-}
-
-/// The sky's own sun, and the sky's ambient light.
-fn apply_sun_and_ambient(
-    sky: &SkyConfig,
-    sun_query: &mut Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
-    commands: &mut Commands,
-) {
-    let sun_dir = sky.sun_direction();
-
-    // Update existing sun light, or spawn one if none exists
-    if let Ok((mut light, mut transform)) = sun_query.single_mut() {
-        light.illuminance = sky.sun_illuminance();
-        light.color = Color::WHITE;
-        // Point the light in the sun direction (light shines in -Z of its local space)
-        if sun_dir != Vec3::ZERO {
-            transform.rotation = Transform::IDENTITY.looking_to(-sun_dir, Vec3::Y).rotation;
-        }
-    } else {
-        // Spawn a sun light entity
-        let mut transform = Transform::IDENTITY;
-        if sun_dir != Vec3::ZERO {
-            transform.rotation = Transform::IDENTITY.looking_to(-sun_dir, Vec3::Y).rotation;
-        }
-        commands.spawn((
-            SunLight,
-            DirectionalLight {
-                illuminance: sky.sun_illuminance(),
-                shadow_maps_enabled: true,
-                color: Color::WHITE,
-                ..default()
-            },
-            transform,
-        ));
-    }
-
-    // Update ambient light
-    let [r, g, b] = sky.ambient_color;
-    commands.insert_resource(GlobalAmbientLight {
-        color: Color::srgb(r, g, b),
-        brightness: sky.ambient_intensity * 1000.0,
-        affects_lightmapped_meshes: true,
-    });
 }
 
 /// Put the sky's fog on a camera, or take it off when the sky has none.
@@ -566,79 +515,31 @@ mod tests {
         }
     }
 
-    /// The sun stands as high above the horizon as its altitude says, for
-    /// every preset: the night's 10° below it (where it gives no light).
-    #[test]
-    fn the_sun_is_drawn_at_its_altitude() {
-        use SkyPreset::*;
-        for preset in [Day, Sunset, Night, Overcast, Custom] {
-            let sky = SkyConfig::from_preset(preset);
-            let mut app = App::new();
-            app.insert_resource(sky.clone())
-                .add_systems(Update, sky_apply_system);
-            app.update();
-            let mut suns = app
-                .world_mut()
-                .query_filtered::<&Transform, With<SunLight>>();
-            let beam = *suns.single(app.world()).unwrap().forward();
-            let drawn = (-beam.y).asin().to_degrees();
-            assert!(
-                (drawn - sky.sun_altitude).abs() < 0.01,
-                "{preset:?}: the sun stands at {drawn:.1}°, not {}°",
-                sky.sun_altitude
-            );
-        }
-    }
-
-    /// The drawn sun after one frame: the way its light travels, and its
-    /// brightness in lux.
-    fn drawn_sun(app: &mut App) -> (Vec3, f32) {
-        app.update();
-        let mut suns = app
-            .world_mut()
-            .query_filtered::<(&Transform, &DirectionalLight), With<SunLight>>();
-        let (transform, light) = suns.single(app.world()).unwrap();
-        (*transform.forward(), light.illuminance)
-    }
-
-    fn sky_app(sky: SkyConfig) -> App {
-        let mut app = App::new();
-        app.insert_resource(sky)
-            .add_systems(Update, sky_apply_system);
-        app
-    }
-
     /// The format's rule: east +X, up +Y, north −Z, the azimuth clockwise
     /// from north seen from above. Toward the sun is
-    /// (cos alt·sin az, sin alt, −cos alt·cos az); the beam is its negation.
+    /// (cos alt·sin az, sin alt, −cos alt·cos az). The scene's sun is
+    /// drawn along its negation (the plugin's tests check the drawn light).
     #[test]
-    fn the_sun_shines_from_where_its_azimuth_says() {
+    fn the_sun_stands_where_its_angles_say() {
         use SkyPreset::*;
-        for (preset, beam) in [
-            (Day, Vec3::new(0.0, -0.8660, -0.5)),
-            (Sunset, Vec3::new(0.9962, -0.0872, 0.0)),
-            (Night, Vec3::new(0.0, 0.1736, 0.9848)),
-            (Overcast, Vec3::new(0.0, -0.7071, -0.7071)),
-            (Custom, Vec3::new(0.0, -0.7071, -0.7071)),
+        for (preset, toward) in [
+            (Day, Vec3::new(0.0, 0.8660, 0.5)),
+            (Sunset, Vec3::new(-0.9962, 0.0872, 0.0)),
+            (Night, Vec3::new(0.0, -0.1736, -0.9848)),
+            (Overcast, Vec3::new(0.0, 0.7071, 0.7071)),
         ] {
-            let (drawn, _) = drawn_sun(&mut sky_app(SkyConfig::from_preset(preset)));
-            assert!(
-                drawn.abs_diff_eq(beam, 1e-3),
-                "{preset:?}: the beam is {drawn:.4}, not {beam:.4}"
-            );
+            let got = SkyConfig::from_preset(preset).sun_direction();
+            assert!(got.abs_diff_eq(toward, 1e-3), "{preset:?}: {got:.4}");
         }
-        // Altitude 30, azimuth 90: the sun in the east, toward +X.
-        let east = SkyConfig::from_preset(Custom).with_overrides(&SkyParams {
+        let east = SkyConfig::from_preset(Day).with_overrides(&SkyParams {
             sun_altitude: Some(30.0),
             sun_azimuth: Some(90.0),
             ..Default::default()
         });
-        let (drawn, _) = drawn_sun(&mut sky_app(east));
-        let toward = Vec3::new(0.8660, 0.5, 0.0);
+        let got = east.sun_direction();
         assert!(
-            (-drawn).abs_diff_eq(toward, 1e-3),
-            "azimuth 90: the sun stands toward {:.4}, not {toward:.4}",
-            -drawn
+            got.abs_diff_eq(Vec3::new(0.8660, 0.5, 0.0), 1e-3),
+            "{got:.4}"
         );
     }
 
@@ -646,62 +547,16 @@ mod tests {
     /// the horizon); above it, its stated brightness.
     #[test]
     fn a_sun_at_or_below_the_horizon_gives_no_light() {
-        let (_, night) = drawn_sun(&mut sky_app(SkyConfig::from_preset(SkyPreset::Night)));
-        assert_eq!(night, 0.0, "the night's sun, 10° below the horizon");
+        assert_eq!(
+            SkyConfig::from_preset(SkyPreset::Night).sun_illuminance(),
+            0.0
+        );
         let at = |altitude: f32| {
             let mut sky = SkyConfig::from_preset(SkyPreset::Day);
             sky.sun_altitude = altitude;
-            drawn_sun(&mut sky_app(sky)).1
+            sky.sun_illuminance()
         };
         assert_eq!(at(0.0), 0.0, "on the horizon");
         assert_eq!(at(0.5), 10_000.0, "just above it");
-    }
-
-    /// The step works both ways on a sun already drawn: night, then day,
-    /// brings the light back.
-    #[test]
-    fn the_sun_comes_back_after_the_night() {
-        let mut app = sky_app(SkyConfig::from_preset(SkyPreset::Night));
-        assert_eq!(drawn_sun(&mut app).1, 0.0);
-        app.insert_resource(SkyConfig::from_preset(SkyPreset::Day));
-        assert_eq!(drawn_sun(&mut app).1, 10_000.0);
-        app.insert_resource(SkyConfig::from_preset(SkyPreset::Night));
-        assert_eq!(drawn_sun(&mut app).1, 0.0);
-    }
-
-    /// Every sky after the first turns the sun already drawn: after each
-    /// change the drawn beam is the format's.
-    #[test]
-    fn the_sun_turns_when_the_sky_changes() {
-        let mut app = sky_app(SkyConfig::from_preset(SkyPreset::Day));
-        let (day, _) = drawn_sun(&mut app);
-        assert!(
-            day.abs_diff_eq(Vec3::new(0.0, -0.8660, -0.5), 1e-3),
-            "{day:.4}"
-        );
-        let east = SkyConfig::from_preset(SkyPreset::Custom).with_overrides(&SkyParams {
-            sun_altitude: Some(30.0),
-            sun_azimuth: Some(90.0),
-            ..Default::default()
-        });
-        for (name, sky, beam) in [
-            (
-                "sunset",
-                SkyConfig::from_preset(SkyPreset::Sunset),
-                Vec3::new(0.9962, -0.0872, 0.0),
-            ),
-            (
-                "altitude 30, azimuth 90",
-                east,
-                Vec3::new(-0.8660, -0.5, 0.0),
-            ),
-        ] {
-            app.insert_resource(sky);
-            let (drawn, _) = drawn_sun(&mut app);
-            assert!(
-                drawn.abs_diff_eq(beam, 1e-3),
-                "{name}: the beam is {drawn:.4}, not {beam:.4}"
-            );
-        }
     }
 }
