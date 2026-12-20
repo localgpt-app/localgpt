@@ -1015,7 +1015,8 @@ pub fn setup_gen_app(
         .add_plugins(crate::inspector::InspectorPlugin);
 }
 
-/// Default scene: ground plane, camera, directional light, ambient light.
+/// Default scene: ground plane, camera, directional light, and the day's
+/// ambient light.
 fn setup_default_scene(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -1083,6 +1084,14 @@ fn setup_default_scene(
         ))
         .id();
     registry.insert_with_id("main_light".into(), light, light_id);
+
+    // Day ambient, sky blue: the scene's own, which a save writes, so a new
+    // scene does not wait for the sky tool to be lit.
+    commands.insert_resource(GlobalAmbientLight {
+        color: Color::srgb(0.53, 0.81, 0.92),
+        brightness: 300.0,
+        affects_lightmapped_meshes: true,
+    });
 }
 
 /// Load the initial scene file if provided.
@@ -11006,6 +11015,8 @@ fn fly_cam_scroll_speed(
 mod tests {
     use super::*;
     use bevy::ecs::world::CommandQueue;
+
+    mod sky;
 
     /// A loaded world saves with nothing invented: spawn the instances
     /// conformance world into a real scene, snapshot every entity the way a
