@@ -1286,6 +1286,7 @@ fn process_gen_commands(
     mut commands: Commands,
     mut params: GenCommandParams,
     mut initial_world: ResMut<GenInitialWorld>,
+    mut held_sky: Local<Option<GenCommand>>,
 ) {
     // Loads queued inside the app (`--world`, the app's Open…) run through
     // the same handler as the agent's, but no agent awaits them: their
@@ -1305,14 +1306,37 @@ fn process_gen_commands(
     // edit of the same entity starts from.
     let mut pending = PendingEdits::default();
 
+    // A sky call is handled in a frame of its own. Its sun, ambient light
+    // and fog are read from the scene and written as deferred commands, so
+    // it is never handled after another command of the same frame, whose
+    // edits it would not see: it is held, with the commands behind it left
+    // in the channel, and handled in the next frame that has no in-app load
+    // before it (a load the app queues in that frame goes first, and the
+    // sky call waits again, for the world just opened). The commands after
+    // a sky call wait in the channel for the next frame, which sees what it
+    // wrote. The order of commands and answers is kept. The agent's bridge
+    // (`GenBridge::send`) waits for each answer before it sends again, so
+    // two of its commands never share a frame: the hold is for an in-app
+    // load (`GenInitialWorld`: the app's Open…, a document, `--world`)
+    // handled just before an agent's sky call, and for any later sender
+    // that does not wait.
+    let mut handled = false;
     loop {
         let (cmd, reply) = if let Some(cmd) = internal.next() {
             (cmd, false)
+        } else if let Some(cmd) = held_sky.take() {
+            (cmd, true)
         } else if let Ok(cmd) = channel_res.channels.cmd_rx.try_recv() {
             (cmd, true)
         } else {
             break;
         };
+        let sky_call = matches!(cmd, GenCommand::SetSky(_));
+        if sky_call && handled {
+            *held_sky = Some(cmd);
+            break;
+        }
+        handled = true;
         // An arm that records its own entry moves the revision; the
         // generic spawn record below is then not taken a second time.
         let revision_before = params.undo_stack.revision();
@@ -3285,7 +3309,7 @@ fn process_gen_commands(
                     instances: count,
                 }
             }
-            GenCommand::SetSky(p) => sun::set_sky(p, &mut params, &mut commands, &mut pending),
+            GenCommand::SetSky(p) => sun::set_sky(p, &mut params, &mut commands),
             GenCommand::QueryTerrainHeight { points } => {
                 // Every named terrain as this frame has it (one placed or
                 // brought back this frame too), where it is in the world,
@@ -5806,6 +5830,9 @@ fn process_gen_commands(
             tracing::warn!("{message}");
         } else {
             tracing::info!("{response:?}");
+        }
+        if sky_call {
+            break;
         }
     }
     // What a placing tool drew from memory and no spawn took.

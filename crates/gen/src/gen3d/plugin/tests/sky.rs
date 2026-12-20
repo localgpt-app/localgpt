@@ -505,7 +505,8 @@ fn a_shaped_or_parented_light_is_never_driven() {
 }
 
 /// A world opened and a sky asked for in the same frame leave one sun: the
-/// world's, driven.
+/// world's, driven. The sky call waits for the next frame, where the world
+/// is drawn.
 #[test]
 fn a_world_and_a_sky_in_one_frame_leave_one_sun() {
     let dir = workspace("oneframe");
@@ -529,16 +530,393 @@ fn a_world_and_a_sky_in_one_frame_leave_one_sun() {
         .send(sky(serde_json::json!({"preset": "night"})))
         .unwrap();
     app.update();
-    for _ in 0..2 {
-        let resp = link.rx.try_recv().expect("both answered in the frame");
-        assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
-    }
+    let resp = link.rx.try_recv().expect("the load answered in its frame");
+    assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+    assert!(link.rx.try_recv().is_err(), "the sky waits a frame");
+    app.update();
+    let resp = link.rx.try_recv().expect("the sky answered next frame");
+    assert!(
+        matches!(resp, GenResponse::SkySet { sun: Some(_), .. }),
+        "{resp:?}"
+    );
     app.update();
     let lights = directional(&mut app);
     assert_eq!(lights.len(), 1, "{lights:?}");
     assert_eq!(lights[0].0.as_deref(), Some("sun"));
     assert_eq!(lights[0].1, 0.0);
     beam_is(lights[0].2, [0.0, 0.1736, 0.9848], "night");
+}
+
+/// Send `cmds` before one update, and let the app answer them all.
+fn send_in_one_frame(link: &mut CommandLink, app: &mut App, cmds: Vec<GenCommand>) {
+    let n = cmds.len();
+    for cmd in cmds {
+        link.tx.send(cmd).unwrap();
+    }
+    let mut answered = 0;
+    for _ in 0..(n + 4) {
+        app.update();
+        while let Ok(resp) = link.rx.try_recv() {
+            assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+            answered += 1;
+        }
+    }
+    assert_eq!(answered, n, "every command answered");
+}
+
+/// A call sent in the same frame as a sky call, after it, sees what the
+/// sky did: `sunset`, then an altitude alone, keeps sunset's brightness,
+/// azimuth, ambient and fog, and the second call's undo goes back to the
+/// sunset.
+#[test]
+fn a_call_after_a_sky_call_in_one_frame_sees_the_sky() {
+    let (mut app, mut link) = sky_scene(&workspace("twocalls"));
+    send_in_one_frame(
+        &mut link,
+        &mut app,
+        vec![
+            sky(serde_json::json!({"preset": "sunset"})),
+            sky(serde_json::json!({"sun_altitude": 10.0})),
+        ],
+    );
+    let (lux, beam) = the(&mut app, "main_light");
+    assert_eq!(lux, 8_000.0, "sunset's brightness");
+    beam_is(
+        beam,
+        [0.9848, -0.1736, 0.0],
+        "altitude 10, sunset's azimuth",
+    );
+    assert_eq!(ambient(&app).unwrap().0, 400.0);
+    assert_eq!(fogged_cameras(&mut app), 1);
+
+    send_ok(&mut link, &mut app, GenCommand::Undo);
+    app.update();
+    app.update();
+    let (lux, beam) = the(&mut app, "main_light");
+    assert_eq!(lux, 8_000.0);
+    beam_is(beam, [0.9962, -0.0872, 0.0], "back to the sunset");
+    assert_eq!(fogged_cameras(&mut app), 1);
+}
+
+/// A world opened in the same frame as a sky call, after it, draws no fog
+/// of the sky's.
+#[test]
+fn a_world_opened_after_a_sky_call_in_one_frame_draws_no_fog() {
+    let dir = workspace("skyload");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(&mut link, &mut app, cube("crate"));
+    let saved = save(&mut link, &mut app, "plain");
+    send_in_one_frame(
+        &mut link,
+        &mut app,
+        vec![
+            sky(serde_json::json!({"preset": "sunset"})),
+            GenCommand::LoadWorld {
+                path: saved,
+                clear: true,
+            },
+        ],
+    );
+    assert_eq!(fogged_cameras(&mut app), 0);
+}
+
+/// The scene as the frame tests compare it: every directional light (name,
+/// lux, beam), the ambient as held, the sky's fog, and how many cameras
+/// draw it.
+fn scene_now(app: &mut App) -> String {
+    let lights = directional(app);
+    let fogged = fogged_cameras(app);
+    let fog = app
+        .world()
+        .get_resource::<crate::terrain::SkyFog>()
+        .cloned();
+    format!(
+        "{lights:?} | {:?} | {fog:?} | {fogged}",
+        ambient_as_held(app)
+    )
+}
+
+/// What `cmds` leave when sent in one frame and when sent a frame each, in
+/// a lit scene that `before` set up first, and what one undo then leaves:
+/// `read` of each, after the whole scene is held equal between the runs.
+fn one_frame_and_two<T>(
+    tag: &str,
+    before: impl Fn() -> Vec<GenCommand>,
+    cmds: impl Fn() -> Vec<GenCommand>,
+    read: impl Fn(&mut App) -> T,
+) -> (T, T) {
+    let mut runs = Vec::new();
+    for one_frame in [true, false] {
+        let (mut app, mut link) = lit_scene(&format!("{tag}-{one_frame}"));
+        for cmd in before() {
+            send_ok(&mut link, &mut app, cmd);
+            app.update();
+            app.update();
+        }
+        if one_frame {
+            send_in_one_frame(&mut link, &mut app, cmds());
+        } else {
+            for cmd in cmds() {
+                send_ok(&mut link, &mut app, cmd);
+                app.update();
+                app.update();
+            }
+        }
+        app.update();
+        app.update();
+        let after = (scene_now(&mut app), read(&mut app));
+        send_ok(&mut link, &mut app, GenCommand::Undo);
+        app.update();
+        app.update();
+        runs.push((after, (scene_now(&mut app), read(&mut app))));
+    }
+    let ((after_one, undone_one), (after_two, undone_two)) = (runs.remove(0), runs.remove(0));
+    assert_eq!(after_one.0, after_two.0, "{tag}: one frame and two");
+    assert_eq!(undone_one.0, undone_two.0, "{tag}: one undo after each");
+    (after_one.1, undone_one.1)
+}
+
+fn environment(brightness: f32, colour: [f32; 4]) -> GenCommand {
+    GenCommand::SetEnvironment(EnvironmentCmd {
+        background_color: None,
+        ambient_light: Some(brightness),
+        ambient_color: Some(colour),
+    })
+}
+
+/// A sky call sent in the frame of an environment call, after it, reads the
+/// ambient that call set: a brightness alone keeps its red, and one undo
+/// gives the environment call's ambient back.
+#[test]
+fn a_sky_call_after_an_environment_call_in_one_frame_reads_its_ambient() {
+    let (after, undone) = one_frame_and_two(
+        "envsky",
+        Vec::new,
+        || {
+            vec![
+                environment(500.0, [1.0, 0.0, 0.0, 1.0]),
+                sky(serde_json::json!({"ambient_intensity": 0.2})),
+            ]
+        },
+        |app| ambient(app).unwrap(),
+    );
+    assert_eq!(after.0, 200.0);
+    assert!(close3(after.1, [1.0, 0.0, 0.0]), "{after:?}");
+    assert_eq!(undone.0, 500.0);
+    assert!(close3(undone.1, [1.0, 0.0, 0.0]), "{undone:?}");
+}
+
+/// A sky call sent in the frame of an undo, after it, reads the fog the
+/// undo put back: the undone fog stays off, and the call's distance goes
+/// over the default fog.
+#[test]
+fn a_sky_call_after_an_undo_in_one_frame_reads_the_fog_it_put_back() {
+    let fog = |app: &mut App| {
+        let f = app.world().resource::<crate::terrain::SkyFog>().clone();
+        (f.enabled, f.color, f.start, f.end, fogged_cameras(app))
+    };
+    let (after, undone) = one_frame_and_two(
+        "undofog",
+        || {
+            vec![sky(
+                serde_json::json!({"fog_enabled": true, "fog_color": "#112233", "fog_start": 7.0}),
+            )]
+        },
+        || vec![GenCommand::Undo, sky(serde_json::json!({"fog_end": 90.0}))],
+        fog,
+    );
+    let none = crate::terrain::SkyFog::default();
+    assert_eq!(after, (false, none.color, 50.0, 90.0, 0));
+    assert_eq!(undone, (false, none.color, 50.0, 200.0, 0));
+}
+
+/// A sky call sent in the frame of an undo, after it, reads the ambient the
+/// undo put back: a colour alone keeps the brightness from before the
+/// undone call.
+#[test]
+fn a_sky_call_after_an_undo_in_one_frame_reads_the_ambient_it_put_back() {
+    let (after, undone) = one_frame_and_two(
+        "undoamb",
+        || vec![sky(serde_json::json!({"ambient_intensity": 0.9}))],
+        || {
+            vec![
+                GenCommand::Undo,
+                sky(serde_json::json!({"ambient_color": "#336699"})),
+            ]
+        },
+        |app| ambient(app).unwrap(),
+    );
+    assert_eq!(after.0, 127.0);
+    assert!(close3(after.1, [0.2, 0.4, 0.6]), "{after:?}");
+    assert_eq!(undone.0, 127.0);
+    assert!(close3(undone.1, [0.3, 0.6, 0.9]), "{undone:?}");
+}
+
+/// A light set and a sky call in one frame end as in two: the sky drives
+/// the light as set, which keeps its colour and its shadows off, and a save
+/// writes the same light.
+#[test]
+fn a_light_and_a_sky_call_in_one_frame_end_as_in_two() {
+    let mut runs = Vec::new();
+    for one_frame in [true, false] {
+        let dir = workspace(&format!("lightsky-{one_frame}"));
+        let (mut app, mut link) = sky_scene(&dir);
+        let cmds = || {
+            vec![
+                light(serde_json::json!({
+                    "name": "main_light", "intensity": 9000.0, "color": [1.0, 0.5, 0.25, 1.0],
+                    "shadows": false, "direction": [0.3, -0.7, 0.2]
+                })),
+                sky(serde_json::json!({"preset": "sunset"})),
+            ]
+        };
+        if one_frame {
+            send_in_one_frame(&mut link, &mut app, cmds());
+        } else {
+            for cmd in cmds() {
+                send_ok(&mut link, &mut app, cmd);
+                app.update();
+                app.update();
+            }
+        }
+        app.update();
+        app.update();
+        let e = entity_named(&mut app, "main_light");
+        let drawn = app.world().get::<DirectionalLight>(e).unwrap();
+        let (colour, shadows) = (drawn.color.to_srgba(), drawn.shadow_maps_enabled);
+        assert!(
+            close3([colour.red, colour.green, colour.blue], [1.0, 0.5, 0.25]),
+            "{colour:?}"
+        );
+        assert!(!shadows, "shadows stay off");
+        let saved = read_world(&save(&mut link, &mut app, "lit"));
+        let main = saved
+            .entities
+            .iter()
+            .find(|e| e.name.as_str() == "main_light")
+            .unwrap()
+            .clone();
+        runs.push((
+            scene_now(&mut app),
+            serde_json::to_string(&main.light).unwrap(),
+            serde_json::to_string(&main.transform).unwrap(),
+        ));
+    }
+    assert_eq!(runs[0], runs[1]);
+}
+
+/// A sun turned and an altitude given in one frame end as in two: the
+/// altitude keeps the azimuth the turn gave.
+#[test]
+fn a_turned_sun_and_an_altitude_in_one_frame_end_as_in_two() {
+    let turn = || {
+        GenCommand::ModifyEntity(
+            serde_json::from_value(
+                serde_json::json!({"name": "main_light", "rotation_degrees": [-20.0, 100.0, 0.0]}),
+            )
+            .unwrap(),
+        )
+    };
+    let (after, _) = one_frame_and_two(
+        "turnsky",
+        Vec::new,
+        || vec![turn(), sky(serde_json::json!({"sun_altitude": 30.0}))],
+        |app| the(app, "main_light").1,
+    );
+    assert!((after.y + 0.5).abs() < 1e-4, "altitude 30: {after}");
+}
+
+/// The hold's real path: a world the app opens (`GenInitialWorld`, as its
+/// Open…, a document or `--world` set it) and an agent's sky call in the
+/// same frame. The frame answers nothing, since the opening is the app's
+/// and its answer is logged; the sky call is answered the next frame, as a
+/// reply, and drives the opened world's own sun, the only light.
+#[test]
+fn a_sky_call_in_the_frame_the_app_opens_a_world_lands_on_that_world() {
+    let dir = workspace("app-open");
+    let (mut app, mut link) = sky_scene(&dir);
+    let world = world_of(
+        &dir,
+        "opened",
+        serde_json::json!([
+            {"id": 2, "name": "file_sun", "transform": {"position": [0.0, 30.0, 0.0]},
+             "light": {"light_type": "directional", "intensity": 9000.0,
+                       "direction": [0.3, -0.7, 0.2]}}
+        ]),
+    );
+    app.world_mut().resource_mut::<GenInitialWorld>().path = Some(world);
+    link.tx
+        .send(sky(serde_json::json!({"sun_intensity": 0.5})))
+        .unwrap();
+    app.update();
+    assert!(
+        link.rx.try_recv().is_err(),
+        "the opening is not answered, and the sky waits a frame"
+    );
+    app.update();
+    match link.rx.try_recv() {
+        Ok(GenResponse::SkySet { sun: Some(sun), .. }) => {
+            assert_eq!(sun.name, "file_sun");
+            assert!(!sun.added);
+            assert_eq!(sun.lux_after, 5_000.0);
+        }
+        other => panic!("{other:?}"),
+    }
+    app.update();
+    let lights = directional(&mut app);
+    assert_eq!(lights.len(), 1, "{lights:?}");
+    assert_eq!(lights[0].0.as_deref(), Some("file_sun"));
+    assert_eq!(lights[0].1, 5_000.0);
+    assert!(link.rx.try_recv().is_err(), "one answer, once");
+}
+
+/// A held sky call goes before the commands behind it, and the answers
+/// keep the order of the commands: an environment call, a sky call and
+/// another environment call in one frame are answered in that order and
+/// end as the three sent a frame each, in the last call's ambient.
+#[test]
+fn a_held_sky_call_goes_before_the_commands_behind_it() {
+    let cmds = || {
+        vec![
+            environment(500.0, [1.0, 0.0, 0.0, 1.0]),
+            sky(serde_json::json!({"ambient_intensity": 0.2})),
+            environment(700.0, [0.0, 0.0, 1.0, 1.0]),
+        ]
+    };
+    let (mut app, mut link) = lit_scene("held-order");
+    for cmd in cmds() {
+        link.tx.send(cmd).unwrap();
+    }
+    let mut answers = Vec::new();
+    for _ in 0..6 {
+        app.update();
+        while let Ok(resp) = link.rx.try_recv() {
+            answers.push(resp);
+        }
+    }
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [
+                GenResponse::EnvironmentSet,
+                GenResponse::SkySet { .. },
+                GenResponse::EnvironmentSet
+            ]
+        ),
+        "{answers:?}"
+    );
+    let one_frame = scene_now(&mut app);
+
+    let (mut app, mut link) = lit_scene("held-order-three");
+    for cmd in cmds() {
+        send_ok(&mut link, &mut app, cmd);
+        app.update();
+        app.update();
+    }
+    assert_eq!(one_frame, scene_now(&mut app), "one frame and three");
+    let (brightness, colour) = ambient(&app).unwrap();
+    assert_eq!(brightness, 700.0);
+    assert!(close3(colour, [0.0, 0.0, 1.0]), "{colour:?}");
 }
 
 /// The answer names the light the sky drove, its id and its brightness

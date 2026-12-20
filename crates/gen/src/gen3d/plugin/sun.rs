@@ -14,70 +14,49 @@ use crate::terrain::{AMBIENT_SCALE, SUN_LUX, SkyConfig, SkyParams, sun_lux, towa
 /// read from a sky asked for earlier.
 const AZIMUTH_OF_A_VERTICAL_SUN: f32 = 180.0;
 
+/// The scene's sun as it is drawn: its record, its light and its
+/// transform, all read from the scene, since a sky call is handled first in
+/// its frame, before any other command's deferred edits.
+struct Sun {
+    entity: Entity,
+    record: wt::WorldEntity,
+    light: DirectionalLight,
+    transform: Transform,
+}
+
 /// The scene's sun as Gen picks it until the format's sun blocks reach it:
 /// among the entities with a directional light, no parent, no shape and no
 /// mesh file, the one with the lowest id. A light on a shape or a mesh would
 /// turn its mesh with it, and a parented light's direction is in its
 /// parent's frame, so neither is driven.
-fn find_sun(
-    params: &GenCommandParams,
-    pending: &PendingEdits,
-) -> Option<(Entity, wt::WorldEntity)> {
-    let mut sun: Option<(Entity, wt::WorldEntity)> = None;
+fn find_sun(params: &GenCommandParams) -> Option<Sun> {
+    // Nothing earlier in the frame: the scene's components are the scene.
+    let none = PendingEdits::default();
+    let mut sun: Option<Sun> = None;
     for (name, entity) in params.registry.all_names() {
-        if !is_light_now(entity, params, pending) {
-            continue;
-        }
-        let Some(id) = params.registry.get_id(entity) else {
+        let Ok(light) = params.directional_lights.get(entity) else {
             continue;
         };
-        let we = snapshot_now(name, entity, id, params, pending);
-        let directional = we
-            .light
-            .as_ref()
-            .is_some_and(|l| l.light_type == wt::LightType::Directional);
-        if !directional || we.parent.is_some() || we.shape.is_some() || we.mesh_asset.is_some() {
+        let (Some(id), Ok(transform)) = (
+            params.registry.get_id(entity),
+            params.transforms.get(entity),
+        ) else {
+            continue;
+        };
+        let record = snapshot_now(name, entity, id, params, &none);
+        if record.parent.is_some() || record.shape.is_some() || record.mesh_asset.is_some() {
             continue;
         }
-        if sun.as_ref().is_none_or(|(_, s)| we.id.0 < s.id.0) {
-            sun = Some((entity, we));
+        if sun.as_ref().is_none_or(|s| record.id.0 < s.record.id.0) {
+            sun = Some(Sun {
+                entity,
+                record,
+                light: *light,
+                transform: *transform,
+            });
         }
     }
     sun
-}
-
-/// Whether the scene's components still hold `entity` as the frame has it:
-/// neither spawned nor edited by a command earlier this frame, whose
-/// changes are still deferred.
-fn settled(entity: Entity, pending: &PendingEdits) -> bool {
-    !pending.spawns.contains_key(&entity) && !pending.records.contains_key(&entity)
-}
-
-/// The transform `entity` is drawn with: what an edit this frame set, else
-/// its component, else (a light spawned this frame) what its spawn will
-/// give it, which aims a light along its direction or the spawn's default.
-fn drawn_transform(
-    entity: Entity,
-    we: &wt::WorldEntity,
-    params: &GenCommandParams,
-    pending: &PendingEdits,
-) -> Transform {
-    if let Some(t) = pending.transforms.get(&entity) {
-        return *t;
-    }
-    if settled(entity, pending)
-        && let Ok(t) = params.transforms.get(entity)
-    {
-        return *t;
-    }
-    let at = localgpt_world_bevy::transform(&we.transform);
-    let beam = we
-        .light
-        .as_ref()
-        .and_then(|l| l.direction)
-        .unwrap_or(DEFAULT_LIGHT_BEAM);
-    Transform::from_translation(at.translation)
-        .looking_at(at.translation + Vec3::from_array(beam), Vec3::Y)
 }
 
 /// The sun's altitude and azimuth in degrees, read from the way its light
@@ -141,19 +120,23 @@ struct Edit {
 /// the azimuth leaves the brightness alone. A transform no angle was given
 /// for, and the position, colour and shadows, stay the light's own.
 ///
-/// What it changes is written as commands and into `pending`, so that a
-/// later command this frame reads the sun as the sky left it.
+/// What it changes is written as commands only: the command loop ends the
+/// frame after a sky call, so no later command reads the frame before they
+/// apply.
 fn drive(
-    entity: Entity,
-    before: wt::WorldEntity,
+    sun: Sun,
     p: &SkyParams,
     params: &mut GenCommandParams,
     commands: &mut Commands,
-    pending: &mut PendingEdits,
     edit: &mut Edit,
 ) -> SunEdit {
+    let Sun {
+        entity,
+        record: before,
+        mut light,
+        transform: drawn,
+    } = sun;
     let preset = p.preset_values();
-    let drawn = drawn_transform(entity, &before, params, pending);
     let read = angles_of(*drawn.forward());
     let altitude = p
         .sun_altitude
@@ -167,15 +150,7 @@ fn drive(
         .unwrap_or(AZIMUTH_OF_A_VERTICAL_SUN);
     let turned = preset.is_some() || p.sun_altitude.is_some() || p.sun_azimuth.is_some();
 
-    // The light as drawn: its component, unless a command this frame
-    // spawned or edited it, when its record is what the frame has.
-    let component = settled(entity, pending)
-        .then(|| params.directional_lights.get(entity).ok().cloned())
-        .flatten();
-    let record_light = before.light.clone().unwrap_or_default();
-    let lux_before = component
-        .as_ref()
-        .map_or(record_light.intensity, |l| l.illuminance);
+    let lux_before = light.illuminance;
     let mut lux = match (p.sun_intensity, preset.as_ref()) {
         (Some(intensity), _) => intensity * SUN_LUX,
         (None, Some(v)) => v.sun_intensity * SUN_LUX,
@@ -189,23 +164,12 @@ fn drive(
     if let Some(light) = after.light.as_mut() {
         light.intensity = lux;
     }
-    let mut light = component.unwrap_or_else(|| DirectionalLight {
-        shadow_maps_enabled: record_light.shadows,
-        color: Color::srgba(
-            record_light.color[0],
-            record_light.color[1],
-            record_light.color[2],
-            record_light.color[3],
-        ),
-        ..default()
-    });
     light.illuminance = lux;
     let mut entity_commands = commands.entity(entity);
     entity_commands.insert(light);
     if turned {
         let transform = aimed(drawn, altitude, azimuth);
         entity_commands.insert(transform);
-        pending.transforms.insert(entity, transform);
         let visible = after.transform.visible;
         after.transform = world_transform(&transform);
         after.transform.visible = visible;
@@ -216,21 +180,12 @@ fn drive(
     // What was authored takes what the sky changed, so a save, which
     // writes the record where the scene agrees with it, writes it too, even
     // where the record gave no direction.
-    let record = pending
-        .records
-        .get(&entity)
-        .cloned()
-        .or_else(|| params.authored.get(entity).ok().cloned());
-    if let Some(mut record) = record {
+    if let Ok(mut record) = params.authored.get(entity).cloned() {
         if turned {
             record.entity.transform = after.transform.clone();
         }
         record.entity.light = after.light.clone();
-        pending.records.insert(entity, record.clone());
         commands.entity(entity).insert(record);
-    }
-    if let Some(spawned) = pending.spawns.get_mut(&entity) {
-        *spawned = after.clone();
     }
     params.dirty_tracker.mark_dirty(after.id);
     let sun = SunEdit {
@@ -254,7 +209,6 @@ fn add(
     p: &SkyParams,
     params: &mut GenCommandParams,
     commands: &mut Commands,
-    pending: &mut PendingEdits,
     edit: &mut Edit,
 ) -> SunEdit {
     let sky = p
@@ -284,7 +238,8 @@ fn add(
         &params.asset_server,
         &mut params.pending_gltf,
         &mut params.audio_engine,
-        Some(pending),
+        // The frame ends after a sky call: no later command reads it.
+        None,
     );
     params.dirty_tracker.mark_dirty(id);
     let sun = SunEdit {
@@ -352,7 +307,6 @@ pub(super) fn set_sky(
     p: SkyParams,
     params: &mut GenCommandParams,
     commands: &mut Commands,
-    pending: &mut PendingEdits,
 ) -> GenResponse {
     let (names_sun, names_ambient, names_fog) = (p.names_sun(), p.names_ambient(), p.names_fog());
     if !(names_sun || names_ambient || names_fog) {
@@ -363,9 +317,9 @@ pub(super) fn set_sky(
         };
     }
     let mut edit = Edit::default();
-    let sun = names_sun.then(|| match find_sun(params, pending) {
-        Some((entity, before)) => drive(entity, before, &p, params, commands, pending, &mut edit),
-        None => add(&p, params, commands, pending, &mut edit),
+    let sun = names_sun.then(|| match find_sun(params) {
+        Some(sun) => drive(sun, &p, params, commands, &mut edit),
+        None => add(&p, params, commands, &mut edit),
     });
     let ambient = names_ambient.then(|| set_ambient(&p, params, commands, &mut edit));
     let fog = names_fog.then(|| {
