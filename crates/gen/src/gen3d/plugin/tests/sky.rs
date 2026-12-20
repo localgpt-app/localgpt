@@ -255,3 +255,50 @@ fn opening_a_world_or_clearing_the_scene_takes_the_sky_fog_off() {
     app.update();
     assert_eq!(fogged_cameras(&mut app), 0, "a cleared scene");
 }
+
+/// Replacing a light under its name keeps its id, so an id read before
+/// still names it; undo brings the old light back under the same id.
+#[test]
+fn set_light_keeps_the_id_of_the_light_it_replaces() {
+    let dir = workspace("keepid");
+    let (mut app, mut link) = new_scene(&dir);
+    let id_of = |app: &App, name: &str| {
+        let registry = app.world().resource::<NameRegistry>();
+        registry.get_id(registry.get_entity(name).unwrap()).unwrap()
+    };
+    assert_eq!(id_of(&app, "main_light"), wt::EntityId(3));
+    send_ok(
+        &mut link,
+        &mut app,
+        light(serde_json::json!({"name": "fill", "intensity": 2000.0})),
+    );
+    send_ok(
+        &mut link,
+        &mut app,
+        light(serde_json::json!({"name": "main_light", "intensity": 5000.0})),
+    );
+    app.update();
+    assert_eq!(
+        id_of(&app, "main_light"),
+        wt::EntityId(3),
+        "the replaced light's id"
+    );
+    assert_eq!(id_of(&app, "fill"), wt::EntityId(4));
+    let lux = |app: &mut App| {
+        directional(app)
+            .into_iter()
+            .find(|(n, ..)| n.as_deref() == Some("main_light"))
+            .unwrap()
+            .1
+    };
+    assert_eq!(lux(&mut app), 5000.0);
+
+    send_ok(&mut link, &mut app, GenCommand::Undo);
+    app.update();
+    assert_eq!(id_of(&app, "main_light"), wt::EntityId(3));
+    assert_eq!(lux(&mut app), 10_000.0, "the old light is back");
+    send_ok(&mut link, &mut app, GenCommand::Redo);
+    app.update();
+    assert_eq!(id_of(&app, "main_light"), wt::EntityId(3));
+    assert_eq!(lux(&mut app), 5000.0);
+}

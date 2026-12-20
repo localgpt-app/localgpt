@@ -1755,9 +1755,9 @@ fn process_gen_commands(
                     let new_we = snapshot_now(name, new_ent, new_id, &params, &pending);
                     params.dirty_tracker.mark_dirty(new_id);
                     if let Some(old_we) = old_light_snapshot {
-                        // Replacing existing light, which had its own id: undo
-                        // takes the new one away and restores the old, redo
-                        // the other way round.
+                        // Replacing an existing light, under its id or a new
+                        // one: undo takes the new one away and restores the
+                        // old, redo the other way round.
                         let old_id = old_we.id;
                         params.undo_stack.record(
                             wt::EditOp::Batch {
@@ -8546,13 +8546,22 @@ fn handle_set_light(
 ) -> GenResponse {
     let color = Color::srgba(cmd.color[0], cmd.color[1], cmd.color[2], cmd.color[3]);
 
-    // If light already exists, update it
+    // A light replaced under its name keeps its id, so whatever names it by
+    // id (the sky's choice of sun among the scene's lights) still means it.
+    // An id another entity has since been given (a world's own, over a light
+    // kept through its load) stays with that entity, and the light takes a
+    // new one.
+    let kept_id = registry.get_entity(&cmd.name).and_then(|entity| {
+        registry
+            .get_id(entity)
+            .filter(|id| registry.get_entity_by_id(id) == Some(entity))
+    });
     if let Some(entity) = registry.get_entity(&cmd.name) {
         commands.entity(entity).despawn();
         registry.remove_by_name(&cmd.name);
     }
 
-    let wid = next_id.alloc();
+    let wid = kept_id.unwrap_or_else(|| next_id.alloc());
     let (entity, transform) = match cmd.light_type {
         LightType::Directional => {
             let dir = cmd.direction.unwrap_or([0.0, -1.0, -0.5]);
