@@ -684,15 +684,33 @@ impl Tool for GenSetSkyTool {
             fog_end: args["fog_end"].as_f64().map(|v| v as f32),
         };
 
-        let preset_name = format!("{:?}", params.preset);
         let cmd = GenCommand::SetSky(params);
         let response = self.bridge.send(cmd).await?;
         match response {
-            GenResponse::EnvironmentSet => Ok(format!("Sky set to '{}' preset", preset_name)),
+            GenResponse::SkySet { sun, ambient, fog } => Ok(sky_answer(sun.as_ref(), ambient, fog)),
             GenResponse::Error { message } => Err(anyhow::anyhow!("{}", message)),
             _ => Ok("Sky configured successfully".to_string()),
         }
     }
+}
+
+/// What the sky tool tells its caller: the light it drove, by name and id,
+/// with its brightness before and after; the ambient light; and whether
+/// fog is drawn, which is Gen's own and not saved with the world.
+fn sky_answer(sun: Option<&SunEdit>, ambient: f32, fog: bool) -> String {
+    let sun = match sun {
+        Some(sun) => format!(
+            "Drove the scene's sun '{}' (id {}): {} → {} lux.",
+            sun.name, sun.id, sun.lux_before, sun.lux_after
+        ),
+        None => "The scene has no sun to drive (a directional light with no parent, shape or mesh file): only the ambient light and the fog changed.".to_string(),
+    };
+    let fog = if fog {
+        "Fog is drawn on the cameras, but it is not saved with the world."
+    } else {
+        "No fog."
+    };
+    format!("Sky set. {sun} Ambient light {ambient}. {fog}")
 }
 
 // ---------------------------------------------------------------------------
@@ -921,6 +939,29 @@ mod tests {
             GenCommand::SetSky(p) => terrain::SkyConfig::from_params(p),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The answer names the light the sky drove and its brightness before
+    /// and after, says when the scene had none, and says the fog is not
+    /// saved.
+    #[test]
+    fn the_sky_answer_names_the_sun_and_what_is_not_saved() {
+        let drove = SunEdit {
+            name: "main_light".into(),
+            id: 3,
+            lux_before: 10_000.0,
+            lux_after: 0.0,
+        };
+        let text = sky_answer(Some(&drove), 50.0, false);
+        assert!(
+            text.contains("'main_light' (id 3): 10000 → 0 lux"),
+            "{text}"
+        );
+        assert!(text.contains("Ambient light 50"), "{text}");
+        assert!(text.contains("No fog."), "{text}");
+        let text = sky_answer(None, 400.0, true);
+        assert!(text.contains("no sun to drive"), "{text}");
+        assert!(text.contains("not saved"), "{text}");
     }
 
     fn fog(c: &terrain::SkyConfig) -> (bool, [f32; 3], f32, f32) {

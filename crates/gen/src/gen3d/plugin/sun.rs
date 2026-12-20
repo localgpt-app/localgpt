@@ -59,7 +59,7 @@ fn driven(before: &wt::WorldEntity, sky: &SkyConfig) -> (wt::WorldEntity, Transf
 }
 
 /// `gen_set_sky`: drive the scene's sun, set the ambient, and put the fog
-/// on the cameras.
+/// on the cameras; the answer names the sun it drove.
 pub(super) fn set_sky(
     p: SkyParams,
     params: &mut GenCommandParams,
@@ -67,8 +67,15 @@ pub(super) fn set_sky(
     pending: &mut PendingEdits,
 ) -> GenResponse {
     let sky = SkyConfig::from_params(&p);
+    let mut sun = None;
     if let Some((entity, before)) = find_sun(params, pending) {
         let (after, transform) = driven(&before, &sky);
+        sun = Some(SunEdit {
+            name: after.name.as_str().to_string(),
+            id: after.id.0,
+            lux_before: before.light.as_ref().map_or(0.0, |l| l.intensity),
+            lux_after: after.light.as_ref().map_or(0.0, |l| l.intensity),
+        });
         let light = after.light.clone().unwrap_or_default();
         commands.entity(entity).insert((
             DirectionalLight {
@@ -91,11 +98,13 @@ pub(super) fn set_sky(
     }
 
     let [r, g, b] = sky.ambient_color;
+    let ambient = sky.ambient_intensity * crate::terrain::AMBIENT_SCALE;
     commands.insert_resource(GlobalAmbientLight {
         color: Color::srgb(r, g, b),
-        brightness: sky.ambient_intensity * crate::terrain::AMBIENT_SCALE,
+        brightness: ambient,
         affects_lightmapped_meshes: true,
     });
+    let fog = sky.fog_enabled;
     commands.insert_resource(sky);
-    GenResponse::EnvironmentSet
+    GenResponse::SkySet { sun, ambient, fog }
 }

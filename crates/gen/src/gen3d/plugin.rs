@@ -5738,7 +5738,7 @@ fn process_gen_commands(
                     params.dirty_tracker.mark_dirty(id);
                 }
             }
-            GenResponse::EnvironmentSet | GenResponse::CameraSet => {
+            GenResponse::EnvironmentSet | GenResponse::CameraSet | GenResponse::SkySet { .. } => {
                 params.dirty_tracker.world_meta_dirty = true;
             }
             GenResponse::WorldSaved { .. } => {

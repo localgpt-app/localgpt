@@ -1107,6 +1107,16 @@ pub struct TourDef {
 // Responses (Bevy → agent)
 // ---------------------------------------------------------------------------
 
+/// The light a sky call drove, by name and id, with its brightness in lux
+/// before the call and after it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SunEdit {
+    pub name: String,
+    pub id: u64,
+    pub lux_before: f32,
+    pub lux_after: f32,
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum GenResponse {
@@ -1165,6 +1175,14 @@ pub enum GenResponse {
         name: String,
     },
     EnvironmentSet,
+    /// The sky tool's edit: the scene's sun it drove (none when the scene
+    /// had none it could drive), the ambient brightness it set, and whether
+    /// it draws fog, which is not saved.
+    SkySet {
+        sun: Option<SunEdit>,
+        ambient: f32,
+        fog: bool,
+    },
     Exported {
         path: String,
     },

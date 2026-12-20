@@ -541,3 +541,29 @@ fn a_world_and_a_sky_in_one_frame_leave_one_sun() {
     assert_eq!(lights[0].1, 0.0);
     beam_is(lights[0].2, [0.0, 0.1736, 0.9848], "night");
 }
+
+/// The answer names the light the sky drove, its id and its brightness
+/// before and after, and the ambient it set.
+#[test]
+fn the_sky_answer_names_the_sun_it_drove() {
+    let dir = workspace("answer");
+    let (mut app, mut link) = sky_scene(&dir);
+    match send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "night"})),
+    ) {
+        GenResponse::SkySet {
+            sun: Some(sun),
+            ambient,
+            fog,
+        } => {
+            assert_eq!(sun.name, "main_light");
+            assert_eq!(sun.id, 3);
+            assert_eq!((sun.lux_before, sun.lux_after), (10_000.0, 0.0));
+            assert_eq!(ambient, 50.0);
+            assert!(!fog);
+        }
+        other => panic!("{other:?}"),
+    }
+}
