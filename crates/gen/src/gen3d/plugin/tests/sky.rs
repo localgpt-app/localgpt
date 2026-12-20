@@ -1980,3 +1980,80 @@ fn an_added_sun_takes_days_values_for_what_the_call_does_not_give() {
         "altitude 30 at day's azimuth, south",
     );
 }
+
+/// A sky the handler cannot draw is refused there too, whoever sends it:
+/// nothing changes and no undo entry is made.
+#[test]
+fn a_sky_that_cannot_be_drawn_changes_nothing() {
+    let (mut app, mut link) = lit_scene("refused");
+    let lights = lights_as_bits(&mut app);
+    let (undos, held) = (undo_count(&app), ambient_as_held(&app));
+    for call in [
+        serde_json::json!({"preset": "sunset", "sun_intensity": -1.0}),
+        serde_json::json!({"sun_altitude": 120.0}),
+        serde_json::json!({"preset": "day", "ambient_color": "teal"}),
+    ] {
+        let resp = link.send(&mut app, sky(call.clone()));
+        assert!(
+            matches!(resp, GenResponse::Error { .. }),
+            "{call}: {resp:?}"
+        );
+        app.update();
+        assert_eq!(lights_as_bits(&mut app), lights, "{call}");
+        assert_eq!(undo_count(&app), undos, "{call}");
+        assert_eq!(ambient_as_held(&app), held, "{call}");
+        assert_eq!(fogged_cameras(&mut app), 0, "{call}");
+    }
+}
+
+/// A brightness of −0, which is not below 0 and so is taken, is kept as
+/// plain 0, for the sun and for the ambient light alike.
+#[test]
+fn a_brightness_of_minus_zero_is_plain_zero() {
+    let (mut app, mut link) = lit_scene("minus-zero");
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_intensity": -0.0, "ambient_intensity": -0.0})),
+    );
+    app.update();
+    assert_eq!(
+        the(&mut app, "main_light").0.to_bits(),
+        0.0f32.to_bits(),
+        "the sun"
+    );
+    assert_eq!(ambient_as_held(&app).0, 0.0f32.to_bits(), "the ambient");
+}
+
+/// A sun added at a brightness of −0 is added at plain 0, in the scene
+/// and in its record.
+#[test]
+fn an_added_sun_at_minus_zero_is_plain_zero() {
+    let (mut app, mut link) = sky_scene(&workspace("add-minus-zero"));
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::DeleteEntity {
+            name: "main_light".into(),
+        },
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_intensity": -0.0})),
+    );
+    app.update();
+    assert_eq!(
+        the(&mut app, "sun").0.to_bits(),
+        0.0f32.to_bits(),
+        "the scene"
+    );
+    let e = entity_named(&app, "sun");
+    let record = app
+        .world()
+        .get::<crate::gen3d::extras::Authored>(e)
+        .unwrap();
+    let lux = record.entity.light.as_ref().unwrap().intensity;
+    assert_eq!(lux.to_bits(), 0.0f32.to_bits(), "the record");
+}

@@ -687,6 +687,12 @@ impl Tool for GenSetSkyTool {
             fog_start: args["fog_start"].as_f64().map(|v| v as f32),
             fog_end: args["fog_end"].as_f64().map(|v| v as f32),
         };
+        // A number the sun or the ambient cannot hold is refused with why,
+        // and nothing is sent.
+        if let Some(why) = params.refusal() {
+            anyhow::bail!("{why}");
+        }
+
         let cmd = GenCommand::SetSky(params);
         let response = self.bridge.send(cmd).await?;
         match response {
@@ -1101,6 +1107,47 @@ mod tests {
             "{err}"
         );
         assert!(sent.lock().unwrap().is_empty());
+    }
+
+    /// Numbers the sun or the ambient cannot hold, and colours that do not
+    /// parse, are refused with why, and nothing is sent.
+    #[tokio::test]
+    async fn the_sky_tool_refuses_what_it_cannot_draw() {
+        for (args, why) in [
+            (r#"{"sun_altitude": 91}"#, "from -90 to 90"),
+            (r#"{"sun_altitude": -90.5}"#, "from -90 to 90"),
+            (r#"{"sun_altitude": 1e308}"#, "from -90 to 90"),
+            (r#"{"sun_intensity": -1}"#, "cannot be negative"),
+            (r#"{"sun_intensity": 1e35}"#, "too large"),
+            (r#"{"ambient_intensity": -0.5}"#, "cannot be negative"),
+            (r#"{"ambient_intensity": 1e38}"#, "too large"),
+            (r#"{"sun_azimuth": 1e308}"#, "finite"),
+            (
+                r#"{"fog_start": 1e308}"#,
+                "fog_start must be a finite number",
+            ),
+            (r#"{"fog_end": 1e308}"#, "fog_end must be a finite number"),
+            (r#"{"ambient_color": "a\u00e9\u00e9a"}"#, "is not a colour"),
+            (r#"{"fog_color": "+f+f+f"}"#, "is not a colour"),
+            (r#"{"ambient_color": "teal"}"#, "is not a colour"),
+            (r##"{"fog_color": "#12345"}"##, "is not a colour"),
+        ] {
+            let (bridge, sent) = stand_in();
+            let err = GenSetSkyTool::new(bridge)
+                .execute(args)
+                .await
+                .expect_err(args);
+            assert!(err.to_string().contains(why), "{args}: {err}");
+            assert!(sent.lock().unwrap().is_empty(), "{args}: sent");
+        }
+        for args in [
+            r#"{"sun_altitude": 90, "sun_intensity": 0, "ambient_intensity": 0}"#,
+            r#"{"sun_altitude": -90, "sun_azimuth": 720}"#,
+        ] {
+            let (bridge, sent) = stand_in();
+            GenSetSkyTool::new(bridge).execute(args).await.unwrap();
+            assert_eq!(sent.lock().unwrap().len(), 1, "{args}");
+        }
     }
 
     fn fog(f: &terrain::SkyFog) -> (bool, [f32; 3], f32, f32) {

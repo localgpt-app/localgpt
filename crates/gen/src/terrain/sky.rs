@@ -94,6 +94,44 @@ impl SkyParams {
             || self.fog_start.is_some()
             || self.fog_end.is_some()
     }
+
+    /// Why the call cannot be drawn, if it cannot: an altitude outside −90
+    /// to 90, a negative brightness, a number that is not finite (or whose
+    /// lux or ambient brightness is not), or a colour that does not parse.
+    /// The sun and the ambient are saved and synced, so nothing they cannot
+    /// hold is let through; the fog distances, Gen's own, need only be
+    /// finite.
+    pub fn refusal(&self) -> Option<String> {
+        let finite = |name: &str, v: Option<f32>| match v {
+            Some(v) if !v.is_finite() => Some(format!("{name} must be a finite number")),
+            _ => None,
+        };
+        let brightness = |name: &str, v: Option<f32>, scale: f32| match v {
+            Some(v) if !(v * scale).is_finite() => Some(format!("{name} is too large to draw")),
+            Some(v) if v < 0.0 => Some(format!("{name} cannot be negative (got {v})")),
+            _ => None,
+        };
+        let colour = |name: &str, v: &Option<String>| match v {
+            Some(hex) if parse_hex_color_to_rgb(hex).is_none() => Some(format!(
+                "{name} '{hex}' is not a colour: give it as hex, like #ffcc88"
+            )),
+            _ => None,
+        };
+        if let Some(a) = self.sun_altitude
+            && !(-90.0..=90.0).contains(&a)
+        {
+            return Some(format!(
+                "sun_altitude must be from -90 to 90 degrees (got {a})"
+            ));
+        }
+        finite("sun_azimuth", self.sun_azimuth)
+            .or_else(|| brightness("sun_intensity", self.sun_intensity, SUN_LUX))
+            .or_else(|| brightness("ambient_intensity", self.ambient_intensity, AMBIENT_SCALE))
+            .or_else(|| colour("ambient_color", &self.ambient_color))
+            .or_else(|| colour("fog_color", &self.fog_color))
+            .or_else(|| finite("fog_start", self.fog_start))
+            .or_else(|| finite("fog_end", self.fog_end))
+    }
 }
 
 /// The sky's fog as the sky tool last asked for it: the only part of the
@@ -302,17 +340,19 @@ pub fn toward_sun(altitude: f32, azimuth: f32) -> Vec3 {
     .normalize_or_zero()
 }
 
-/// Parse hex color string to RGB values.
+/// Parse a hex colour, `rrggbb` with an optional `#` before it, to RGB
+/// values: exactly six ASCII hex digits, nothing else (no sign, no other
+/// character, which would not be a digit's single byte).
 pub fn parse_hex_color_to_rgb(hex: &str) -> Option<[f32; 3]> {
-    let hex = hex.trim_start_matches('#');
-    if hex.len() == 6 {
-        let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f32 / 255.0;
-        let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f32 / 255.0;
-        let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f32 / 255.0;
-        Some([r, g, b])
-    } else {
-        None
+    let digits = hex.strip_prefix('#').unwrap_or(hex).as_bytes();
+    if digits.len() != 6 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
     }
+    let channel = |i: usize| {
+        let pair = std::str::from_utf8(&digits[i..i + 2]).ok()?;
+        Some(u8::from_str_radix(pair, 16).ok()? as f32 / 255.0)
+    };
+    Some([channel(0)?, channel(2)?, channel(4)?])
 }
 
 /// Parse hex color string to Bevy Color.
@@ -441,6 +481,33 @@ mod tests {
         });
         assert_eq!(config.sun_altitude, 45.0);
         assert!(config.fog.enabled);
+    }
+
+    /// A colour is six ASCII hex digits, with a `#` before them or not; a
+    /// string of six bytes that is not (a multi-byte character, a sign) is
+    /// no colour, and does not panic.
+    #[test]
+    fn a_colour_is_six_hex_digits() {
+        let near = |got: Option<[f32; 3]>, want: [f32; 3]| {
+            got.is_some_and(|g| g.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6))
+        };
+        assert!(near(parse_hex_color_to_rgb("#336699"), [0.2, 0.4, 0.6]));
+        assert!(near(
+            parse_hex_color_to_rgb("ff8000"),
+            [1.0, 128.0 / 255.0, 0.0]
+        ));
+        for not in [
+            "a\u{e9}\u{e9}a",
+            "+f+f+f",
+            "",
+            "#",
+            "33669",
+            "3366990",
+            "#33669g",
+            "##336699",
+        ] {
+            assert_eq!(parse_hex_color_to_rgb(not), None, "{not:?}");
+        }
     }
 
     /// `custom` is no preset: it has no values, and names nothing.

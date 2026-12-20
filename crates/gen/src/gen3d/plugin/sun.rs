@@ -14,6 +14,13 @@ use crate::terrain::{AMBIENT_SCALE, SUN_LUX, SkyConfig, SkyParams, sun_lux, towa
 /// read from a sky asked for earlier.
 const AZIMUTH_OF_A_VERTICAL_SUN: f32 = 180.0;
 
+/// A brightness as the scene keeps it: −0, which the refusal lets through
+/// as no less than 0, becomes plain 0, so neither a save nor an answer
+/// writes "-0".
+fn plain(brightness: f32) -> f32 {
+    if brightness == 0.0 { 0.0 } else { brightness }
+}
+
 /// The scene's sun as it is drawn: its record, its light and its
 /// transform, all read from the scene, since a sky call is handled first in
 /// its frame, before any other command's deferred edits.
@@ -159,6 +166,7 @@ fn drive(
     if preset.is_some() || p.sun_altitude.is_some() || p.sun_intensity.is_some() {
         lux = sun_lux(altitude, lux);
     }
+    let lux = plain(lux);
 
     let mut after = before.clone();
     if let Some(light) = after.light.as_mut() {
@@ -215,6 +223,7 @@ fn add(
         .preset_values()
         .unwrap_or_else(SkyConfig::day)
         .with_overrides(p);
+    let lux = plain(sky.sun_illuminance());
     let id = params.next_entity_id.alloc();
     let mut added = new_sun(params, id);
     let transform = aimed(
@@ -225,7 +234,7 @@ fn add(
     added.transform = world_transform(&transform);
     if let Some(light) = added.light.as_mut() {
         light.direction = Some(transform.forward().as_vec3().to_array());
-        light.intensity = sky.sun_illuminance();
+        light.intensity = lux;
     }
     apply_edit_op(
         &wt::EditOp::spawn(added.clone()),
@@ -247,7 +256,7 @@ fn add(
         id: id.0,
         added: true,
         lux_before: 0.0,
-        lux_after: sky.sun_illuminance(),
+        lux_after: lux,
         above_horizon: sky.sun_altitude.to_radians().sin() > 0.0,
     };
     edit.forward.push(wt::EditOp::spawn(added));
@@ -279,7 +288,7 @@ fn set_ambient(
         after.color = Color::srgb(r, g, b);
     }
     if let Some(intensity) = p.ambient_intensity {
-        after.brightness = intensity * AMBIENT_SCALE;
+        after.brightness = plain(intensity * AMBIENT_SCALE);
     }
     let env = |ambient: &GlobalAmbientLight| {
         let c = ambient.color.to_srgba();
@@ -308,6 +317,9 @@ pub(super) fn set_sky(
     params: &mut GenCommandParams,
     commands: &mut Commands,
 ) -> GenResponse {
+    if let Some(why) = p.refusal() {
+        return GenResponse::Error { message: why };
+    }
     let (names_sun, names_ambient, names_fog) = (p.names_sun(), p.names_ambient(), p.names_fog());
     if !(names_sun || names_ambient || names_fog) {
         return GenResponse::SkySet {
