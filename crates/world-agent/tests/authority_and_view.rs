@@ -814,3 +814,52 @@ fn deleting_a_behaviors_target_is_taken_and_warned_about_on_the_receipt() {
     assert_eq!(names(live.head()), ["flower"]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Name a ref in `package.json` the way another process would: read the
+/// file, add the ref, write it back, while the authority has it open.
+fn name_ref_on_disk(dir: &std::path::Path, name: &str, id: &str) {
+    let path = dir.join("package.json");
+    let mut package: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    package["refs"][name] = json!(id);
+    std::fs::write(&path, serde_json::to_vec_pretty(&package).unwrap()).unwrap();
+}
+
+/// `package.json`'s refs, as written.
+fn refs_on_disk(dir: &std::path::Path) -> serde_json::Value {
+    let package: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("package.json")).unwrap()).unwrap();
+    package["refs"].clone()
+}
+
+#[test]
+fn a_ref_named_in_the_package_after_it_was_opened_survives_the_next_commits() {
+    for git in [false, true] {
+        let dir = temp(if git { "late-ref-git" } else { "late-ref" });
+        if git {
+            headless::run(&dir, Command::Init { git: true }).expect("init git");
+        }
+        let mut live = LiveWorld::open(&dir).expect("open");
+        let first = live.submit(&spawn("lighthouse"), "test", None).unwrap();
+        let e1 = first.entry.id.unwrap();
+
+        // Another process names e1 while this one holds the package.
+        name_ref_on_disk(&dir, "before the jetty", &e1);
+
+        live.submit(&spawn("jetty"), "test", None).unwrap();
+        assert_eq!(
+            refs_on_disk(&dir)["before the jetty"],
+            json!(e1),
+            "a commit to main dropped a ref it did not read (git: {git})"
+        );
+        live.submit_at(Some(&e1), &spawn("buoy"), "test", None)
+            .unwrap();
+        live.undo("test").unwrap();
+        let refs = refs_on_disk(&dir);
+        assert_eq!(refs["before the jetty"], json!(e1), "{refs} (git: {git})");
+        // Main stays the authority's: named by the branch commit, moved by
+        // the undo.
+        assert_eq!(refs["main"].as_str(), live.main_tip().as_deref());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

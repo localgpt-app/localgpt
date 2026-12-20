@@ -1116,6 +1116,27 @@ impl LiveWorld {
         Ok(entry)
     }
 
+    /// Take the refs `package.json` holds now, before writing it again.
+    ///
+    /// This process read the file when it opened the package and writes its
+    /// own copy back at every commit, while another process may have named a
+    /// ref in it since (a bookmark made from another tool, a hand edit). The
+    /// refs on disk win, except `main`, which is the head's and so this
+    /// authority's. Nothing locks the file, so this narrows the window
+    /// between a read and a write; it does not close it. A file that does
+    /// not read keeps the refs in memory.
+    fn take_refs_on_disk(&mut self) {
+        let Ok(on_disk) = read_json::<SessionMeta>(&self.dir, PACKAGE) else {
+            return;
+        };
+        let main = self.meta.refs.get("main").cloned();
+        self.meta.refs = on_disk.refs;
+        self.meta.refs.remove("main");
+        if let Some(main) = main {
+            self.meta.refs.insert("main".into(), main);
+        }
+    }
+
     /// Give an entry its content-hash id (the format's `compute_entry_id`:
     /// canonical JSON of every field but `id`, `message` included).
     fn stamp(&self, entry: &mut OpLogEntry) -> Result<(), LiveError> {
@@ -1134,6 +1155,7 @@ impl LiveWorld {
     }
 
     fn write_head(&mut self) -> Result<(), LiveError> {
+        self.take_refs_on_disk();
         let text = to_pretty(&self.head_manifest)?;
         self.meta.world_sha256 = Some(sha256_hex(text.as_bytes()));
         self.meta.log_sha256 = std::fs::read(self.dir.join(LOG))
