@@ -160,3 +160,51 @@ fn a_new_scene_carries_its_own_day_ambient() {
     let env = read_world(&saved).environment.expect("an environment");
     assert_eq!(env.ambient_intensity, Some(300.0));
 }
+
+/// A world whose file gives no ambient opens in Bevy's default, as the web
+/// viewer and the Document viewer draw it, not in the last scene's; one
+/// that gives the colour alone opens in its colour at the default
+/// brightness.
+#[test]
+fn a_world_with_no_ambient_opens_in_the_default_one() {
+    let dir = workspace("noambient");
+    // No light plugin and no default scene: no ambient to save.
+    let (mut app, mut link) = command_app(&dir);
+    send_ok(&mut link, &mut app, cube("crate"));
+    let bare = save(&mut link, &mut app, "bare");
+    assert!(read_world(&bare).environment.is_none());
+
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::SetEnvironment(EnvironmentCmd {
+            background_color: None,
+            ambient_light: Some(50.0),
+            ambient_color: Some([0.1, 0.1, 0.2, 1.0]),
+        }),
+    );
+    app.update();
+    assert_eq!(ambient(&app).unwrap().0, 50.0);
+    load(&mut link, &mut app, &bare);
+    let (brightness, colour) = ambient(&app).unwrap();
+    assert_eq!(brightness, 80.0, "Bevy's default, not the last scene's");
+    assert!(close3(colour, [1.0, 1.0, 1.0]), "{colour:?}");
+
+    // A file that gives the colour and no brightness: its colour, at 80.
+    let mut tinted = read_world(&bare);
+    tinted.environment = Some(wt::EnvironmentDef {
+        ambient_color: Some([0.2, 0.4, 0.8, 1.0]),
+        ..Default::default()
+    });
+    let folder = dir.join("tinted");
+    std::fs::create_dir_all(&folder).unwrap();
+    let text = ron::ser::to_string_pretty(&tinted, ron::ser::PrettyConfig::default()).unwrap();
+    std::fs::write(folder.join("world.ron"), text).unwrap();
+    load(&mut link, &mut app, &folder.to_string_lossy());
+    let (brightness, colour) = ambient(&app).unwrap();
+    assert_eq!(brightness, 80.0);
+    assert!(
+        close3(colour, [0.2, 0.4, 0.8]),
+        "the file's colour: {colour:?}"
+    );
+}

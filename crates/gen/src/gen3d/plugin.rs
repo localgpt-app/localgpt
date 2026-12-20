@@ -2406,6 +2406,19 @@ fn process_gen_commands(
                         }
 
                         // Environment and camera don't depend on scene entities.
+                        // A cleared scene takes the world's ambient, each of
+                        // its colour and brightness the file does not give
+                        // being Bevy's default (white, 80), as the web
+                        // viewer and the Document viewer draw it: never what
+                        // the last scene left.
+                        let env = world_load.environment.as_ref();
+                        if clear && env.is_none_or(|env| env.ambient_light.is_none()) {
+                            let mut ambient = GlobalAmbientLight::default();
+                            if let Some([r, g, b, a]) = env.and_then(|env| env.ambient_color) {
+                                ambient.color = Color::srgba(r, g, b, a);
+                            }
+                            commands.insert_resource(ambient);
+                        }
                         if let Some(env) = world_load.environment {
                             handle_set_environment(env, &mut commands);
                         }
