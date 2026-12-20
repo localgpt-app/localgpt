@@ -208,3 +208,50 @@ fn a_world_with_no_ambient_opens_in_the_default_one() {
         "the file's colour: {colour:?}"
     );
 }
+
+/// Fog a sky call drew belongs to the scene it was drawn on: opening a
+/// world or clearing the scene takes it off every camera, and a camera
+/// added afterwards draws none.
+#[test]
+fn opening_a_world_or_clearing_the_scene_takes_the_sky_fog_off() {
+    let dir = workspace("fogoff");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(&mut link, &mut app, cube("crate"));
+    let saved = save(&mut link, &mut app, "plain");
+
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "sunset"})),
+    );
+    app.update();
+    assert_eq!(fogged_cameras(&mut app), 1, "the sunset draws its fog");
+    load(&mut link, &mut app, &saved);
+    assert_eq!(
+        fogged_cameras(&mut app),
+        0,
+        "a world opened draws no fog it does not hold"
+    );
+    app.world_mut().spawn(Camera3d::default());
+    app.update();
+    app.update();
+    assert_eq!(fogged_cameras(&mut app), 0, "a camera added afterwards");
+
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "overcast"})),
+    );
+    app.update();
+    assert_eq!(fogged_cameras(&mut app), 2);
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::ClearScene {
+            keep_camera: true,
+            keep_lights: true,
+        },
+    );
+    app.update();
+    assert_eq!(fogged_cameras(&mut app), 0, "a cleared scene");
+}

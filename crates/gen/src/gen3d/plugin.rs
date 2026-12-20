@@ -1188,6 +1188,27 @@ struct GenCommandParams<'w, 's> {
     creation_library: ResMut<'w, super::extras::CreationLibrary>,
     save_marks: Query<'w, 's, super::world::SaveMarks>,
     not_drawn: Query<'w, 's, (), super::generated::NotDrawn>,
+    /// What the sky tool last asked for (absent where the sky plugin is not
+    /// added), and the cameras its fog is drawn on.
+    sky: Option<ResMut<'w, crate::terrain::SkyConfig>>,
+    cameras_3d: Query<'w, 's, Entity, With<Camera3d>>,
+}
+
+/// Take the sky's fog off every camera, and out of what the sky holds, so a
+/// camera added later draws none: a world opened, or a scene cleared, shows
+/// no fog it does not hold. The fog is Gen's own and never saved.
+fn take_sky_fog_off(params: &mut GenCommandParams, commands: &mut Commands) {
+    if let Some(sky) = params.sky.as_mut()
+        && sky.fog_enabled
+    {
+        // Only the fog: the sky's other values stay as they were drawn.
+        sky.bypass_change_detection().fog_enabled = false;
+    }
+    for camera in &params.cameras_3d {
+        commands
+            .entity(camera)
+            .try_remove::<bevy::pbr::DistanceFog>();
+    }
 }
 
 /// Build a `SnapshotQueries` from `GenCommandParams`. Used in many dispatch arms.
@@ -2419,6 +2440,9 @@ fn process_gen_commands(
                             }
                             commands.insert_resource(ambient);
                         }
+                        if clear {
+                            take_sky_fog_off(&mut params, &mut commands);
+                        }
                         if let Some(env) = world_load.environment {
                             handle_set_environment(env, &mut commands);
                         }
@@ -2491,8 +2515,9 @@ fn process_gen_commands(
                     &mut params.behavior_state,
                     &mut params.pending_world,
                 );
-                // An empty scene performs nothing.
+                // An empty scene performs nothing, and draws no fog.
                 *params.soundtrack = localgpt_world_bevy::modulation::Soundtrack::default();
+                take_sky_fog_off(&mut params, &mut commands);
 
                 if let GenResponse::SceneCleared { .. } = &resp
                     && !pre_snapshots.is_empty()
