@@ -559,6 +559,7 @@ fn the_sky_answer_names_the_sun_it_drove() {
         } => {
             assert_eq!(sun.name, "main_light");
             assert_eq!(sun.id, 3);
+            assert!(!sun.added);
             assert_eq!((sun.lux_before, sun.lux_after), (10_000.0, 0.0));
             assert!(!sun.above_horizon);
             assert_eq!(ambient, Some(50.0));
@@ -1405,4 +1406,199 @@ fn the_horizon_applies_when_the_altitude_or_brightness_is_given() {
     );
     app.update();
     assert_eq!(the(&mut app, "main_light").0, 10_000.0);
+}
+
+/// A scene with no sun of its own is given one: a root directional light
+/// named `sun`, which the answer reports and one undo removes. Lights on
+/// shapes or under parents stay as they were beside it.
+#[test]
+fn a_sky_in_a_scene_with_no_sun_adds_one_named_sun() {
+    let dir = workspace("addsun");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::DeleteEntity {
+            name: "main_light".into(),
+        },
+    );
+    app.update();
+    assert!(directional(&mut app).is_empty());
+    match send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "sunset"})),
+    ) {
+        GenResponse::SkySet { sun: Some(sun), .. } => {
+            assert!(sun.added);
+            assert_eq!(sun.name, "sun");
+            assert_eq!(sun.lux_after, 8_000.0);
+        }
+        other => panic!("{other:?}"),
+    }
+    app.update();
+    let lights = directional(&mut app);
+    assert_eq!(lights.len(), 1, "{lights:?}");
+    assert_eq!(lights[0].0.as_deref(), Some("sun"));
+    assert_eq!(lights[0].1, 8_000.0);
+    beam_is(lights[0].2, [0.9962, -0.0872, 0.0], "sunset");
+    let sun = entity_named(&app, "sun");
+    assert!(app.world().get::<ChildOf>(sun).is_none(), "a root light");
+    assert!(
+        app.world()
+            .get::<DirectionalLight>(sun)
+            .unwrap()
+            .shadow_maps_enabled,
+        "the added sun casts shadows"
+    );
+
+    send_ok(&mut link, &mut app, GenCommand::Undo);
+    app.update();
+    assert!(directional(&mut app).is_empty(), "undo removes it");
+    assert_eq!(ambient(&app).unwrap().0, 300.0);
+
+    // Only a shaped, a parented and a mesh file's light: a root sun is
+    // added beside them.
+    open_no_root_sun(&mut link, &mut app, &dir);
+    let (orb, torch, lamp) = (
+        the(&mut app, "orb"),
+        the(&mut app, "torch"),
+        the(&mut app, "lamp"),
+    );
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "day"})),
+    );
+    app.update();
+    assert_eq!(the(&mut app, "sun").0, 10_000.0);
+    assert_eq!(the(&mut app, "orb"), orb);
+    assert_eq!(the(&mut app, "torch"), torch);
+    assert_eq!(the(&mut app, "lamp"), lamp);
+}
+
+/// A sun added under the horizon gives no light, and the answer says it is
+/// down; the added sun is marked changed, so `gen_undo_info` counts it
+/// among what is not saved.
+#[test]
+fn a_sun_added_under_the_horizon_is_dark_and_marked_changed() {
+    let (mut app, mut link) = sky_scene(&workspace("add-down"));
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::DeleteEntity {
+            name: "main_light".into(),
+        },
+    );
+    app.update();
+    app.world_mut().resource_mut::<DirtyTracker>().clear();
+    let id = match send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": -10.0})),
+    ) {
+        GenResponse::SkySet { sun: Some(sun), .. } => {
+            assert!(sun.added);
+            assert_eq!(sun.lux_after, 0.0);
+            assert!(!sun.above_horizon, "the answer says it is down");
+            sun.id
+        }
+        other => panic!("{other:?}"),
+    };
+    app.update();
+    assert_eq!(the(&mut app, "sun").0, 0.0, "no light");
+    let dirty = app.world().resource::<DirtyTracker>();
+    assert!(dirty.is_dirty(&wt::EntityId(id)), "marked changed");
+    match send_ok(&mut link, &mut app, GenCommand::UndoInfo) {
+        GenResponse::UndoInfoResult { dirty_count, .. } => {
+            assert_eq!(dirty_count, 1, "counted as not saved")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The added light takes the next free name: with a cube named `sun` in
+/// the scene, sunset adds `sun_2`, which the answer names with its id, and
+/// the cube is left as it was.
+#[test]
+fn an_added_sun_takes_the_next_free_name() {
+    let (mut app, mut link) = sky_scene(&workspace("sun-2"));
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::DeleteEntity {
+            name: "main_light".into(),
+        },
+    );
+    send_ok(&mut link, &mut app, cube("sun"));
+    app.update();
+    let cube_at = |app: &App| {
+        let e = entity_named(app, "sun");
+        (
+            *app.world().get::<Transform>(e).unwrap(),
+            app.world().get::<DirectionalLight>(e).is_some(),
+        )
+    };
+    let before = cube_at(&app);
+    let id = match send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "sunset"})),
+    ) {
+        GenResponse::SkySet { sun: Some(sun), .. } => {
+            assert!(sun.added);
+            assert_eq!(sun.name, "sun_2");
+            sun.id
+        }
+        other => panic!("{other:?}"),
+    };
+    app.update();
+    let lights = directional(&mut app);
+    assert_eq!(lights.len(), 1, "{lights:?}");
+    assert_eq!(lights[0].0.as_deref(), Some("sun_2"));
+    let e = entity_named(&app, "sun_2");
+    let registry = app.world().resource::<NameRegistry>();
+    assert_eq!(
+        registry.get_id(e),
+        Some(wt::EntityId(id)),
+        "the answer's id"
+    );
+    assert_eq!(cube_at(&app), before, "the cube untouched");
+}
+
+/// A sun added where the call names only some of its values takes day's
+/// for the rest, never an earlier sky's: after `night` in one scene, an
+/// altitude alone in a scene with no sun stands it at day's azimuth and
+/// brightness.
+#[test]
+fn an_added_sun_takes_days_values_for_what_the_call_does_not_give() {
+    let dir = workspace("addday");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "night"})),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::DeleteEntity {
+            name: "main_light".into(),
+        },
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": 30.0})),
+    );
+    app.update();
+    let (lux, beam) = the(&mut app, "sun");
+    assert_eq!(lux, 10_000.0, "day's brightness");
+    beam_is(
+        beam,
+        [0.0, -0.5, -0.8660],
+        "altitude 30 at day's azimuth, south",
+    );
 }

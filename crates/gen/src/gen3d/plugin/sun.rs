@@ -1,6 +1,7 @@
 //! What `gen_set_sky` changes in the scene, a part for each part a call
-//! names: the scene's own sun, which it turns and brightens, the ambient
-//! light, and the fog it leaves on the cameras. The sun and the ambient are the world's and are saved; the fog
+//! names: the scene's own sun, which it turns and brightens (or adds, when
+//! the scene has none), the ambient light, and the fog it leaves on the
+//! cameras. The sun and the ambient are the world's and are saved; the fog
 //! is Gen's own and is not. A part the call does not name is left exactly
 //! as it was.
 
@@ -101,6 +102,27 @@ fn aimed(mut transform: Transform, altitude: f32, azimuth: f32) -> Transform {
         transform.rotation = Transform::IDENTITY.looking_to(beam, Vec3::Y).rotation;
     }
     transform
+}
+
+/// The light a scene with no sun of its own is given: a root directional
+/// light named `sun` (`sun_2`, … when the name is taken), white, casting
+/// shadows, above the origin.
+fn new_sun(params: &GenCommandParams, id: wt::EntityId) -> wt::WorldEntity {
+    let mut name = "sun".to_string();
+    let mut n = 2;
+    while params.registry.contains_name(&name) {
+        name = format!("sun_{n}");
+        n += 1;
+    }
+    let mut sun = wt::WorldEntity::new(id.0, &name);
+    sun.transform.position = [0.0, 10.0, 0.0];
+    sun.light = Some(wt::LightDef {
+        light_type: wt::LightType::Directional,
+        color: [1.0, 1.0, 1.0, 1.0],
+        shadows: true,
+        ..Default::default()
+    });
+    sun
 }
 
 /// One sky call's edit, as one undo entry.
@@ -214,6 +236,7 @@ fn drive(
     let sun = SunEdit {
         name: after.name.as_str().to_string(),
         id: after.id.0,
+        added: false,
         lux_before,
         lux_after: lux,
         above_horizon: altitude.to_radians().sin() > 0.0,
@@ -222,6 +245,58 @@ fn drive(
         .extend([wt::EditOp::delete(after.id), wt::EditOp::spawn(after)]);
     edit.inverse
         .extend([wt::EditOp::delete(before.id), wt::EditOp::spawn(before)]);
+    sun
+}
+
+/// Give a scene with no sun a `sun`: the preset's values, or with none
+/// `day`'s, each replaced by a value the call gives. The undo deletes it.
+fn add(
+    p: &SkyParams,
+    params: &mut GenCommandParams,
+    commands: &mut Commands,
+    pending: &mut PendingEdits,
+    edit: &mut Edit,
+) -> SunEdit {
+    let sky = p
+        .preset_values()
+        .unwrap_or_else(SkyConfig::day)
+        .with_overrides(p);
+    let id = params.next_entity_id.alloc();
+    let mut added = new_sun(params, id);
+    let transform = aimed(
+        localgpt_world_bevy::transform(&added.transform),
+        sky.sun_altitude,
+        sky.sun_azimuth,
+    );
+    added.transform = world_transform(&transform);
+    if let Some(light) = added.light.as_mut() {
+        light.direction = Some(transform.forward().as_vec3().to_array());
+        light.intensity = sky.sun_illuminance();
+    }
+    apply_edit_op(
+        &wt::EditOp::spawn(added.clone()),
+        commands,
+        &mut params.meshes,
+        &mut params.materials,
+        &mut params.registry,
+        &mut params.next_entity_id,
+        &mut params.behavior_state,
+        &params.asset_server,
+        &mut params.pending_gltf,
+        &mut params.audio_engine,
+        Some(pending),
+    );
+    params.dirty_tracker.mark_dirty(id);
+    let sun = SunEdit {
+        name: added.name.as_str().to_string(),
+        id: id.0,
+        added: true,
+        lux_before: 0.0,
+        lux_after: sky.sun_illuminance(),
+        above_horizon: sky.sun_altitude.to_radians().sin() > 0.0,
+    };
+    edit.forward.push(wt::EditOp::spawn(added));
+    edit.inverse.push(wt::EditOp::delete(id));
     sun
 }
 
@@ -269,9 +344,10 @@ fn set_ambient(
 }
 
 /// `gen_set_sky`: change the parts of the sky the call names (the sun, the
-/// ambient light, the fog), each as [`drive`], [`set_ambient`] and
-/// [`crate::terrain::SkyFog::asked`] say, as one edit that one undo takes
-/// back. A call that changes nothing records nothing.
+/// ambient light, the fog), each as [`drive`], [`add`], [`set_ambient`]
+/// and [`crate::terrain::SkyFog::asked`] say, as one edit that one undo
+/// takes back. A call that names nothing changes nothing and records
+/// nothing.
 pub(super) fn set_sky(
     p: SkyParams,
     params: &mut GenCommandParams,
@@ -287,23 +363,15 @@ pub(super) fn set_sky(
         };
     }
     let mut edit = Edit::default();
-    let sun = names_sun
-        .then(|| find_sun(params, pending))
-        .flatten()
-        .map(|(entity, before)| drive(entity, before, &p, params, commands, pending, &mut edit));
+    let sun = names_sun.then(|| match find_sun(params, pending) {
+        Some((entity, before)) => drive(entity, before, &p, params, commands, pending, &mut edit),
+        None => add(&p, params, commands, pending, &mut edit),
+    });
     let ambient = names_ambient.then(|| set_ambient(&p, params, commands, &mut edit));
     let fog = names_fog.then(|| {
         let before = params.sky.as_deref().cloned().unwrap_or_default();
         (before.clone(), before.asked(&p))
     });
-    if edit.forward.is_empty() && fog.is_none() {
-        // Only a sun was named, and the scene has none to drive.
-        return GenResponse::SkySet {
-            sun: None,
-            ambient: None,
-            fog: None,
-        };
-    }
     params.undo_stack.record(
         wt::EditOp::Batch { ops: edit.forward },
         wt::EditOp::Batch { ops: edit.inverse },

@@ -608,7 +608,7 @@ impl Tool for GenSetSkyTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "gen_set_sky".to_string(),
-            description: "Set the sky: the scene's sun, the ambient light and the fog, each only when the call names it. The sun is the scene's own: the lowest-id directional light with no parent, shape or mesh file; a scene with none has no sun to drive. A preset sets all three, each replaced by a value given here; without a preset (or with custom) only the values given change, and a part the call gives nothing for is left exactly as it was. One undo takes the call back. The fog is drawn on the cameras and is not saved with the world.".to_string(),
+            description: "Set the sky: the scene's sun, the ambient light and the fog, each only when the call names it. The sun is the scene's own: the lowest-id directional light with no parent, shape or mesh file; in a scene with none, a call that gives a preset other than custom, or a sun value, adds a directional light named 'sun' (or 'sun_2' and so on when that name is taken), with the preset's values, or day's where the call gives no preset, for what it does not give. A preset sets all three, each replaced by a value given here; without a preset (or with custom) only the values given change, and a part the call gives nothing for is left exactly as it was. One undo takes the call back. The fog is drawn on the cameras and is not saved with the world.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -698,21 +698,26 @@ impl Tool for GenSetSkyTool {
 }
 
 /// What the sky tool tells its caller, a sentence for each part of the sky:
-/// the light it drove, by name and id, with its brightness in lux, why a
-/// sun gives no light when it gives none, and that one under the horizon
-/// still shines when it does; the ambient brightness, in the unit
+/// the light it drove or added, by name and id, with its brightness in lux,
+/// why a sun gives no light when it gives none, and that one under the
+/// horizon still shines when it does; the ambient brightness, in the unit
 /// `gen_set_environment` takes; whether fog is drawn, which is Gen's own
-/// and not saved with the world; or that a part was left as it was.
+/// and not saved with the world; or that a part was left as it was, the
+/// call naming nothing of it.
 fn sky_answer(sun: Option<&SunEdit>, ambient: Option<f32>, fog: Option<bool>) -> String {
     if sun.is_none() && ambient.is_none() && fog.is_none() {
-        return "Nothing changed: the call named no preset and no sun, ambient or fog value, or named only the sun in a scene with none to drive (a directional light with no parent, shape or mesh file).".to_string();
+        return "Nothing was asked for, so nothing changed: give a preset, or a sun, ambient or fog value.".to_string();
     }
     let mut parts = vec![match sun {
+        Some(sun) if sun.added => format!(
+            "The scene had no sun, so a directional light named '{}' (id {}) was added at {} lux; one undo removes it.",
+            sun.name, sun.id, sun.lux_after
+        ),
         Some(sun) => format!(
             "Drove the scene's sun '{}' (id {}): {} → {} lux.",
             sun.name, sun.id, sun.lux_before, sun.lux_after
         ),
-        None => "The sun was left as it was: the call named no sun value, or the scene has none to drive.".to_string(),
+        None => "The sun was left as it was.".to_string(),
     }];
     if let Some(sun) = sun {
         if sun.lux_after == 0.0 && !sun.above_horizon {
@@ -974,24 +979,25 @@ mod tests {
         }
     }
 
-    fn sun_edit(lux_before: f32, lux_after: f32, above_horizon: bool) -> SunEdit {
+    fn sun_edit(added: bool, lux_before: f32, lux_after: f32, above_horizon: bool) -> SunEdit {
         SunEdit {
-            name: "main_light".into(),
-            id: 3,
+            name: if added { "sun" } else { "main_light" }.into(),
+            id: if added { 7 } else { 3 },
+            added,
             lux_before,
             lux_after,
             above_horizon,
         }
     }
 
-    /// The answer names the light the sky drove and its
+    /// The answer names the light the sky drove or added and its
     /// brightness in lux, gives the ambient brightness in the unit
     /// `gen_set_environment` takes, says the fog is not saved, and says
     /// which parts the call left as they were.
     #[test]
     fn the_sky_answer_names_the_sun_and_what_is_not_saved() {
         let text = sky_answer(
-            Some(&sun_edit(10_000.0, 8_000.0, true)),
+            Some(&sun_edit(false, 10_000.0, 8_000.0, true)),
             Some(50.0),
             Some(false),
         );
@@ -1005,19 +1011,29 @@ mod tests {
         );
         assert!(text.contains("No fog."), "{text}");
         assert!(!text.contains("gives no light"), "{text}");
+        let text = sky_answer(
+            Some(&sun_edit(true, 0.0, 8_000.0, true)),
+            Some(400.0),
+            Some(true),
+        );
+        assert!(
+            text.contains("named 'sun' (id 7) was added at 8000 lux"),
+            "{text}"
+        );
+        assert!(text.contains("one undo removes it"), "{text}");
+        assert!(text.contains("not saved"), "{text}");
 
         let text = sky_answer(None, None, Some(true));
-        assert!(text.contains("not saved"), "{text}");
-        assert!(text.contains("The sun was left as it was"), "{text}");
+        assert!(text.contains("The sun was left as it was."), "{text}");
         assert!(
             text.contains("The ambient light was left as it was."),
             "{text}"
         );
-        assert!(!text.contains("Drove"), "{text}");
+        assert!(!text.contains("Drove") && !text.contains("added"), "{text}");
         let text = sky_answer(None, Some(300.0), None);
         assert!(text.contains("The fog was left as it was."), "{text}");
         let text = sky_answer(None, None, None);
-        assert!(text.starts_with("Nothing changed"), "{text}");
+        assert!(text.starts_with("Nothing was asked for"), "{text}");
     }
 
     /// A sun the call leaves dark says why: one at or below the horizon is
@@ -1027,19 +1043,19 @@ mod tests {
     /// no light.
     #[test]
     fn the_sky_answer_says_why_a_sun_gives_no_light() {
-        let text = sky_answer(Some(&sun_edit(0.0, 0.0, true)), None, None);
+        let text = sky_answer(Some(&sun_edit(false, 0.0, 0.0, true)), None, None);
         assert!(
             text.contains("The sun is up but gives no light: give sun_intensity (1 is 10 000 lux), or a preset, to light it."),
             "{text}"
         );
         assert!(!text.contains("under the horizon"), "{text}");
-        let text = sky_answer(Some(&sun_edit(10_000.0, 0.0, false)), None, None);
+        let text = sky_answer(Some(&sun_edit(false, 10_000.0, 0.0, false)), None, None);
         assert!(
             text.contains("The sun is down (at or below the horizon), so it gives no light."),
             "{text}"
         );
         assert!(!text.contains("is up"), "{text}");
-        let text = sky_answer(Some(&sun_edit(9_000.0, 9_000.0, false)), None, None);
+        let text = sky_answer(Some(&sun_edit(false, 9_000.0, 9_000.0, false)), None, None);
         assert!(
             text.contains("The sun shines from under the horizon: an azimuth alone leaves its brightness as it was, and a sun_altitude or sun_intensity applies the horizon."),
             "{text}"

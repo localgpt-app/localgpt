@@ -1107,12 +1107,14 @@ pub struct TourDef {
 // Responses (Bevy → agent)
 // ---------------------------------------------------------------------------
 
-/// The light a sky call drove, by name and id, with its brightness in lux
-/// before the call and after it.
+/// The light a sky call drove or added, by name and id, with its brightness
+/// in lux before the call and after it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SunEdit {
     pub name: String,
     pub id: u64,
+    /// Added by the call, the scene having no sun of its own.
+    pub added: bool,
     pub lux_before: f32,
     pub lux_after: f32,
     /// Whether the sun stands above the horizon after the call.
@@ -1178,7 +1180,7 @@ pub enum GenResponse {
     },
     EnvironmentSet,
     /// The sky tool's edit, a part for each part the call named: the sun it
-    /// drove (none when the scene had none it could drive), the ambient brightness it set, and whether it draws
+    /// drove or added, the ambient brightness it set, and whether it draws
     /// fog, which is not saved. A part the call did not name is `None` and
     /// was left as it was.
     SkySet {
