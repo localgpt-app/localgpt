@@ -504,3 +504,40 @@ fn a_shaped_or_parented_light_is_never_driven() {
     let lights = directional(&mut app);
     assert!(lights.iter().all(|(n, ..)| n.is_some()), "{lights:?}");
 }
+
+/// A world opened and a sky asked for in the same frame leave one sun: the
+/// world's, driven.
+#[test]
+fn a_world_and_a_sky_in_one_frame_leave_one_sun() {
+    let dir = workspace("oneframe");
+    let (mut app, mut link) = sky_scene(&dir);
+    let world = world_of(
+        &dir,
+        "lit",
+        serde_json::json!([
+            {"id": 2, "name": "sun", "transform": {"position": [0.0, 30.0, 0.0]},
+             "light": {"light_type": "directional", "intensity": 9000.0,
+                       "direction": [-0.4, -1.0, -0.35]}}
+        ]),
+    );
+    link.tx
+        .send(GenCommand::LoadWorld {
+            path: world,
+            clear: true,
+        })
+        .unwrap();
+    link.tx
+        .send(sky(serde_json::json!({"preset": "night"})))
+        .unwrap();
+    app.update();
+    for _ in 0..2 {
+        let resp = link.rx.try_recv().expect("both answered in the frame");
+        assert!(!matches!(resp, GenResponse::Error { .. }), "{resp:?}");
+    }
+    app.update();
+    let lights = directional(&mut app);
+    assert_eq!(lights.len(), 1, "{lights:?}");
+    assert_eq!(lights[0].0.as_deref(), Some("sun"));
+    assert_eq!(lights[0].1, 0.0);
+    beam_is(lights[0].2, [0.0, 0.1736, 0.9848], "night");
+}
