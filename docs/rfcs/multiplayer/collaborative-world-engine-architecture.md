@@ -340,10 +340,12 @@ worlds are out of scope ([world-strategy.md](../../world-strategy.md)).
 
 Also not built: interest management
 (every guest syncs the whole document, which is fine at room scale), and
-the format gaps that block full sync and are lost on save too: sky,
-in-world UI (signs, HUD, labels) and NPC bodies have no representation in
-the format. Terrain with heights, paths, foliage and water are mesh files
-or the format's planes, and sync and save whole.
+the format gaps that block full sync and are lost on save too: the sky
+tool's fog, a start and an end distance where the format's fog is a
+density (the sky's sun and ambient light are the scene's and sync),
+in-world UI (signs, HUD, labels) and NPC bodies have no representation
+in the format. Terrain with heights, paths, foliage and water are mesh
+files or the format's planes, and sync and save whole.
 
 ## Related documents
 

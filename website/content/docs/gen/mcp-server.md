@@ -71,7 +71,7 @@ By area, for game-like world building:
 | `gen_add_water` | Create a transparent water plane whose waves are two bob behaviors (over 400 m a side, a mesh file) |
 | `gen_add_path` | Create walkable paths between waypoints, stored as a mesh file |
 | `gen_add_foliage` | Scatter vegetation (trees, bushes, grass, flowers, rocks), one mesh file per patch |
-| `gen_set_sky` | Configure sky, sun direction, ambient light, and fog; a preset sets the sun, the ambient light and the fog (sunset and overcast with fog), and a value given replaces the preset's |
+| `gen_set_sky` | Set the scene's sun (the lowest-id directional light with no parent, shape or mesh file; in a scene with none, a call that gives a preset other than `custom`, or a sun value, adds one named `sun` (or `sun_2` and so on when that name is taken), with the preset's values, or day's where the call gives no preset, for what it does not give), the ambient light and the fog, each only when the call names it, as one undoable edit. A preset sets all three (sunset and overcast with fog) and a value given replaces the preset's; without a preset, or with `custom`, only the values given change. A `sun_intensity` of 1 is 10 000 lux, an `ambient_intensity` of 1 is 1000 in `gen_set_environment`'s brightness. The fog is not saved with the world |
 
 #### In-World UI (5 tools)
 

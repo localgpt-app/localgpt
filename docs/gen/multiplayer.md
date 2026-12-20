@@ -267,10 +267,14 @@ it was built from; building and running one is in `crates/relay/README.md`.
   relay deployed with this change, since the relay serves its own copy of
   `session-client.js`. `gen_save_world` keeps them whole. Water and
   flat terrain up to 400 m a side are the format's planes and sync whole.
-  Not in the world format, so not synced: sky, in-world UI
-  (signs/HUD/labels), NPCs. `gen_save_world` saves signs without the parts
-  that draw them, warning about each, and NPCs with the format's `ext-npc`
-  extension; sky, HUD elements and labels it does not keep.
+  `gen_set_sky` drives the scene's own sun (or adds one) and sets the
+  ambient light, which sync and save like any light. Not in the world
+  format, so not synced: the sky tool's fog, a start and an end distance
+  (the format's fog is a density, which the sky tool does not write),
+  in-world UI (signs/HUD/labels), NPCs. `gen_save_world` saves signs
+  without the parts that draw them, warning about each, and NPCs with the
+  format's `ext-npc` extension; the sky tool's fog, HUD elements and
+  labels it does not keep.
 - The PIN is six digits. After five wrong ones the session stops taking it
   (the invite link still works; a new session gets a new PIN), so it can't
   be guessed, but anyone on the network reads it as a guest sends it. Don't
