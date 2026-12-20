@@ -139,6 +139,16 @@ pub struct UndoStack {
     /// Per edit, by its place in the history: what the entities its undo
     /// brings back hold beside their records ([`Kept`]), then its redo's.
     kept: std::collections::HashMap<usize, (KeptRestores, KeptRestores)>,
+    /// Per edit, by its place in the history: the sky its undo puts back,
+    /// then its redo's. The sky's fog is drawn on the cameras and is not
+    /// world state, so no record of the edit carries it.
+    skies: std::collections::HashMap<
+        usize,
+        (
+            Option<crate::terrain::SkyConfig>,
+            Option<crate::terrain::SkyConfig>,
+        ),
+    >,
 }
 
 /// What a placing tool made an entity beside the mesh its record names:
@@ -423,6 +433,7 @@ impl UndoStack {
         let cursor = self.history.cursor;
         self.npcs.retain(|&index, _| index < cursor);
         self.kept.retain(|&index, _| index < cursor);
+        self.skies.retain(|&index, _| index < cursor);
         self.history.push(op, inverse, author);
         self.revision += 1;
     }
@@ -451,7 +462,35 @@ impl UndoStack {
         self.history = history;
         self.npcs.clear();
         self.kept.clear();
+        self.skies.clear();
         self.revision += 1;
+    }
+
+    /// The sky the edit just recorded puts back on undo, and on redo.
+    pub(crate) fn record_sky(
+        &mut self,
+        undo: Option<crate::terrain::SkyConfig>,
+        redo: Option<crate::terrain::SkyConfig>,
+    ) {
+        if let Some(index) = self.history.edits.len().checked_sub(1) {
+            self.skies.insert(index, (undo, redo));
+        }
+    }
+
+    /// The sky the edit just undone puts back.
+    fn undone_sky(&self) -> Option<crate::terrain::SkyConfig> {
+        self.skies
+            .get(&self.history.cursor)
+            .and_then(|(undo, _)| undo.clone())
+    }
+
+    /// The sky the edit just redone puts back.
+    fn redone_sky(&self) -> Option<crate::terrain::SkyConfig> {
+        self.history
+            .cursor
+            .checked_sub(1)
+            .and_then(|index| self.skies.get(&index))
+            .and_then(|(_, redo)| redo.clone())
     }
 
     /// What the edit just undone brings back of the placing tools'.
@@ -9982,6 +10021,9 @@ fn handle_undo(
         Some(pending),
     );
     reattach_children(kept, registry, commands, pending);
+    if let Some(sky) = undo_stack.undone_sky() {
+        commands.insert_resource(sky);
+    }
     restore_kept(&op, &undo_stack.undone_kept(), registry, commands, pending);
     restore_marks(kept_marks, registry, commands, pending);
     let npcs = with_live_dialogues(undo_stack.undone_npcs(), &live);
@@ -10044,6 +10086,9 @@ fn handle_redo(
         Some(pending),
     );
     reattach_children(kept, registry, commands, pending);
+    if let Some(sky) = undo_stack.redone_sky() {
+        commands.insert_resource(sky);
+    }
     restore_kept(&op, &undo_stack.redone_kept(), registry, commands, pending);
     restore_marks(kept_marks, registry, commands, pending);
     let npcs = with_live_dialogues(undo_stack.redone_npcs(), &live);

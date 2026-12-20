@@ -649,3 +649,171 @@ fn a_saved_animated_sun_keeps_its_rotation_with_its_direction() {
     let rotation = localgpt_world_bevy::transform(&main.transform);
     beam_is(*rotation.forward(), direction, "the saved rotation");
 }
+
+/// One undo takes back a whole sky call: the light's brightness, colour,
+/// shadows, position and direction, the ambient, and the cameras' fog;
+/// redo gives the sky again. The call marks the light and the world's
+/// settings changed.
+#[test]
+fn one_undo_takes_back_a_whole_sky_call() {
+    let dir = workspace("undo");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(
+        &mut link,
+        &mut app,
+        light(serde_json::json!({
+            "name": "main_light", "intensity": 90000.0, "color": [1.0, 0.95, 0.85, 1.0],
+            "shadows": true, "direction": [-0.3, -0.8, -0.2]
+        })),
+    );
+    app.update();
+    app.world_mut().resource_mut::<DirtyTracker>().clear();
+    let undos = app.world().resource::<UndoStack>().history.undo_count();
+    let sky_before = app
+        .world()
+        .resource::<crate::terrain::SkyConfig>()
+        .fog_enabled;
+
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "sunset"})),
+    );
+    app.update();
+    assert_eq!(
+        app.world().resource::<UndoStack>().history.undo_count(),
+        undos + 1,
+        "one entry"
+    );
+    let dirty = app.world().resource::<DirtyTracker>();
+    assert!(dirty.is_dirty(&wt::EntityId(3)) && dirty.world_meta_dirty);
+    assert_eq!(fogged_cameras(&mut app), 1);
+
+    let check_light = |app: &mut App, lux: f32, beam: [f32; 3], what: &str| {
+        let (drawn_lux, drawn) = the(app, "main_light");
+        assert_eq!(drawn_lux, lux, "{what}");
+        beam_is(drawn, beam, what);
+        let e = entity_named(app, "main_light");
+        let light = app.world().get::<DirectionalLight>(e).unwrap();
+        let c = light.color.to_srgba();
+        assert!(
+            close3([c.red, c.green, c.blue], [1.0, 0.95, 0.85]),
+            "{what}: {c:?}"
+        );
+        assert!(light.shadow_maps_enabled, "{what}");
+        let at = app.world().get::<Transform>(e).unwrap().translation;
+        assert!(
+            at.abs_diff_eq(Vec3::new(0.0, 10.0, 0.0), 1e-4),
+            "{what}: {at}"
+        );
+        assert_eq!(directional(app).len(), 1, "{what}");
+    };
+
+    send_ok(&mut link, &mut app, GenCommand::Undo);
+    app.update();
+    app.update();
+    check_light(&mut app, 90_000.0, [-0.3, -0.8, -0.2], "undone");
+    let (brightness, colour) = ambient(&app).unwrap();
+    assert_eq!(brightness, 300.0);
+    assert!(close3(colour, [0.53, 0.81, 0.92]), "{colour:?}");
+    assert_eq!(fogged_cameras(&mut app), 0, "the fog went with the undo");
+    assert_eq!(
+        app.world()
+            .resource::<crate::terrain::SkyConfig>()
+            .fog_enabled,
+        sky_before
+    );
+
+    send_ok(&mut link, &mut app, GenCommand::Redo);
+    app.update();
+    app.update();
+    check_light(&mut app, 8_000.0, [0.9962, -0.0872, 0.0], "redone");
+    let (brightness, colour) = ambient(&app).unwrap();
+    assert_eq!(brightness, 400.0);
+    assert!(close3(colour, [1.0, 0.6, 0.3]), "{colour:?}");
+    assert_eq!(fogged_cameras(&mut app), 1, "the fog came back");
+}
+
+/// A sky undone, then another edit: the edit cuts the history after it,
+/// and with it the sky that edit's place last held, so undoing and redoing
+/// the new edit never brings the old sky's fog back.
+#[test]
+fn an_edit_after_an_undone_sky_cuts_its_fog_from_the_history() {
+    let dir = workspace("cutfog");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "sunset"})),
+    );
+    app.update();
+    send_ok(&mut link, &mut app, GenCommand::Undo);
+    app.update();
+    app.update();
+    assert_eq!(fogged_cameras(&mut app), 0, "the sky undone");
+    send_ok(&mut link, &mut app, cube("box"));
+    app.update();
+    send_ok(&mut link, &mut app, GenCommand::Undo);
+    app.update();
+    app.update();
+    assert_eq!(fogged_cameras(&mut app), 0, "the cube undone");
+    send_ok(&mut link, &mut app, GenCommand::Redo);
+    app.update();
+    app.update();
+    assert_eq!(fogged_cameras(&mut app), 0, "the cube redone");
+}
+
+/// A hidden sun the sky turns stays hidden: in the record the call
+/// writes, in a save, and after an undo and a redo.
+#[test]
+fn a_hidden_sun_turned_by_the_sky_stays_hidden() {
+    let dir = workspace("hidden-sun");
+    let (mut app, mut link) = sky_scene(&dir);
+    let world = world_of(
+        &dir,
+        "hidden",
+        serde_json::json!([
+            {"id": 2, "name": "dim_sun",
+             "transform": {"position": [0.0, 30.0, 0.0], "visible": false},
+             "light": {"light_type": "directional", "intensity": 9000.0,
+                       "direction": [0.3, -0.7, 0.2]}}
+        ]),
+    );
+    load(&mut link, &mut app, &world);
+    let hidden = |app: &App| {
+        let e = entity_named(app, "dim_sun");
+        let record = app
+            .world()
+            .get::<crate::gen3d::extras::Authored>(e)
+            .map(|r| r.entity.transform.visible);
+        (
+            app.world().get::<Visibility>(e) == Some(&Visibility::Hidden),
+            record,
+        )
+    };
+    assert_eq!(hidden(&app), (true, Some(false)), "opened hidden");
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"sun_altitude": 30.0})),
+    );
+    app.update();
+    app.update();
+    assert_eq!(hidden(&app), (true, Some(false)), "turned");
+    let saved = save(&mut link, &mut app, "hidden-saved");
+    let file = read_world(&saved);
+    let sun = file
+        .entities
+        .iter()
+        .find(|e| e.name.as_str() == "dim_sun")
+        .unwrap();
+    assert!(!sun.transform.visible, "saved hidden");
+    send_ok(&mut link, &mut app, GenCommand::Undo);
+    app.update();
+    app.update();
+    assert_eq!(hidden(&app), (true, Some(false)), "undone");
+    send_ok(&mut link, &mut app, GenCommand::Redo);
+    app.update();
+    app.update();
+    assert_eq!(hidden(&app), (true, Some(false)), "redone");
+}

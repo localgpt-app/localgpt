@@ -67,6 +67,12 @@ pub(super) fn set_sky(
     pending: &mut PendingEdits,
 ) -> GenResponse {
     let sky = SkyConfig::from_params(&p);
+    let sky_before = params.sky.as_deref().cloned();
+    let env_before = environment_now(params);
+    // One record for the whole call: the light whole (a respawn from its
+    // record puts back every field), then the environment.
+    let mut forward = Vec::new();
+    let mut inverse = Vec::new();
     let mut sun = None;
     if let Some((entity, before)) = find_sun(params, pending) {
         let (after, transform) = driven(&before, &sky);
@@ -107,18 +113,55 @@ pub(super) fn set_sky(
             commands.entity(entity).insert(record);
         }
         if let Some(spawned) = pending.spawns.get_mut(&entity) {
-            *spawned = after;
+            *spawned = after.clone();
         }
+        params.dirty_tracker.mark_dirty(after.id);
+        forward.extend([wt::EditOp::delete(after.id), wt::EditOp::spawn(after)]);
+        inverse.extend([wt::EditOp::delete(before.id), wt::EditOp::spawn(before)]);
     }
 
     let [r, g, b] = sky.ambient_color;
-    let ambient = sky.ambient_intensity * crate::terrain::AMBIENT_SCALE;
-    commands.insert_resource(GlobalAmbientLight {
+    let ambient = GlobalAmbientLight {
         color: Color::srgb(r, g, b),
-        brightness: ambient,
+        brightness: sky.ambient_intensity * crate::terrain::AMBIENT_SCALE,
         affects_lightmapped_meshes: true,
-    });
+    };
+    let c = ambient.color.to_srgba();
+    let env_after = wt::EnvironmentDef {
+        ambient_intensity: Some(ambient.brightness),
+        ambient_color: Some([c.red, c.green, c.blue, c.alpha]),
+        ..env_before.clone()
+    };
+    forward.push(wt::EditOp::SetEnvironment { env: env_after });
+    inverse.push(wt::EditOp::SetEnvironment { env: env_before });
+    let brightness = ambient.brightness;
+    commands.insert_resource(ambient);
+
     let fog = sky.fog_enabled;
+    params.undo_stack.record(
+        wt::EditOp::Batch { ops: forward },
+        wt::EditOp::Batch { ops: inverse },
+        None,
+    );
+    params.undo_stack.record_sky(sky_before, Some(sky.clone()));
     commands.insert_resource(sky);
-    GenResponse::SkySet { sun, ambient, fog }
+    GenResponse::SkySet {
+        sun,
+        ambient: brightness,
+        fog,
+    }
+}
+
+/// The environment as drawn now, for the undo of an edit of it.
+fn environment_now(params: &GenCommandParams) -> wt::EnvironmentDef {
+    let srgba = |c: Color| {
+        let c = c.to_srgba();
+        [c.red, c.green, c.blue, c.alpha]
+    };
+    wt::EnvironmentDef {
+        background_color: params.clear_color.as_ref().map(|c| srgba(c.0)),
+        ambient_intensity: params.ambient_light.as_ref().map(|a| a.brightness),
+        ambient_color: params.ambient_light.as_ref().map(|a| srgba(a.color)),
+        ..Default::default()
+    }
 }
