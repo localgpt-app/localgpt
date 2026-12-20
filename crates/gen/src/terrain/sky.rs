@@ -96,11 +96,19 @@ pub struct SkyConfig {
     pub fog_start: f32,
     /// Fog end distance.
     pub fog_end: f32,
+    /// Whether a sky was asked for: until one is, the scene's own light
+    /// and ambient stand, and no fog is drawn.
+    pub asked: bool,
 }
 
 impl Default for SkyConfig {
+    /// No sky asked for.
     fn default() -> Self {
-        Self::from_preset(SkyPreset::Day)
+        Self {
+            asked: false,
+            fog_enabled: false,
+            ..Self::from_preset(SkyPreset::Day)
+        }
     }
 }
 
@@ -119,6 +127,7 @@ impl SkyConfig {
                 fog_color: [0.78, 0.82, 0.85],
                 fog_start: 50.0,
                 fog_end: 200.0,
+                asked: true,
             },
             SkyPreset::Sunset => Self {
                 preset,
@@ -131,6 +140,7 @@ impl SkyConfig {
                 fog_color: [0.9, 0.7, 0.6],
                 fog_start: 30.0,
                 fog_end: 150.0,
+                asked: true,
             },
             SkyPreset::Night => Self {
                 preset,
@@ -143,6 +153,7 @@ impl SkyConfig {
                 fog_color: [0.1, 0.1, 0.15],
                 fog_start: 20.0,
                 fog_end: 100.0,
+                asked: true,
             },
             SkyPreset::Overcast => Self {
                 preset,
@@ -155,6 +166,7 @@ impl SkyConfig {
                 fog_color: [0.78, 0.82, 0.85],
                 fog_start: 30.0,
                 fog_end: 120.0,
+                asked: true,
             },
             SkyPreset::Custom => Self {
                 preset,
@@ -167,6 +179,7 @@ impl SkyConfig {
                 fog_color: [0.78, 0.82, 0.85],
                 fog_start: 50.0,
                 fog_end: 200.0,
+                asked: true,
             },
         }
     }
@@ -281,6 +294,23 @@ pub fn sky_apply_system(
         return;
     }
 
+    // Until a sky is asked for, the scene's own light and ambient stand.
+    if sky.asked {
+        apply_sun_and_ambient(&sky, &mut sun_query, &mut commands);
+    }
+
+    // Fog on every 3D camera: none of Gen's carries one of its own.
+    for camera in &cameras {
+        apply_fog(&sky, &mut commands, camera);
+    }
+}
+
+/// The sky's own sun, and the sky's ambient light.
+fn apply_sun_and_ambient(
+    sky: &SkyConfig,
+    sun_query: &mut Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
+    commands: &mut Commands,
+) {
     let sun_dir = sky.sun_direction();
 
     // Update existing sun light, or spawn one if none exists
@@ -316,11 +346,6 @@ pub fn sky_apply_system(
         brightness: sky.ambient_intensity * 1000.0,
         affects_lightmapped_meshes: true,
     });
-
-    // Fog on every 3D camera: none of Gen's carries one of its own.
-    for camera in &cameras {
-        apply_fog(&sky, &mut commands, camera);
-    }
 }
 
 /// Put the sky's fog on a camera, or take it off when the sky has none.
@@ -644,9 +669,8 @@ mod tests {
         assert_eq!(drawn_sun(&mut app).1, 0.0);
     }
 
-    /// In the app the sun is drawn on the first frame, from the day preset,
-    /// so every later sky turns the sun already there: after each change
-    /// the drawn beam is the format's.
+    /// Every sky after the first turns the sun already drawn: after each
+    /// change the drawn beam is the format's.
     #[test]
     fn the_sun_turns_when_the_sky_changes() {
         let mut app = sky_app(SkyConfig::from_preset(SkyPreset::Day));

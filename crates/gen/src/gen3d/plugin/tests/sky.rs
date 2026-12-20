@@ -302,3 +302,17 @@ fn set_light_keeps_the_id_of_the_light_it_replaces() {
     assert_eq!(id_of(&app, "main_light"), wt::EntityId(3));
     assert_eq!(lux(&mut app), 5000.0);
 }
+
+/// A new session draws only the scene's own light: no second sun, no fog,
+/// the scene's own ambient, in every mode the sky plugin runs in.
+#[test]
+fn the_sky_draws_nothing_until_it_is_asked() {
+    let dir = workspace("quiet");
+    let (mut app, _link) = sky_scene(&dir);
+    let lights = directional(&mut app);
+    assert_eq!(lights.len(), 1, "{lights:?}");
+    assert_eq!(lights[0].0.as_deref(), Some("main_light"));
+    assert_eq!(lights[0].1, 10_000.0);
+    assert_eq!(fogged_cameras(&mut app), 0);
+    assert_eq!(ambient(&app).unwrap().0, 300.0);
+}
