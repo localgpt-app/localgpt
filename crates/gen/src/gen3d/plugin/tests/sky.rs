@@ -567,3 +567,85 @@ fn the_sky_answer_names_the_sun_it_drove() {
         other => panic!("{other:?}"),
     }
 }
+
+/// The sky's direction is saved through the app's own save, which writes
+/// what was authored where the scene agrees with it: a light set with no
+/// direction still saves the beam the sky gave it, and opens with it.
+#[test]
+fn a_saved_world_keeps_the_skys_direction() {
+    let dir = workspace("savedir");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(
+        &mut link,
+        &mut app,
+        light(serde_json::json!({"name": "main_light", "intensity": 10000.0})),
+    );
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "day", "sun_altitude": 30.0, "sun_azimuth": 90.0})),
+    );
+    let saved = save(&mut link, &mut app, "east");
+    let file = read_world(&saved);
+    let main = file
+        .entities
+        .iter()
+        .find(|e| e.name.as_str() == "main_light")
+        .unwrap();
+    let direction = main.light.as_ref().unwrap().direction.expect("a direction");
+    beam_is(Vec3::from_array(direction), [-0.8660, -0.5, 0.0], "saved");
+
+    let (mut again, mut link2) = sky_scene(&workspace("savedir2"));
+    load(&mut link2, &mut again, &saved);
+    let lights = directional(&mut again);
+    assert_eq!(lights.len(), 1, "{lights:?}");
+    assert_eq!(lights[0].1, 10_000.0);
+    beam_is(lights[0].2, [-0.8660, -0.5, 0.0], "opened");
+}
+
+/// A sun a behavior moves is saved from its record, not from the pose a
+/// tick left: the record takes the sky's turn as well as its direction, so
+/// the saved rotation shines along the saved direction.
+#[test]
+fn a_saved_animated_sun_keeps_its_rotation_with_its_direction() {
+    let dir = workspace("savebob");
+    let (mut app, mut link) = sky_scene(&dir);
+    send_ok(
+        &mut link,
+        &mut app,
+        light(
+            serde_json::json!({"name": "main_light", "intensity": 9000.0, "direction": [0.3, -0.7, 0.2]}),
+        ),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        GenCommand::AddBehavior(
+            serde_json::from_value(
+                serde_json::json!({"entity": "main_light", "behavior": {"type": "bob"}}),
+            )
+            .unwrap(),
+        ),
+    );
+    app.update();
+    send_ok(
+        &mut link,
+        &mut app,
+        sky(serde_json::json!({"preset": "day"})),
+    );
+    app.update();
+    app.update();
+    let saved = save(&mut link, &mut app, "bob");
+    let file = read_world(&saved);
+    let main = file
+        .entities
+        .iter()
+        .find(|e| e.name.as_str() == "main_light")
+        .unwrap();
+    assert!(!main.behaviors.is_empty(), "saved as animated");
+    let direction = main.light.as_ref().unwrap().direction.expect("a direction");
+    beam_is(Vec3::from_array(direction), [0.0, -0.8660, -0.5], "day");
+    let rotation = localgpt_world_bevy::transform(&main.transform);
+    beam_is(*rotation.forward(), direction, "the saved rotation");
+}

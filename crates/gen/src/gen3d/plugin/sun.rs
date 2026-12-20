@@ -92,6 +92,20 @@ pub(super) fn set_sky(
             transform,
         ));
         pending.transforms.insert(entity, transform);
+        // What was authored takes the sky's beam and brightness, so a save,
+        // which writes the record where the scene agrees with it, writes
+        // them too, even where the record gave no direction.
+        let record = pending
+            .records
+            .get(&entity)
+            .cloned()
+            .or_else(|| params.authored.get(entity).ok().cloned());
+        if let Some(mut record) = record {
+            record.entity.transform = after.transform.clone();
+            record.entity.light = after.light.clone();
+            pending.records.insert(entity, record.clone());
+            commands.entity(entity).insert(record);
+        }
         if let Some(spawned) = pending.spawns.get_mut(&entity) {
             *spawned = after;
         }
