@@ -166,6 +166,51 @@ pub fn after_commit(receipt: &Value, surface: Surface) -> Vec<String> {
     steps
 }
 
+/// What a bookmark's receipt ([`crate::live::bookmark_receipt`]) suggests:
+/// going to it, while an app holds the world (`held`) to show it in, then
+/// the log, which lists it beside its entry. A rename or a remove suggests
+/// nothing.
+pub fn after_bookmark(receipt: &Value, surface: Surface, held: bool) -> Vec<String> {
+    if receipt["result"] != "bookmarked" {
+        return Vec::new();
+    }
+    let name = receipt["name"].as_str().unwrap_or_default();
+    let mut steps = Vec::new();
+    if held {
+        steps.push(match surface {
+            Surface::Command => format!(
+                "localgpt world goto --bookmark{} shows it in the window",
+                shell_word(name)
+            ),
+            Surface::Tool => format!(
+                "world_goto with bookmark {} shows it in the window",
+                Value::from(name)
+            ),
+        });
+    }
+    steps.push(format!(
+        "{} lists it beside its entry",
+        surface.call("log", None)
+    ));
+    steps
+}
+
+/// `--bookmark`'s value as a POSIX shell reads back exactly `name`, after
+/// the space (or the `=` a name that starts with `-` needs): in double
+/// quotes while nothing in it is special there, as a person would type it;
+/// else in single quotes, an apostrophe written `'\''`.
+fn shell_word(name: &str) -> String {
+    let sep = if name.starts_with('-') { "=" } else { " " };
+    if name
+        .chars()
+        .any(|c| matches!(c, '"' | '$' | '`' | '\\' | '!'))
+    {
+        format!("{sep}'{}'", name.replace('\'', r"'\''"))
+    } else {
+        format!("{sep}\"{name}\"")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +246,103 @@ mod tests {
         assert_eq!(text("Done.", &steps), "Done.\nNext: a\nNext: b");
         assert_eq!(text("Done.", &[]), "Done.");
         assert_eq!(read(&text("Done.", &steps)), steps);
+    }
+
+    #[test]
+    fn a_bookmark_points_at_going_to_it_by_name_and_at_the_log() {
+        let made = json!({"result": "bookmarked", "name": "before the moat", "at": "sha256:aa"});
+        assert_eq!(
+            after_bookmark(&made, Surface::Command, true),
+            [
+                "localgpt world goto --bookmark \"before the moat\" shows it in the window",
+                "localgpt world log lists it beside its entry",
+            ]
+        );
+        assert_eq!(
+            after_bookmark(&made, Surface::Tool, true),
+            [
+                "world_goto with bookmark \"before the moat\" shows it in the window",
+                "world_log lists it beside its entry",
+            ]
+        );
+        // No window to show it in: the log alone.
+        assert_eq!(
+            after_bookmark(&made, Surface::Command, false),
+            ["localgpt world log lists it beside its entry"]
+        );
+        let removed = json!({"result": "removed", "name": "before the moat"});
+        assert!(after_bookmark(&removed, Surface::Command, true).is_empty());
+    }
+
+    /// What `sh` prints for `printf '%s' <word>`: the word as the shell
+    /// reads it. Bounded: the shell is waited for three seconds at most.
+    fn as_the_shell_reads(word: &str) -> String {
+        use std::time::{Duration, Instant};
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("printf '%s' {word}"))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "sh did not finish: {word}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_bookmarks_step_gives_its_name_back_to_a_shell_and_to_a_json_reader() {
+        for name in [
+            "the \"old\" pier",
+            "$(id)",
+            "`x`",
+            "it's",
+            "a\\b",
+            // Two backslashes in a row: double quotes would halve them.
+            "a\\\\b",
+            // A trailing one would eat the closing double quote.
+            "ends\\",
+            "say 'hi' $HOME!",
+            "-x",
+            "before the moat",
+        ] {
+            let made = json!({"result": "bookmarked", "name": name});
+            let step = &after_bookmark(&made, Surface::Command, true)[0];
+            let word = step
+                .strip_prefix("localgpt world goto --bookmark")
+                .and_then(|rest| rest.strip_suffix(" shows it in the window"))
+                .unwrap_or_else(|| panic!("{step}"));
+            let word = word
+                .strip_prefix(if name.starts_with('-') { "=" } else { " " })
+                .unwrap_or_else(|| panic!("{step}"));
+            assert_eq!(as_the_shell_reads(word), name, "{step}");
+            let step = &after_bookmark(&made, Surface::Tool, true)[0];
+            let word = step
+                .strip_prefix("world_goto with bookmark ")
+                .and_then(|rest| rest.strip_suffix(" shows it in the window"))
+                .unwrap_or_else(|| panic!("{step}"));
+            assert_eq!(
+                serde_json::from_str::<String>(word).unwrap(),
+                name,
+                "{step}"
+            );
+        }
+    }
+
+    /// `!` is history expansion in an interactive shell, inside double
+    /// quotes too; a non-interactive `sh` does not expand it, so it reads
+    /// either form back alike, and the text itself is what is held here.
+    #[test]
+    fn an_exclamation_mark_goes_in_single_quotes() {
+        let made = json!({"result": "bookmarked", "name": "wow!"});
+        assert_eq!(
+            after_bookmark(&made, Surface::Command, true)[0],
+            "localgpt world goto --bookmark 'wow!' shows it in the window"
+        );
     }
 
     #[test]

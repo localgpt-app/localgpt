@@ -131,6 +131,10 @@ pub enum WorldCommands {
         /// members beneath
         #[arg(long)]
         grouped: bool,
+        /// The entry a bookmark names, by the bookmark's name (`log` lists
+        /// them)
+        #[arg(long, value_name = "NAME", conflicts_with = "at")]
+        bookmark: Option<String>,
         #[command(flatten)]
         out: Out,
     },
@@ -252,6 +256,34 @@ pub enum WorldCommands {
         dir: Option<PathBuf>,
         /// The entry: an id from `log` or `tips`, `head`, or `base`
         tip: Option<String>,
+        /// Or the entry a bookmark names, by the bookmark's name
+        #[arg(long, value_name = "NAME")]
+        bookmark: Option<String>,
+        #[command(flatten)]
+        out: Out,
+    },
+    /// Name a version: a bookmark stays on its entry while the head moves
+    ///
+    /// Written to package.json alone, never the log. `goto --bookmark` and
+    /// `show --bookmark` go to it by name; `log` lists it beside its entry.
+    /// The world folder may come first; a name that is also a world folder
+    /// needs the world's folder before it (`localgpt world bookmark <dir>
+    /// <name>`, with `.` as `<dir>` when you are in the world's own folder).
+    Bookmark {
+        /// [folder] and the bookmark's name; the folder alone with --rename
+        /// or --remove
+        #[arg(value_name = "NAME", num_args = 0..=2)]
+        words: Vec<String>,
+        /// The entry to name: an id from `log`, `head` (the default) or
+        /// `current` (what the window shows)
+        #[arg(long, value_name = "ENTRY")]
+        at: Option<String>,
+        /// Give a bookmark another name; it stays on its entry
+        #[arg(long, num_args = 2, value_names = ["OLD", "NEW"], conflicts_with_all = ["at", "remove"])]
+        rename: Option<Vec<String>>,
+        /// Remove a bookmark; its entry stays in the log
+        #[arg(long, value_name = "NAME", conflicts_with = "at")]
+        remove: Option<String>,
         #[command(flatten)]
         out: Out,
     },
@@ -554,8 +586,16 @@ async fn say(command: WorldCommands) -> Result<Said> {
             dir,
             at,
             grouped,
+            bookmark,
             out,
-        } => Said::out(shown(&world_dir(dir)?, at.as_deref(), grouped, out.json).await?),
+        } => {
+            let dir = world_dir(dir)?;
+            let at = match bookmark {
+                Some(name) => Some(bookmark_entry(&dir, &name).await?),
+                None => at,
+            };
+            Said::out(shown(&dir, at.as_deref(), grouped, out.json).await?)
+        }
         C::Get { names, at } => {
             // The world folder first, when it's given: a first name that is
             // a world, with names after it.
@@ -703,24 +743,109 @@ async fn say(command: WorldCommands) -> Result<Said> {
                 Said::out(selection_lines(&answer.body, &shown.body))
             }
         }
-        C::Goto { dir, tip, out } => {
+        C::Goto {
+            dir,
+            tip,
+            bookmark,
+            out,
+        } => {
+            // A first word that is no world is an entry, with --bookmark
+            // too: an entry and a bookmark together are refused, never the
+            // entry read as the folder.
             let (dir, tip) = folder_first(dir, tip);
-            let Some(tip) = tip else {
-                bail!("name the entry to show: an id from `log` or `tips`, `head`, or `base`");
+            let body = match (tip, bookmark) {
+                (Some(_), Some(_)) => {
+                    bail!("name an entry or --bookmark, not both")
+                }
+                (None, Some(name)) => json!({ "bookmark": name }),
+                (Some(tip), None) => match tip.as_str() {
+                    "base" | "null" => json!({ "tip": null }),
+                    tip => json!({ "tip": tip }),
+                },
+                (None, None) => bail!(
+                    "name the entry to show: an id from `log` or `tips`, `head`, `base`, or --bookmark <name>"
+                ),
             };
             let dir = world_dir(dir)?;
             let Some(api) = Api::holding(&dir) else {
                 return Ok(needs_app("goto", &dir));
             };
-            let tip = match tip.as_str() {
-                "base" | "null" => Value::Null,
-                tip => json!(tip),
+            answered(api.post("/goto", body).await?, out, goto_lines)
+        }
+        C::Bookmark {
+            words,
+            at,
+            rename,
+            remove,
+            out,
+        } => {
+            let mut words = words;
+            let change = match (rename, remove) {
+                (Some(pair), _) => {
+                    let [from, to]: [String; 2] = pair
+                        .try_into()
+                        .map_err(|_| anyhow!("--rename takes the old name and the new"))?;
+                    headless::BookmarkChange::Rename { from, to }
+                }
+                (None, Some(name)) => headless::BookmarkChange::Remove { name },
+                (None, None) => headless::BookmarkChange::Make {
+                    name: bookmark_name_word(&mut words)?,
+                    at: None,
+                },
             };
-            answered(
-                api.post("/goto", json!({"tip": tip})).await?,
-                out,
-                goto_lines,
-            )
+            // Only --rename and --remove leave two words here: the make
+            // took its name already.
+            if words.len() > 1 {
+                bail!("{BOOKMARK_FLAG_WORDS}");
+            }
+            let dir = world_dir(words.pop().map(PathBuf::from))?;
+            let api = Api::holding(&dir);
+            // `head` is the default; `current` is what the window shows.
+            let change = match change {
+                headless::BookmarkChange::Make { name, .. } => {
+                    let at = match (at.as_deref(), &api) {
+                        (None | Some("head"), _) => None,
+                        (Some("current"), Some(api)) => {
+                            let log = api.get("/log", &[]).await?.body;
+                            match log["current"].as_str() {
+                                Some(id) => Some(id.to_string()),
+                                None => bail!(
+                                    "the window shows the base, the world before any edit, and a \
+                                     bookmark names a version: pick one in the history panel, or \
+                                     give its id with --at"
+                                ),
+                            }
+                        }
+                        // No window: the head is all there is on screen.
+                        (Some("current"), None) => None,
+                        (Some(id), _) => Some(id.to_string()),
+                    };
+                    headless::BookmarkChange::Make { name, at }
+                }
+                other => other,
+            };
+            match api {
+                Some(api) => {
+                    let body = match &change {
+                        headless::BookmarkChange::Make { name, at } => {
+                            json!({"name": name, "at": at})
+                        }
+                        headless::BookmarkChange::Rename { from, to } => {
+                            json!({ "rename": [from, to] })
+                        }
+                        headless::BookmarkChange::Remove { name } => json!({ "remove": name }),
+                    };
+                    let answer = api.post("/bookmark", body).await?;
+                    let failed = !answer.ok();
+                    bookmark_said(answer.body, failed, true, out)
+                }
+                None => match headless::run(&dir, WorldCommand::Bookmark(change)) {
+                    Ok(report) => {
+                        bookmark_said(report.receipt.unwrap_or_default(), false, false, out)
+                    }
+                    Err(e) => refused(e, out)?,
+                },
+            }
         }
         C::Proposals { dir, out } => {
             let dir = world_dir(dir)?;
@@ -730,6 +855,81 @@ async fn say(command: WorldCommands) -> Result<Said> {
             }
         }
     })
+}
+
+/// A bookmark's reply, said: its line and its next steps, or the reasons
+/// it was refused. `held`: an app holds the world, so going to it shows it.
+fn bookmark_said(receipt: Value, failed: bool, held: bool, out: Out) -> Said {
+    if failed {
+        return if out.json {
+            Said::json(&receipt, true)
+        } else {
+            Said::failed(refusal_lines(&receipt))
+        };
+    }
+    let steps = next::after_bookmark(&receipt, next::Surface::Command, held);
+    if out.json {
+        return Said {
+            out: vec![next::json(&receipt, &steps)],
+            ..Said::default()
+        };
+    }
+    let at = match receipt["revision"].as_u64() {
+        Some(revision) => format!("{} (r{revision})", text(&receipt["at"])),
+        None => text(&receipt["at"]),
+    };
+    let name = text(&receipt["name"]);
+    let mut lines = vec![match receipt["result"].as_str() {
+        Some("renamed") => format!(
+            "renamed bookmark \"{}\" to \"{name}\", at {at}",
+            text(&receipt["was"])
+        ),
+        Some("removed") => format!("removed bookmark \"{name}\"; it named {at}"),
+        _ => format!("bookmarked {at} as \"{name}\""),
+    }];
+    lines.extend(next::lines(&steps));
+    Said::out(lines)
+}
+
+/// The refusal for words beside --rename or --remove beyond the folder.
+const BOOKMARK_FLAG_WORDS: &str = "with --rename or --remove, only the world's folder comes \
+     before the flag, and the names follow it: localgpt world bookmark [<dir>] --rename <old> \
+     <new>, or localgpt world bookmark [<dir>] --remove <name>";
+
+/// The new bookmark's name: the last of `bookmark`'s words, the folder
+/// before it if one is given. One word that is a world folder is that folder
+/// with the name forgotten, refused saying so; a name that reads like a
+/// folder is given after the world's own folder (`<dir> harbour.world`).
+fn bookmark_name_word(words: &mut Vec<String>) -> Result<String> {
+    const USAGE: &str = "localgpt world bookmark [<dir>] <name> [--at <entry>]";
+    if let [word] = words.as_slice()
+        && live::is_package(Path::new(word))
+    {
+        bail!(
+            "name the bookmark: \"{word}\" is a folder with a manifest.json, so it was read as \
+             the world and no name is left. The name comes after the folder: localgpt world \
+             bookmark <dir> <name>. A bookmark to be called like a folder needs the world's own \
+             folder before it, as <dir>. Usage: {USAGE}"
+        );
+    }
+    words
+        .pop()
+        .ok_or_else(|| anyhow!("name the bookmark: {USAGE}"))
+}
+
+/// The entry a bookmark names, found as the authority finds it: from the
+/// open app's log when one holds the world, else from the package.
+async fn bookmark_entry(dir: &Path, name: &str) -> Result<String> {
+    let bookmarks: std::collections::BTreeMap<String, String> = match Api::holding(dir) {
+        Some(api) => serde_json::from_value(api.get("/log", &[]).await?.body["bookmarks"].clone())
+            .unwrap_or_default(),
+        None => LiveWorld::open(dir)
+            .map_err(|e| anyhow!("{e}"))?
+            .bookmarks(),
+    };
+    let found = live::bookmark_named(&bookmarks, name)
+        .map_err(|why| anyhow!("{why} (`localgpt world log` lists them)"))?;
+    Ok(bookmarks.get(&found).cloned().unwrap_or_default())
 }
 
 /// The world a command acts on: the folder given; else
@@ -1182,6 +1382,7 @@ fn offline_log(dir: &Path) -> Result<Value> {
     Ok(json!({
         "revision": live.revision(),
         "head": live.main_tip(),
+        "bookmarks": live.bookmarks(),
         "entries": entries,
     }))
 }
@@ -1257,13 +1458,39 @@ fn log_lines(log: &Value, last: Option<usize>) -> Vec<String> {
             if id.is_some() && id == current {
                 line += "  ← on screen";
             }
+            for name in bookmarks_on(log, id) {
+                line += &format!("  ← bookmark \"{name}\"");
+            }
             line
         })
         .collect();
     if let Some(n) = last {
         lines.drain(..lines.len().saturating_sub(n));
     }
+    // A bookmark whose entry the log no longer holds (another tool
+    // compacted it) is kept, and said once at the end.
+    let held: std::collections::HashSet<&str> =
+        entries.iter().filter_map(|e| e["id"].as_str()).collect();
+    for (name, id) in log["bookmarks"].as_object().into_iter().flatten() {
+        if id.as_str().is_none_or(|id| !held.contains(id)) {
+            lines.push(format!("bookmark \"{name}\" names no entry in this log"));
+        }
+    }
     lines
+}
+
+/// The bookmarks a log's top level names `id` by, in name order.
+fn bookmarks_on<'a>(log: &'a Value, id: Option<&str>) -> Vec<&'a str> {
+    let Some(id) = id else {
+        return Vec::new();
+    };
+    log["bookmarks"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, at)| at.as_str() == Some(id))
+        .map(|(name, _)| name.as_str())
+        .collect()
 }
 
 /// Every branch end, with its revision, the head marked — and, when a window
@@ -1301,6 +1528,9 @@ fn tips_lines(tips: &Value, log: &Value) -> Vec<String> {
             }
             if Some(tip) == on_screen {
                 line += "  ← on screen";
+            }
+            for name in bookmarks_on(log, Some(tip)) {
+                line += &format!("  ← bookmark \"{name}\"");
             }
             line
         })
@@ -1954,6 +2184,7 @@ mod tests {
                     dir: Some(dir.clone()),
                     at: Some(id.to_string()),
                     grouped: false,
+                    bookmark: None,
                     out: Out { json: true },
                 })
                 .await[0],
@@ -2316,6 +2547,7 @@ mod tests {
             dir: Some(dir.to_path_buf()),
             at: None,
             grouped,
+            bookmark: None,
             out: Out { json },
         }
     }
@@ -2357,6 +2589,7 @@ mod tests {
             dir: Some(dir.clone()),
             at: Some("base".into()),
             grouped: true,
+            bookmark: None,
             out: Out::default(),
         })
         .await;
@@ -2440,6 +2673,296 @@ mod tests {
         assert_eq!(
             refusal_lines(&json!({"result": "busy", "why": "a replay is running"})),
             ["busy: a replay is running"]
+        );
+    }
+
+    fn bookmark(dir: &Path, words: &[&str], at: Option<&str>) -> WorldCommands {
+        let mut all = vec![dir.to_string_lossy().into_owned()];
+        all.extend(words.iter().map(|w| w.to_string()));
+        WorldCommands::Bookmark {
+            words: all,
+            at: at.map(str::to_string),
+            rename: None,
+            remove: None,
+            out: Out::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_app_a_bookmark_is_made_listed_shown_renamed_and_removed() {
+        let dir = package("bookmarks");
+        submit(&dir, "lighthouse");
+        submit(&dir, "jetty");
+        let first = offline_log(&dir).unwrap()["entries"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let said = lines(bookmark(&dir, &["before the jetty"], Some(&first))).await;
+        assert_eq!(
+            said,
+            [
+                format!("bookmarked {first} (r1) as \"before the jetty\""),
+                // No window holds the world, so nothing to go to in it.
+                "Next: localgpt world log lists it beside its entry".to_string(),
+            ]
+        );
+        let log_now = lines(log(&dir)).await;
+        assert!(
+            log_now[0].ends_with("  ← bookmark \"before the jetty\""),
+            "{log_now:?}"
+        );
+        assert!(!log_now[1].contains("bookmark"), "{log_now:?}");
+        let tips_now = lines(tips(&dir)).await;
+        assert!(
+            !tips_now[0].contains("bookmark"),
+            "e1 is no tip: {tips_now:?}"
+        );
+
+        // show --bookmark is show --at its entry.
+        let by_name = lines(WorldCommands::Show {
+            dir: Some(dir.clone()),
+            at: None,
+            grouped: false,
+            bookmark: Some("before the jetty".into()),
+            out: Out { json: true },
+        })
+        .await;
+        let by_id = lines(WorldCommands::Show {
+            dir: Some(dir.clone()),
+            at: Some(first.clone()),
+            grouped: false,
+            bookmark: None,
+            out: Out { json: true },
+        })
+        .await;
+        assert_eq!(by_name, by_id);
+        let unknown = say(WorldCommands::Show {
+            dir: Some(dir.clone()),
+            at: None,
+            grouped: false,
+            bookmark: Some("nowhere".into()),
+            out: Out::default(),
+        })
+        .await;
+        assert!(unknown.is_err(), "{unknown:?}");
+
+        // The folder alone is a forgotten name: refused, nothing made. With
+        // the folder first, a name that reads like a folder is a name.
+        let forgotten = say(WorldCommands::Bookmark {
+            words: vec![dir.to_string_lossy().into_owned()],
+            at: None,
+            rename: None,
+            remove: None,
+            out: Out::default(),
+        })
+        .await
+        .map(|said| (said.out, said.err))
+        .unwrap_err()
+        .to_string();
+        // What happened, then the fix: the name after the folder.
+        assert!(
+            forgotten.starts_with(&format!(
+                "name the bookmark: \"{}\" is a folder with a manifest.json, so it was read as \
+                 the world and no name is left. The name comes after the folder: localgpt \
+                 world bookmark <dir> <name>.",
+                dir.display()
+            )),
+            "{forgotten}"
+        );
+        let before = LiveWorld::open(&dir).unwrap().bookmarks();
+        assert_eq!(before.len(), 1, "{before:?}");
+        // Beside --rename or --remove, a name before the flag is refused
+        // with what applies there, not taken for the folder.
+        for (rename, remove) in [
+            (Some(vec!["moat".to_string(), "keep".to_string()]), None),
+            (None, Some("moat".to_string())),
+        ] {
+            let refused = say(WorldCommands::Bookmark {
+                words: vec![dir.to_string_lossy().into_owned(), "moat".into()],
+                at: None,
+                rename,
+                remove,
+                out: Out::default(),
+            })
+            .await
+            .map(|said| (said.out, said.err))
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                refused,
+                "with --rename or --remove, only the world's folder comes before the flag, \
+                 and the names follow it: localgpt world bookmark [<dir>] --rename <old> <new>, \
+                 or localgpt world bookmark [<dir>] --remove <name>"
+            );
+            assert_eq!(LiveWorld::open(&dir).unwrap().bookmarks(), before);
+        }
+        let named = lines(bookmark(&dir, &["harbour.world"], None)).await;
+        assert!(named[0].ends_with("as \"harbour.world\""), "{named:?}");
+        lines(WorldCommands::Bookmark {
+            words: vec![dir.to_string_lossy().into_owned()],
+            at: None,
+            rename: None,
+            remove: Some("harbour.world".into()),
+            out: Out::default(),
+        })
+        .await;
+
+        // With no window, what is on screen is the head.
+        let current = lines(bookmark(&dir, &["now"], Some("current"))).await;
+        let head = offline_log(&dir).unwrap()["head"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            current[0].starts_with(&format!("bookmarked {head} (r2)")),
+            "{current:?}"
+        );
+
+        // Refused: main.
+        let refused = say(bookmark(&dir, &["main"], None)).await.unwrap();
+        assert!(refused.failed, "{refused:?}");
+        assert!(refused.err[0].contains("names the head"), "{refused:?}");
+
+        let renamed = lines(WorldCommands::Bookmark {
+            words: vec![dir.to_string_lossy().into_owned()],
+            at: None,
+            rename: Some(vec!["before the jetty".into(), "first light".into()]),
+            remove: None,
+            out: Out::default(),
+        })
+        .await;
+        assert_eq!(
+            renamed,
+            [format!(
+                "renamed bookmark \"before the jetty\" to \"first light\", at {first} (r1)"
+            )]
+        );
+        let removed = lines(WorldCommands::Bookmark {
+            words: vec![dir.to_string_lossy().into_owned()],
+            at: None,
+            rename: None,
+            remove: Some("first light".into()),
+            out: Out::default(),
+        })
+        .await;
+        assert_eq!(
+            removed,
+            [format!(
+                "removed bookmark \"first light\"; it named {first} (r1)"
+            )]
+        );
+
+        // A ref naming an entry the log does not hold is listed at the end.
+        let path = dir.join("package.json");
+        let mut package: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        package["refs"]["archived"] = json!("sha256:gone");
+        std::fs::write(&path, package.to_string()).unwrap();
+        let log_now = lines(log(&dir)).await;
+        assert_eq!(
+            log_now.last().unwrap(),
+            "bookmark \"archived\" names no entry in this log"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn with_the_window_at_the_base_a_bookmark_of_what_it_shows_is_refused_here() {
+        let app = fake_app(vec![(
+            "GET",
+            "/log",
+            200,
+            json!({"entries": [], "head": "sha256:aa", "current": null, "bookmarks": {}}),
+        )]);
+        let dir = app.dir.path().to_path_buf();
+        let refused = say(bookmark(&dir, &["start"], Some("current")))
+            .await
+            .map(|said| (said.out, said.err))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.starts_with("the window shows the base, the world before any edit"),
+            "{refused}"
+        );
+        let sent = app.sent.lock().unwrap();
+        assert!(
+            sent.iter().all(|s| s.method != "POST"),
+            "nothing is asked of the app"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_an_app_a_bookmark_is_its_and_goto_asks_for_it_by_name() {
+        let app = fake_app(vec![
+            (
+                "POST",
+                "/bookmark",
+                200,
+                json!({"result": "bookmarked", "name": "moat", "at": "sha256:aa",
+                       "revision": 3, "bookmarks": {"moat": "sha256:aa"}}),
+            ),
+            (
+                "POST",
+                "/goto",
+                200,
+                json!({"result": "sought", "tip": "sha256:aa", "revision": 3, "changes": []}),
+            ),
+            (
+                "GET",
+                "/log",
+                200,
+                json!({"entries": [], "head": "sha256:aa", "current": "sha256:bb", "bookmarks": {}}),
+            ),
+        ]);
+        let dir = app.dir.path().to_path_buf();
+        let said = lines(bookmark(&dir, &["moat"], None)).await;
+        assert_eq!(
+            said,
+            [
+                "bookmarked sha256:aa (r3) as \"moat\"",
+                "Next: localgpt world goto --bookmark \"moat\" shows it in the window",
+                "Next: localgpt world log lists it beside its entry",
+            ]
+        );
+        // The steps it names are real commands.
+        for step in next::read(&said.join("\n")) {
+            for name in next::names(&step) {
+                assert!(
+                    ["localgpt world goto", "localgpt world log"].contains(&name.as_str()),
+                    "{name}"
+                );
+            }
+        }
+        lines(WorldCommands::Goto {
+            dir: Some(dir.clone()),
+            tip: None,
+            bookmark: Some("moat".into()),
+            out: Out::default(),
+        })
+        .await;
+        let both = say(WorldCommands::Goto {
+            dir: Some(dir.clone()),
+            tip: Some("sha256:aa".into()),
+            bookmark: Some("moat".into()),
+            out: Out::default(),
+        })
+        .await;
+        assert!(both.is_err(), "an entry and a bookmark: {both:?}");
+        // `--at current` is the entry the window shows.
+        lines(bookmark(&dir, &["here"], Some("current"))).await;
+        let sent = app.sent.lock().unwrap();
+        let posted: Vec<(&str, &Value)> = sent
+            .iter()
+            .filter(|s| s.method == "POST")
+            .map(|s| (s.target.as_str(), &s.body))
+            .collect();
+        assert_eq!(
+            posted,
+            [
+                ("/bookmark", &json!({"name": "moat", "at": null})),
+                ("/goto", &json!({"bookmark": "moat"})),
+                ("/bookmark", &json!({"name": "here", "at": "sha256:bb"})),
+            ]
         );
     }
 
@@ -2643,6 +3166,7 @@ mod tests {
             dir: Some(dir.clone()),
             at: at.map(str::to_string),
             grouped: true,
+            bookmark: None,
             out: Out::default(),
         };
         let bounded = std::time::Duration::from_secs(5);
@@ -3287,6 +3811,120 @@ mod tests {
         }
     }
 
+    /// The words a bookmark is made from: one word that is no world folder
+    /// is the name, whatever it reads like, and leaves no folder (so the
+    /// world is found from where the command runs); of two, the last is
+    /// the name. A path that does not exist, and a folder that holds no
+    /// manifest, are both names.
+    #[test]
+    fn one_word_that_is_no_world_folder_is_the_bookmarks_name() {
+        let base = std::env::temp_dir().join(format!("lg-bookmark-word-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let missing = base.join("harbour.world");
+        let empty = base.join("empty.world");
+        std::fs::create_dir_all(&empty).unwrap();
+        for word in [&missing, &empty] {
+            let word = word.display().to_string();
+            let mut words = vec![word.clone()];
+            assert_eq!(bookmark_name_word(&mut words).unwrap(), word);
+            assert!(words.is_empty(), "{word}: no folder");
+        }
+        std::fs::remove_dir_all(&base).ok();
+        let mut words = vec!["w.world".to_string(), "moat".to_string()];
+        assert_eq!(bookmark_name_word(&mut words).unwrap(), "moat");
+        assert_eq!(words, ["w.world"]);
+        assert!(bookmark_name_word(&mut Vec::new()).is_err());
+    }
+
+    /// `bookmark` takes a folder and a name, or the folder alone beside
+    /// --rename (two names) or --remove; `goto` and `show` take --bookmark.
+    #[test]
+    fn a_bookmark_comes_off_the_command_line_with_its_folder_and_names() {
+        use super::super::{Cli, Commands};
+        use clap::Parser as _;
+
+        let world = |argv: &[&str]| match Cli::try_parse_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?}: {e}"))
+            .command
+        {
+            Commands::World { command } => command,
+            _ => panic!("{argv:?} is not `world`"),
+        };
+        let WorldCommands::Bookmark { words, at, .. } = world(&[
+            "localgpt",
+            "world",
+            "bookmark",
+            "w.world",
+            "before the moat",
+            "--at",
+            "sha256:aa",
+        ]) else {
+            panic!("not `bookmark`")
+        };
+        assert_eq!(words, ["w.world", "before the moat"]);
+        assert_eq!(at.as_deref(), Some("sha256:aa"));
+        let WorldCommands::Bookmark { words, rename, .. } =
+            world(&["localgpt", "world", "bookmark", "--rename", "old", "new"])
+        else {
+            panic!("not `bookmark`")
+        };
+        assert!(words.is_empty());
+        assert_eq!(rename.unwrap(), ["old", "new"]);
+        let WorldCommands::Bookmark { words, remove, .. } = world(&[
+            "localgpt", "world", "bookmark", "w.world", "--remove", "old",
+        ]) else {
+            panic!("not `bookmark`")
+        };
+        assert_eq!(
+            (words.as_slice(), remove.as_deref()),
+            (&["w.world".to_string()][..], Some("old"))
+        );
+        let WorldCommands::Goto {
+            dir, tip, bookmark, ..
+        } = world(&["localgpt", "world", "goto", "w.world", "--bookmark", "moat"])
+        else {
+            panic!("not `goto`")
+        };
+        assert_eq!(
+            (dir, tip, bookmark.as_deref()),
+            (Some(PathBuf::from("w.world")), None, Some("moat"))
+        );
+        // An entry and --bookmark with no folder: the entry is not read as
+        // the folder, and the two together are refused.
+        let goto = world(&[
+            "localgpt",
+            "world",
+            "goto",
+            "sha256:aa",
+            "--bookmark",
+            "moat",
+        ]);
+        let refused = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(say(goto))
+            .map(|said| (said.out, said.err))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(refused, "name an entry or --bookmark, not both");
+        let WorldCommands::Show { bookmark, .. } =
+            world(&["localgpt", "world", "show", "--bookmark", "moat"])
+        else {
+            panic!("not `show`")
+        };
+        assert_eq!(bookmark.as_deref(), Some("moat"));
+        for argv in [
+            &["localgpt", "world", "bookmark", "--rename", "only-one"][..],
+            &[
+                "localgpt", "world", "bookmark", "x", "--remove", "y", "--at", "z",
+            ],
+            &["localgpt", "world", "show", "--bookmark", "a", "--at", "b"],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
+
     /// A check must leave what it checks as it found it. An authority that
     /// opens a published package completes it — a base snapshot, the guide
     /// — which is right before a commit and wrong for `lint` run over
@@ -3435,6 +4073,7 @@ mod tests {
             dir: Some(dir.clone()),
             at: None,
             grouped: false,
+            bookmark: None,
             out: Out { json: true },
         })
         .await;

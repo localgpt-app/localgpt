@@ -40,7 +40,7 @@ localgpt world redo [<dir>] [--own] [--at <id>]   # take the newest undo back
 localgpt world log [<dir>] [--last <n>]       # every committed batch with ids, the head marked
                                               #   and how many entities the world holds at each: what show --at <id> counts
 localgpt world tips [<dir>]                   # every branch end, the head marked
-localgpt world show [<dir>] [--at <entry>] [--grouped]   # the world in a line per entity; --at current, <id> or base
+localgpt world show [<dir>] [--at <entry> | --bookmark <name>] [--grouped]   # the world in a line per entity; --at current, <id> or base
                                               #   --grouped: a line a group with its count and size, its members beneath
 localgpt world get [<dir>] <entity>…          # entities by name or id, as JSON: what a patch changes
 localgpt world verify [<dir>]                 # the fold of the log still equals the head; placed entities' meshes and textures match their hashes
@@ -53,9 +53,12 @@ localgpt world link [<dir>] [--at <entry>]    # the world as a link that opens i
 localgpt world screenshot [<dir>] [--time-s <seconds>] [--camera <entity>]   # a PNG of the open app's view, or of a moment through a camera
 localgpt world selection [<dir>]              # what the person has selected in the open app
 localgpt world goto [<dir>] <entry>           # show an entry in the open app's window; nothing is written
+localgpt world goto [<dir>] --bookmark <name> #   or the entry a bookmark names
+localgpt world bookmark [<dir>] <name> [--at <entry>]   # name a version (the head by default): it stays there while the head moves
+    --rename <old> <new> | --remove <name>    #   written to package.json alone, never the log; "main" is the head's and refused
 localgpt world proposals [<dir>]              # with review on, the batches waiting for the person
 localgpt world history [<dir>] [<rev>]        # the git history, when the world is in git
-localgpt world mcp [<dir>]                    # serve the open canvas's tools over stdio (submit, undo, log, tips, show, goto, verify, lint, find, shots, link, screenshot, selection)
+localgpt world mcp [<dir>]                    # serve the open canvas's tools over stdio (submit, undo, log, tips, show, goto, bookmark, verify, lint, find, shots, link, screenshot, selection)
 ```
 
 The folder is the first argument when it's given; else `$LOCALGPT_WORLD_DIR`, which the desktop app sets in its terminals; else the folder you're in, or the nearest one above it that is a world. A batch is JSON: `[op, …]` or `{"ops": [op, …]}`, inline, a file, or stdin, with the op kinds `SpawnEntity`, `ModifyEntity`, `DeleteEntity`, `SetEnvironment`, `SetCamera`, `ModifyWorld` (the world's scene-wide fields: its song, tours, environment) and `Batch`. Names bind wherever the format marks a reference and commit as ids; a refusal names the op and the reason, on stderr with exit status 1. The folder's `AGENTS.md` describes the same rules for an agent.

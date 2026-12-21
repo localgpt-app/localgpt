@@ -40,8 +40,9 @@ An open `.world` package's tools over stdio, forwarded to the app that has the w
 |------|--------------|
 | `world_submit` | Commit a batch of edit ops, whole or not at all (`ops`; `message`, `author`, `at`) |
 | `world_undo` | Take back the newest edit by appending its inverse (`author`, `at`) |
-| `world_log`, `world_tips` | The history, and where it ends: every branch tip, the head, the entry on screen |
-| `world_goto` | Show an entry in the app's window; nothing is written (`tip`) |
+| `world_log`, `world_tips` | The history, and where it ends: every branch tip, the head, the entry on screen; each entry's entity count and the bookmarks |
+| `world_goto` | Show an entry in the app's window; nothing is written (`tip`, or `bookmark` by name) |
+| `world_bookmark` | Name a version: a bookmark stays on its entry while the head moves, written to `package.json` alone (`name`; `at`, else the head; `rename_to`; `remove`) |
 | `world_verify` | Whether the fold of the log still equals the head, and the placed entities' meshes and textures their hashes |
 | `world_lint` | What each camera sees, in numbers, and what is probably a mistake, each finding with a stable `code` and a hint; nothing is rendered (`at`; `time_s` lints the world at that second and adds every entity's pose and each camera's position, direction and focus distance) |
 | `world_show` | What is in the world, as `localgpt world show` prints it: a line per entity; with `grouped`, grouped as the app's outliner groups them, each group's count and size in metres, its members beneath (`at`, `grouped`; `json`: the manifest, or with `grouped` the groups) |

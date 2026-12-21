@@ -64,6 +64,7 @@ fn tools(api: Api) -> Vec<Box<dyn Tool>> {
         Box::new(TipsTool(api.clone())),
         Box::new(ShowTool(api.clone())),
         Box::new(GotoTool(api.clone())),
+        Box::new(BookmarkTool(api.clone())),
         Box::new(VerifyTool(api.clone())),
         Box::new(LintTool(api.clone())),
         Box::new(ScreenshotTool(api.clone())),
@@ -121,7 +122,7 @@ macro_rules! simple_tool {
 simple_tool!(
     LogTool,
     "world_log",
-    "Every batch committed to this world, oldest first: its id, the entry it builds on (parent), revision, author, message and changes — and which entry is the head.",
+    "Every batch committed to this world, oldest first: its id, the entry it builds on (parent), revision, author, message, changes and how many entities the world holds there — which entry is the head, and the bookmarks (name to entry id).",
     GET,
     "/log"
 );
@@ -716,7 +717,8 @@ impl Tool for GotoTool {
             name: "world_goto".to_string(),
             description: "Show an entry of this world's history in the app's window — the person \
                  sees it. Nothing is written: this moves the view, not the world. Use it to \
-                 show a branch you made, or to look at an earlier state before a screenshot."
+                 show a branch you made, a version someone bookmarked, or an earlier state \
+                 before a screenshot. Give exactly one of `tip` and `bookmark`."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -724,9 +726,12 @@ impl Tool for GotoTool {
                     "tip": {
                         "type": ["string", "null"],
                         "description": "The entry's id (from world_tips or world_log), or null for the world before any entry."
+                    },
+                    "bookmark": {
+                        "type": "string",
+                        "description": "Or a bookmark's name (world_log lists them): the entry it names."
                     }
-                },
-                "required": ["tip"]
+                }
             }),
         }
     }
@@ -734,14 +739,119 @@ impl Tool for GotoTool {
     async fn execute(&self, arguments: &str) -> Result<String> {
         let args: Value = serde_json::from_str(arguments)
             .map_err(|e| anyhow::anyhow!("the arguments aren't JSON: {e}"))?;
-        let tip = match args.get("tip") {
-            Some(tip @ (Value::String(_) | Value::Null)) => tip.clone(),
-            _ => anyhow::bail!("`tip` is an entry id, or null for the base"),
-        };
+        let body = goto_body(&args)?;
         self.0
-            .call(reqwest::Method::POST, "/goto", Some(json!({"tip": tip})))
+            .call(reqwest::Method::POST, "/goto", Some(body))
             .await
     }
+}
+
+/// What `world_goto` posts: a tip or a bookmark, exactly one.
+fn goto_body(args: &Value) -> Result<Value> {
+    match (args.get("tip"), args.get("bookmark")) {
+        (Some(_), Some(_)) => anyhow::bail!("give `tip` or `bookmark`, not both"),
+        (None, None) => {
+            anyhow::bail!("give `tip` (an entry id, or null for the base) or `bookmark` (a name)")
+        }
+        (Some(tip @ (Value::String(_) | Value::Null)), None) => Ok(json!({ "tip": tip })),
+        (Some(_), None) => anyhow::bail!("`tip` is an entry id, or null for the base"),
+        (None, Some(Value::String(name))) => Ok(json!({ "bookmark": name })),
+        (None, Some(_)) => anyhow::bail!("`bookmark` is a bookmark's name"),
+    }
+}
+
+struct BookmarkTool(Api);
+
+#[async_trait]
+impl Tool for BookmarkTool {
+    fn name(&self) -> &str {
+        "world_bookmark"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "world_bookmark".to_string(),
+            description: "Name a version of this world so a person or an agent can come back to \
+                 it: a bookmark stays on its entry while the head moves. Written to \
+                 package.json alone, never the log, and the window's history panel shows it. \
+                 Give `name` (and `at`, else the head), or `name` with `rename_to`, or \
+                 `name` with `remove`."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The bookmark's name: 1 to 64 characters, not \"main\"."
+                    },
+                    "at": {
+                        "type": "string",
+                        "description": "The entry to name, an id from world_log; the head when absent."
+                    },
+                    "rename_to": {
+                        "type": "string",
+                        "description": "Give the bookmark `name` this name instead; it stays on its entry."
+                    },
+                    "remove": {
+                        "type": "boolean",
+                        "description": "Remove the bookmark `name`; its entry stays in the log."
+                    }
+                },
+                "required": ["name"]
+            }),
+        }
+    }
+
+    async fn execute(&self, arguments: &str) -> Result<String> {
+        let args: Value = serde_json::from_str(arguments)
+            .map_err(|e| anyhow::anyhow!("the arguments aren't JSON: {e}"))?;
+        let body = bookmark_body(&args)?;
+        let reply = self
+            .0
+            .call(reqwest::Method::POST, "/bookmark", Some(body))
+            .await?;
+        Ok(match serde_json::from_str::<Value>(&reply) {
+            Ok(receipt) => {
+                // The shim serves an open app, so going to it shows it.
+                let steps = next::after_bookmark(&receipt, next::Surface::Tool, true);
+                next::json(&receipt, &steps)
+            }
+            Err(_) => reply,
+        })
+    }
+}
+
+/// What `world_bookmark` posts to the app.
+fn bookmark_body(args: &Value) -> Result<Value> {
+    let Some(name) = args.get("name").and_then(Value::as_str) else {
+        anyhow::bail!("`name` is the bookmark's name");
+    };
+    // A member of the wrong type is refused, never read as absent: a
+    // `"remove": "true"` would otherwise make the bookmark it meant to
+    // remove. Null is absent, as a client that fills every field sends it.
+    let text = |key: &str| -> Result<Option<&str>> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(other) => anyhow::bail!("`{key}` is a string, not {other}"),
+        }
+    };
+    let rename_to = text("rename_to")?;
+    let at = text("at")?;
+    let remove = match args.get("remove") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(remove)) => *remove,
+        Some(other) => anyhow::bail!("`remove` is true or false, not {other}"),
+    };
+    Ok(match (rename_to, remove, at) {
+        (Some(_), true, _) => anyhow::bail!("rename or remove, not both"),
+        (Some(_), _, Some(_)) | (_, true, Some(_)) => {
+            anyhow::bail!("`at` is for a new bookmark; a rename or a remove keeps its entry")
+        }
+        (Some(to), false, None) => json!({ "rename": [name, to] }),
+        (None, true, None) => json!({ "remove": name }),
+        (None, false, at) => json!({ "name": name, "at": at }),
+    })
 }
 
 #[cfg(test)]
@@ -759,6 +869,147 @@ mod tests {
         )
     }
 
+    /// `AGENTS.md`'s table of the shim's tools lists each of them, and
+    /// nothing the shim does not serve.
+    #[test]
+    fn the_catalog_lists_every_tool_the_shim_serves() {
+        const CATALOG: &str = include_str!("../../../../AGENTS.md");
+        let mut cataloged: Vec<&str> = CATALOG
+            .lines()
+            .filter(|line| line.starts_with("| `world_"))
+            .flat_map(|line| {
+                let first = line.split('|').nth(1).unwrap_or_default();
+                first
+                    .split('`')
+                    .filter(|word| word.starts_with("world_"))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        cataloged.sort_unstable();
+        let tools = tools(api());
+        let mut served: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        served.sort_unstable();
+        assert_eq!(
+            cataloged, served,
+            "AGENTS.md's shim table and the shim's tools"
+        );
+    }
+
+    #[test]
+    fn goto_takes_a_tip_or_a_bookmark_and_never_both() {
+        assert_eq!(
+            goto_body(&json!({"tip": "e1"})).unwrap(),
+            json!({"tip": "e1"})
+        );
+        assert_eq!(
+            goto_body(&json!({"tip": null})).unwrap(),
+            json!({"tip": null})
+        );
+        assert_eq!(
+            goto_body(&json!({"bookmark": "moat"})).unwrap(),
+            json!({"bookmark": "moat"})
+        );
+        assert!(goto_body(&json!({"tip": "e1", "bookmark": "moat"})).is_err());
+        assert!(goto_body(&json!({})).is_err());
+    }
+
+    #[test]
+    fn a_bookmark_tool_call_is_the_apps_bookmark_body() {
+        assert_eq!(
+            bookmark_body(&json!({"name": "moat"})).unwrap(),
+            json!({"name": "moat", "at": null})
+        );
+        assert_eq!(
+            bookmark_body(&json!({"name": "moat", "at": "e1"})).unwrap(),
+            json!({"name": "moat", "at": "e1"})
+        );
+        assert_eq!(
+            bookmark_body(&json!({"name": "moat", "rename_to": "keep"})).unwrap(),
+            json!({"rename": ["moat", "keep"]})
+        );
+        assert_eq!(
+            bookmark_body(&json!({"name": "moat", "remove": true})).unwrap(),
+            json!({"remove": "moat"})
+        );
+        assert!(bookmark_body(&json!({"name": "moat", "remove": true, "rename_to": "x"})).is_err());
+        assert!(bookmark_body(&json!({"name": "moat", "remove": true, "at": "e1"})).is_err());
+        assert!(bookmark_body(&json!({})).is_err());
+        // A member of the wrong type is refused, saying which.
+        for (args, said) in [
+            (
+                json!({"name": "moat", "remove": "true"}),
+                "`remove` is true or false",
+            ),
+            (
+                json!({"name": "moat", "remove": 1}),
+                "`remove` is true or false",
+            ),
+            (
+                json!({"name": "moat", "rename_to": 5}),
+                "`rename_to` is a string",
+            ),
+            (json!({"name": "moat", "at": ["e1"]}), "`at` is a string"),
+        ] {
+            let refused = bookmark_body(&args).unwrap_err().to_string();
+            assert!(refused.starts_with(said), "{args}: {refused}");
+        }
+        assert_eq!(
+            bookmark_body(&json!({"name": "moat", "remove": false, "at": null})).unwrap(),
+            json!({"name": "moat", "at": null})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bookmark_the_app_refuses_reaches_the_agent_with_its_reason() {
+        use localgpt_world_agent::mcp::tool_result;
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+        let refusal = json!({"result": "rejected",
+                             "errors": ["\"moat\" already names 1a2b3c4 (r1): remove it first, or choose another name"]})
+        .to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let said = refusal.clone();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
+                said.len()
+            );
+        });
+        let tool = BookmarkTool(Api::new(
+            Endpoint {
+                url,
+                token: "t".into(),
+                pid: None,
+            },
+            PathBuf::from("/worlds/harbour.world"),
+        ));
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tool_result(&tool, &json!({"name": "moat"})),
+        )
+        .await
+        .expect("the app answered");
+        assert_eq!(answer["isError"], true, "{answer}");
+        let text = answer["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text, format!("Error: {refusal}"));
+    }
+
     #[test]
     fn every_tool_is_named_and_described_for_an_agent_that_has_not_been_told_about_worlds() {
         let tools = tools(api());
@@ -767,6 +1018,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "world_bookmark",
                 "world_find",
                 "world_goto",
                 "world_link",
