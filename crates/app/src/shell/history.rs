@@ -828,6 +828,65 @@ mod tests {
     }
 
     #[test]
+    fn a_hover_on_a_branch_row_says_its_count_against_the_version_it_builds_on() {
+        use std::sync::mpsc::channel;
+
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+
+        struct Panel {
+            history: History,
+            state: State,
+            end: ShellEnd,
+        }
+
+        let (asks, _asked) = channel();
+        let (_tell, events) = channel();
+        // e1 ← e2 on main; b1 branches from e1, and is drawn just above e2,
+        // which holds more than e1 does.
+        let rows = vec![
+            counted("e1", None, Some(2)),
+            HistoryRow {
+                head: true,
+                ..counted("e2", Some("e1"), Some(5))
+            },
+            HistoryRow {
+                tip: true,
+                ..counted("b1", Some("e1"), Some(3))
+            },
+        ];
+        let panel = Panel {
+            history: History::default(),
+            state: State {
+                history: Some(crate::shell::state::History {
+                    rows,
+                    current: Some("e2".into()),
+                    status: None,
+                    ..Default::default()
+                }),
+                ..State::default()
+            },
+            end: ShellEnd { events, asks },
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(360.0, 320.0))
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, panel: &mut Panel| {
+                    panel.history.ui(ui, &panel.state, &panel.end);
+                },
+                panel,
+            );
+        harness.run_steps(2);
+        harness.get_by_label("b1, 3 entities").hover();
+        // A frame is a quarter second: the tooltip's delay is past.
+        harness.run_steps(4);
+        // The tooltip's text is one label, all its lines together.
+        let _ = harness.get_by_label_contains("3 entities, 1 more than the version before");
+    }
+
+    #[test]
     fn a_rows_menu_bookmarks_it_and_renames_or_removes_each_bookmark_on_it() {
         let plain = row("a", None);
         assert_eq!(

@@ -864,6 +864,33 @@ fn a_ref_named_in_the_package_after_it_was_opened_survives_the_next_commits() {
     }
 }
 
+#[test]
+fn a_package_json_that_does_not_read_keeps_the_bookmarks_held_in_memory() {
+    let dir = temp("unreadable-package");
+    let mut live = LiveWorld::open(&dir).expect("open");
+    let e1 = live
+        .submit(&spawn("lighthouse"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+    live.bookmark("before the jetty", Some(&e1)).unwrap();
+
+    // Something else overwrites package.json with what is not JSON while
+    // this process holds the package.
+    std::fs::write(dir.join("package.json"), b"{ not json").unwrap();
+
+    let next = live.submit(&spawn("jetty"), "test", None);
+    assert!(next.is_ok(), "{:?}", next.err());
+    let refs = refs_on_disk(&dir);
+    assert_eq!(refs["before the jetty"], json!(e1), "{refs}");
+    // The commit wrote the file whole again: a fresh open reads it.
+    let reopened = LiveWorld::open(&dir).unwrap();
+    assert_eq!(reopened.bookmarks()["before the jetty"], e1);
+    assert_eq!(reopened.main_tip(), live.main_tip());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The files a bookmark must leave alone, as bytes.
 fn log_and_manifest(dir: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
     (

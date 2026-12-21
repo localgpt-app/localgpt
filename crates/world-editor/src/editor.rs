@@ -294,7 +294,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{linear_log, spawn_entry, world_with_cube};
+    use crate::test_support::{linear_log, move_entry, spawn_entry, world_with_cube};
     use openworldformat::history::EditOp;
 
     /// An entry as the authority would hand it over: ops already ingested,
@@ -531,5 +531,21 @@ mod tests {
             editor.entity_counts(),
             [Some(2), Some(3), Some(4), Some(3), Some(4)]
         );
+    }
+
+    #[test]
+    fn a_commit_taken_unconditionally_counts_its_own_entry_not_the_view_before_it() {
+        let mut editor = Editor::open(world_with_cube(), linear_log(2)).unwrap();
+        assert_eq!(editor.entity_counts(), [Some(2), Some(3)]);
+        assert_eq!(editor.doc().len(), 3, "e2 on screen");
+        // Built on e1, two entities, renaming the cube: two, not the three
+        // on screen when it is taken.
+        let mut renamed = move_entry(1, Some("c1"), 3);
+        renamed.parent = Some("e1".into());
+        editor.committed(renamed).unwrap();
+        assert_eq!(editor.doc().len(), 2, "c1 on screen");
+        let fresh = crate::counts::entity_counts(editor.cache.base(), editor.history());
+        assert_eq!(editor.entity_counts(), fresh.counts.as_slice());
+        assert_eq!(editor.entity_counts(), [Some(2), Some(3), Some(2)]);
     }
 }

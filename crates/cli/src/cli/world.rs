@@ -2205,6 +2205,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_entry_off_main_whose_fold_stops_is_logged_without_a_count() {
+        // The authority folds a batch on its parent before it appends it,
+        // so LocalGPT never writes such an entry. Another tool can: a line
+        // appended to ops.jsonl whose parent deleted the lighthouse and
+        // which deletes it again. The package still opens, since only the
+        // path to main has to fold.
+        let dir = package("log-stops");
+        submit(&dir, "lighthouse");
+        submit(&dir, "jetty");
+        let first = offline_log(&dir).unwrap()["entries"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        headless::run(
+            &dir,
+            WorldCommand::Submit {
+                batch: json!({"ops": [{"DeleteEntity": {"id": "lighthouse"}}]}),
+                author: "test".into(),
+                message: None,
+                at: Some(first),
+            },
+        )
+        .expect("a branch");
+        let log_path = dir.join("ops.jsonl");
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        let mut again: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        again["parent"] = again["id"].clone();
+        again["id"] = json!("a-line-another-tool-wrote");
+        again["revision"] = json!(again["revision"].as_u64().unwrap() + 1);
+        std::fs::write(&log_path, format!("{text}{again}\n")).unwrap();
+
+        let logged: Value = serde_json::from_str(
+            &lines(WorldCommands::Log {
+                dir: Some(dir.clone()),
+                last: None,
+                out: Out { json: true },
+            })
+            .await[0],
+        )
+        .unwrap();
+        let counts: Vec<&Value> = logged["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| &e["entities"])
+            .collect();
+        assert_eq!(
+            counts,
+            [&json!(1), &json!(2), &json!(0), &Value::Null],
+            "{logged}"
+        );
+        let text = lines(log(&dir)).await;
+        assert!(
+            text[3].contains("  — entities (no longer folds)"),
+            "{text:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn with_no_app_a_batch_commits_here_and_says_what_it_did() {
         let dir = package("offline");
         let said = say(WorldCommands::Submit {

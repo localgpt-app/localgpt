@@ -178,7 +178,13 @@ mod tests {
         for (n, id) in ["e1", "f1", "f2", "f3", "g1", "g2"].iter().enumerate() {
             assert_eq!(walk.counts[n], fold_len(&base, &entries, id), "{id}");
         }
-        assert!(walk.peak_documents <= 4, "{walk:?}");
+        // `peak_documents` is the longest the walk's list of documents still
+        // to apply grows, measured after each entry pushes its children (the
+        // walk's own count, not every document alive). Depth first, the most
+        // is f1, f2 and f3 waiting after e1: 3; g1 and g2 wait only once f3
+        // and f2 are walked, two at once. Breadth first, g1 and g2 would
+        // join f2 and f3 before either is walked: 4.
+        assert_eq!(walk.peak_documents, 3, "{walk:?}");
     }
 
     #[test]

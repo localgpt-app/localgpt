@@ -4190,6 +4190,110 @@ mod tests {
         }
     }
 
+    /// `git -C <dir> …`, which must succeed; its output.
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> Vec<u8> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@localgpt.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        out.stdout
+    }
+
+    /// Frames until the canvas says it followed a checkout, at most fourteen
+    /// (the guard looks every half second, a frame is 50 ms); then the
+    /// revision it followed to.
+    fn follow_to(canvas: &mut Canvas, revision: u64) {
+        canvas.live().status = None;
+        for _ in 0..14 {
+            canvas.frame();
+            let said = canvas.live().status.clone().unwrap_or_default();
+            if said.starts_with("git moved to") {
+                assert_eq!(canvas.live().view.revision(), revision, "{said}");
+                // The frame after: the rows are published.
+                canvas.frame();
+                return;
+            }
+        }
+        panic!("the checkout was not followed");
+    }
+
+    fn row_counts(canvas: &Canvas) -> Vec<Option<usize>> {
+        let rows = &canvas.app.world().resource::<LiveHistory>().rows;
+        rows.iter().map(|row| row.entities).collect()
+    }
+
+    #[test]
+    fn after_a_followed_checkout_the_rows_and_their_counts_are_the_checkouts() {
+        let mut canvas = Canvas::open_with(json!([{"id": 1, "name": "crate"}]), false, 0.0, true);
+        canvas.frame();
+        two_entries(&mut canvas);
+        canvas.frame();
+        assert_eq!(row_counts(&canvas), [Some(2), Some(3)]);
+        let dir = canvas.live().world.dir().to_path_buf();
+        git_in(&dir, &["checkout", "--quiet", "-b", "other", "HEAD~1"]);
+        follow_to(&mut canvas, 1);
+        assert_eq!(row_counts(&canvas), [Some(2)], "the rows of the checkout");
+    }
+
+    #[test]
+    fn an_entry_whose_fold_stops_has_no_count_in_the_log_or_its_row() {
+        // The authority never appends an entry that does not apply to its
+        // parent; a checkout can bring one in. Here another tool appended a
+        // line to ops.jsonl, on a branch off main, that deletes the crate its
+        // parent already deleted, and committed it.
+        let mut canvas = Canvas::open_with(json!([{"id": 1, "name": "crate"}]), false, 0.0, true);
+        canvas.frame();
+        let first = two_entries(&mut canvas);
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            &format!("at={first}"),
+            json!([{"DeleteEntity": {"id": 1}}]),
+        );
+        assert!(status < 300, "{body}");
+        canvas.frame();
+        let dir = canvas.live().world.dir().to_path_buf();
+        let log_path = dir.join("ops.jsonl");
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        let mut again: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        again["parent"] = again["id"].clone();
+        again["id"] = json!("a-line-another-tool-wrote");
+        again["revision"] = json!(again["revision"].as_u64().unwrap() + 1);
+        git_in(&dir, &["checkout", "--quiet", "-b", "other"]);
+        std::fs::write(&log_path, format!("{text}{again}\n")).unwrap();
+        git_in(
+            &dir,
+            &["commit", "--quiet", "-am", "a line from another tool"],
+        );
+        // Main is still the second entry: the package opens.
+        follow_to(&mut canvas, 2);
+        assert_eq!(canvas.live().view.history().len(), 4, "the checkout's log");
+
+        let (status, log) = canvas.call("GET", "/log", "", Value::Null);
+        assert_eq!(status, 200, "{log}");
+        let counts: Vec<&Value> = log["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| &entry["entities"])
+            .collect();
+        assert_eq!(
+            counts,
+            [&json!(2), &json!(3), &json!(1), &Value::Null],
+            "{log}"
+        );
+        assert_eq!(row_counts(&canvas), [Some(2), Some(3), Some(1), None]);
+    }
+
     /// The answer the window's name field reads: one per window ask,
     /// taken or refused, with its own reason, apart from the status.
     #[test]
