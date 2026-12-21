@@ -6084,6 +6084,7 @@ dependencies = [
  "tokio",
  "tower-http",
  "tracing",
+ "unicode-normalization",
  "uuid",
  "zip",
 ]

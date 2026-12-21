@@ -1168,6 +1168,328 @@ impl LiveWorld {
     }
 }
 
+/// The ref that names the head. Every other ref in `package.json` is a
+/// bookmark to LocalGPT, whoever wrote it.
+pub const MAIN_REF: &str = "main";
+
+/// The longest bookmark name LocalGPT writes, in characters after trimming.
+pub const BOOKMARK_MAX_CHARS: usize = 64;
+
+/// A name LocalGPT may write as a bookmark, as it would be stored: trimmed
+/// and in NFC. The format has no rule for ref names; this is LocalGPT's for
+/// the names it writes, and a ref another tool wrote is shown as it is.
+pub fn bookmark_name(name: &str) -> Result<String, String> {
+    use unicode_normalization::UnicodeNormalization;
+    let name: String = name.trim().nfc().collect();
+    if name.is_empty() {
+        return Err("a bookmark needs a name".into());
+    }
+    if name == MAIN_REF {
+        return Err(
+            "\"main\" names the head, and moves with it: a bookmark needs another name".into(),
+        );
+    }
+    let chars = name.chars().count();
+    if chars > BOOKMARK_MAX_CHARS {
+        return Err(format!(
+            "a bookmark's name is at most {BOOKMARK_MAX_CHARS} characters; this one has {chars}"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("a bookmark's name has no control characters (a tab, a newline)".into());
+    }
+    Ok(name)
+}
+
+/// Whether a bookmark another tool wrote as `existing` takes the name
+/// `name` (as [`bookmark_name`] stores it): the two read the same in NFC.
+pub fn bookmark_takes(existing: &str, name: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    existing.nfc().eq(name.chars())
+}
+
+/// The bookmark a person means by `name`, among `bookmarks` (name to entry
+/// id, `main` left out): exactly that name, else the one whose name reads
+/// the same in NFC — a name another tool wrote in another normal form.
+/// Refused with the reason: no bookmark has that name, or two or more read
+/// the same as it, and only their exact characters tell them apart.
+pub fn bookmark_named(bookmarks: &BTreeMap<String, String>, name: &str) -> Result<String, String> {
+    use unicode_normalization::UnicodeNormalization;
+    if name != MAIN_REF && bookmarks.contains_key(name) {
+        return Ok(name.to_string());
+    }
+    let wanted: String = name.trim().nfc().collect();
+    let alike: Vec<&String> = bookmarks
+        .keys()
+        .filter(|existing| existing.as_str() != MAIN_REF)
+        .filter(|existing| existing.nfc().collect::<String>() == wanted)
+        .collect();
+    match alike.as_slice() {
+        [found] => Ok((*found).clone()),
+        [] => Err(format!("no bookmark named \"{name}\"")),
+        several => Err(format!(
+            "{} bookmarks read the same as \"{name}\", written with different characters \
+             (another tool wrote them): name one exactly as `localgpt world log` prints it",
+            several.len()
+        )),
+    }
+}
+
+/// What a bookmark change did, for its receipt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bookmarked {
+    /// "bookmarked", "renamed" or "removed".
+    pub result: &'static str,
+    /// The bookmark's name as written (after a rename, the new one).
+    pub name: String,
+    /// The name it had before a rename.
+    pub was: Option<String>,
+    /// The entry it names (for a remove, the one it named).
+    pub at: String,
+    /// That entry's revision, when the log holds it.
+    pub revision: Option<u64>,
+    /// Every bookmark the package names afterwards, name to entry id.
+    pub bookmarks: BTreeMap<String, String>,
+}
+
+/// The reply to a bookmark change: the open app's to `POST /bookmark`, and
+/// `localgpt world bookmark`'s when no app has the world.
+pub fn bookmark_receipt(done: &Bookmarked) -> Value {
+    let mut receipt = json!({
+        "result": done.result,
+        "name": done.name,
+        "at": done.at,
+        "revision": done.revision,
+        "bookmarks": done.bookmarks,
+    });
+    if let Some(was) = &done.was {
+        receipt["was"] = json!(was);
+    }
+    receipt
+}
+
+/// An entry id as a person reads it: a content hash's first seven.
+fn short_id(id: &str) -> &str {
+    match id.strip_prefix("sha256:") {
+        Some(hash) => hash.get(..7).unwrap_or(hash),
+        None => id,
+    }
+}
+
+/// Bookmarks: refs in `package.json` that name a version and stay there.
+///
+/// A bookmark is written to `package.json` alone and appends nothing to the
+/// log ("refs are pointers, never data"); `manifest.json` and its hashes are
+/// left as they are. Each change first takes the refs the file holds now,
+/// so a ref another process wrote is kept, and changes that one key.
+impl LiveWorld {
+    /// Every bookmark: each ref but `main`, name to entry id.
+    pub fn bookmarks(&self) -> BTreeMap<String, String> {
+        self.meta
+            .refs
+            .iter()
+            .filter(|(name, _)| name.as_str() != MAIN_REF)
+            .map(|(name, id)| (name.clone(), id.clone()))
+            .collect()
+    }
+
+    /// Name the entry `at` (the head when `None`) as `name`.
+    pub fn bookmark(&mut self, name: &str, at: Option<&str>) -> Result<Bookmarked, Rejected> {
+        let name = bookmark_name(name).map_err(Rejected::one)?;
+        let (at, revision) = self.bookmark_target(at)?;
+        self.take_refs_on_disk();
+        self.refuse_taken(&name, None)?;
+        let mut refs = self.meta.refs.clone();
+        refs.insert(name.clone(), at.clone());
+        self.commit_refs(refs, &format!("bookmark \"{name}\""))?;
+        Ok(self.bookmarked("bookmarked", name, None, at, Some(revision)))
+    }
+
+    /// Give the bookmark `from` the name `to`; it stays on its entry.
+    pub fn rename_bookmark(&mut self, from: &str, to: &str) -> Result<Bookmarked, Rejected> {
+        let to = bookmark_name(to).map_err(Rejected::one)?;
+        self.take_refs_on_disk();
+        let from = self.find_bookmark(from)?;
+        self.refuse_taken(&to, Some(&from))?;
+        let mut refs = self.meta.refs.clone();
+        let at = refs.remove(&from).unwrap_or_default();
+        refs.insert(to.clone(), at.clone());
+        self.commit_refs(refs, &format!("rename bookmark \"{from}\" to \"{to}\""))?;
+        let revision = self.revision_of(&at);
+        Ok(self.bookmarked("renamed", to, Some(from), at, revision))
+    }
+
+    /// Remove the bookmark `name`. The entry it named stays in the log.
+    pub fn remove_bookmark(&mut self, name: &str) -> Result<Bookmarked, Rejected> {
+        self.take_refs_on_disk();
+        let name = self.find_bookmark(name)?;
+        let mut refs = self.meta.refs.clone();
+        let at = refs.remove(&name).unwrap_or_default();
+        self.commit_refs(refs, &format!("remove bookmark \"{name}\""))?;
+        let revision = self.revision_of(&at);
+        Ok(self.bookmarked("removed", name, None, at, revision))
+    }
+
+    fn bookmarked(
+        &self,
+        result: &'static str,
+        name: String,
+        was: Option<String>,
+        at: String,
+        revision: Option<u64>,
+    ) -> Bookmarked {
+        Bookmarked {
+            result,
+            name,
+            was,
+            at,
+            revision,
+            bookmarks: self.bookmarks(),
+        }
+    }
+
+    fn revision_of(&self, id: &str) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|e| e.id.as_deref() == Some(id))
+            .map(|e| e.revision)
+    }
+
+    /// The entry a new bookmark names: one the log holds, by its own id.
+    fn bookmark_target(&self, at: Option<&str>) -> Result<(String, u64), Rejected> {
+        let base = || Rejected::one("a bookmark names an entry, and the base is none");
+        let id = match at {
+            Some(id) => id.to_string(),
+            None => self.main_tip().ok_or_else(base)?,
+        };
+        if let Some(revision) = self.revision_of(&id) {
+            return Ok((id, revision));
+        }
+        let synthesized = self
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(n, e)| entry_id(n, e) == id);
+        Err(if synthesized {
+            Rejected::one(format!(
+                "entry '{id}' has no id (it predates ids), and a ref may only name one — \
+                 bookmark a newer entry"
+            ))
+        } else if matches!(id.as_str(), "base" | "null") {
+            base()
+        } else {
+            Rejected::one(format!("no entry '{id}' in this log to bookmark"))
+        })
+    }
+
+    /// The bookmark a person means by `name`: the ref of exactly that name,
+    /// else the one ref whose name reads the same in NFC (a name another
+    /// tool wrote in another normal form).
+    fn find_bookmark(&self, name: &str) -> Result<String, Rejected> {
+        if name == MAIN_REF {
+            return Err(Rejected::one(
+                "\"main\" names the head, not a bookmark: it is not renamed or removed",
+            ));
+        }
+        bookmark_named(&self.bookmarks(), name).map_err(Rejected::one)
+    }
+
+    /// The entry the bookmark `name` names, found as a rename or a remove
+    /// finds it; refused with [`bookmark_named`]'s reason. The entry may be
+    /// one the log no longer holds (another tool compacted it).
+    pub fn bookmark_at(&self, name: &str) -> Result<String, String> {
+        let name = bookmark_named(&self.bookmarks(), name)?;
+        Ok(self.meta.refs.get(&name).cloned().unwrap_or_default())
+    }
+
+    /// Refuse a name another bookmark already has, read in NFC, saying
+    /// where that one points. `except` is the bookmark being renamed.
+    fn refuse_taken(&self, name: &str, except: Option<&str>) -> Result<(), Rejected> {
+        let taken = self.bookmarks().into_iter().find(|(existing, _)| {
+            Some(existing.as_str()) != except && bookmark_takes(existing, name)
+        });
+        match taken {
+            Some((_, id)) => {
+                let revision = self
+                    .revision_of(&id)
+                    .map_or_else(String::new, |r| format!(" (r{r})"));
+                Err(Rejected::one(format!(
+                    "\"{name}\" already names {}{revision}: remove it first, or choose another name",
+                    short_id(&id)
+                )))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Make `refs` the package's: `package.json` written alone — no log
+    /// entry, no `manifest.json` — and, in git, committed alone. The
+    /// recorded git head moves with the commit, so the app does not read
+    /// its own commit as a checkout and follow it back to the head.
+    ///
+    /// All or nothing: when a step is refused (a `pre-commit` hook, a
+    /// stale `index.lock`), the refs in memory, the file's bytes and git's
+    /// index entry for it are put back as they were. Refused outright while
+    /// git's `HEAD` has moved since the package was read: the meta held is
+    /// the old checkout's, and writing it would put it over the new one.
+    fn commit_refs(
+        &mut self,
+        refs: BTreeMap<String, String>,
+        subject: &str,
+    ) -> Result<(), Rejected> {
+        let failed = |e: LiveError| Rejected::one(format!("couldn't write the package: {e}"));
+        if self.git_moved() {
+            return Err(Rejected::one(
+                "git's checkout moved since this package was read: the bookmark waits \
+                 until the canvas has followed it",
+            ));
+        }
+        let in_git = self.is_git();
+        let meta = self.meta.clone();
+        let file = std::fs::read(self.dir.join(PACKAGE)).ok();
+        let staged = if in_git {
+            Some(git(&self.dir, &["ls-files", "--stage", "--", PACKAGE]).map_err(failed)?)
+        } else {
+            None
+        };
+        self.meta.refs = refs;
+        let written = self.write_meta().and_then(|()| {
+            if in_git {
+                git(&self.dir, &["add", "--", PACKAGE])?;
+                git(
+                    &self.dir,
+                    &["commit", "--quiet", "-m", subject, "--", PACKAGE],
+                )?;
+            }
+            Ok(())
+        });
+        if let Err(e) = written {
+            self.meta = meta;
+            let path = self.dir.join(PACKAGE);
+            let _ = match &file {
+                Some(bytes) => write_atomic(&path, bytes),
+                None => std::fs::remove_file(&path),
+            };
+            if let Some(staged) = staged {
+                restage(&self.dir, &staged);
+            }
+            return Err(failed(e));
+        }
+        if in_git {
+            self.git_head = read_git_head(&self.dir);
+        }
+        Ok(())
+    }
+
+    /// `package.json` as held, with `updated_ms` refreshed: the hashes stay,
+    /// since neither the log nor `manifest.json` changed.
+    fn write_meta(&mut self) -> Result<(), LiveError> {
+        self.meta.updated_ms = now_ms();
+        write_atomic(&self.dir.join(PACKAGE), to_pretty(&self.meta)?.as_bytes())?;
+        Ok(())
+    }
+}
+
 /// The state one batch builds up as its ops come in.
 struct Ingest {
     dir: PathBuf,
@@ -1938,6 +2260,30 @@ fn read_git_head(dir: &Path) -> Option<String> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     })
+}
+
+/// Put git's index entry for `package.json` back as `git ls-files --stage`
+/// printed it (`<mode> <hash> <stage>\t<path>`), or out of the index when
+/// it printed nothing. Best effort: it runs after a refusal.
+fn restage(dir: &Path, staged: &str) {
+    let entry = staged.lines().next().and_then(|line| {
+        let (fields, _) = line.split_once('\t')?;
+        let mut fields = fields.split_whitespace();
+        Some((fields.next()?.to_string(), fields.next()?.to_string()))
+    });
+    let _ = match entry {
+        Some((mode, hash)) => git(
+            dir,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("{mode},{hash},{PACKAGE}"),
+            ],
+        ),
+        // Out of the index whatever it holds: `git rm --cached` refuses an
+        // entry that matches neither the file (put back already) nor HEAD.
+        None => git(dir, &["update-index", "--force-remove", "--", PACKAGE]),
+    };
 }
 
 /// Run git in the package; its error output becomes the error.

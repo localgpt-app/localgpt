@@ -67,15 +67,29 @@ pub enum Command {
     Verify,
     /// The git history, when the package is in git.
     History { rev: Option<String> },
+    /// Make, rename or remove a bookmark: a ref in `package.json` that names
+    /// a version and stays there.
+    Bookmark(BookmarkChange),
+}
+
+/// What a [`Command::Bookmark`] does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BookmarkChange {
+    /// Name an entry (`None`: the head).
+    Make { name: String, at: Option<String> },
+    /// Give a bookmark another name; it stays on its entry.
+    Rename { from: String, to: String },
+    /// Remove a bookmark; its entry stays in the log.
+    Remove { name: String },
 }
 
 impl Command {
-    /// True when this would append to the log, and so needs the folder to
+    /// True when this would write the package, and so needs the folder to
     /// itself.
     pub fn writes(&self) -> bool {
         matches!(
             self,
-            Self::Submit { .. } | Self::Undo { .. } | Self::Redo { .. }
+            Self::Submit { .. } | Self::Undo { .. } | Self::Redo { .. } | Self::Bookmark(_)
         )
     }
 }
@@ -196,6 +210,7 @@ pub fn run(dir: &Path, command: Command) -> Result<Report, HeadlessError> {
             send_to: match command {
                 Command::Undo { .. } => "undo".into(),
                 Command::Redo { .. } => "redo".into(),
+                Command::Bookmark(_) => "bookmark".into(),
                 _ => "ops".into(),
             },
         });
@@ -259,6 +274,19 @@ pub fn run(dir: &Path, command: Command) -> Result<Report, HeadlessError> {
                 Err(refused) => Err(HeadlessError::Refused(refused.errors)),
             }
         }
+        Command::Bookmark(change) => {
+            let mut world = LiveWorld::open(dir)?;
+            let done = match &change {
+                BookmarkChange::Make { name, at } => world.bookmark(name, at.as_deref()),
+                BookmarkChange::Rename { from, to } => world.rename_bookmark(from, to),
+                BookmarkChange::Remove { name } => world.remove_bookmark(name),
+            }
+            .map_err(|refused| HeadlessError::Refused(refused.errors))?;
+            Ok(Report {
+                lines: vec![bookmark_line(&done)],
+                receipt: Some(live::bookmark_receipt(&done)),
+            })
+        }
         Command::Undo { author, at, own } => take_back(dir, &author, at.as_deref(), own, false),
         Command::Redo { author, at, own } => take_back(dir, &author, at.as_deref(), own, true),
         Command::Log => {
@@ -310,6 +338,21 @@ pub fn run(dir: &Path, command: Command) -> Result<Report, HeadlessError> {
                     .collect(),
             })
         }
+    }
+}
+
+/// What a bookmark change did, in a line.
+fn bookmark_line(done: &live::Bookmarked) -> String {
+    let at = match done.revision {
+        Some(revision) => format!("{} (r{revision})", done.at),
+        None => done.at.clone(),
+    };
+    match (done.result, &done.was) {
+        ("renamed", Some(was)) => {
+            format!("renamed bookmark \"{was}\" to \"{}\", at {at}", done.name)
+        }
+        ("removed", _) => format!("removed bookmark \"{}\"; it named {at}", done.name),
+        _ => format!("bookmarked {at} as \"{}\"", done.name),
     }
 }
 

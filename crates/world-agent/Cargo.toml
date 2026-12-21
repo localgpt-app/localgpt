@@ -30,6 +30,8 @@ localgpt-world-sync = { workspace = true }
 openworldformat = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# A bookmark name LocalGPT writes is stored in NFC, and compared in it.
+unicode-normalization = "0.1.25"
 # A refused op says where in it the wrong value is, as a JSON pointer.
 serde_path_to_error = "0.1"
 tracing = { workspace = true }

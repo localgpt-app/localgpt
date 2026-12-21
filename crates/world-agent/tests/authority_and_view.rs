@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 
 use localgpt_world_agent::headless::{self, Command};
-use localgpt_world_agent::live::LiveWorld;
+use localgpt_world_agent::live::{Bookmarked, LiveWorld, Rejected};
 use localgpt_world_editor::Editor;
 use serde_json::json;
 
@@ -862,4 +862,499 @@ fn a_ref_named_in_the_package_after_it_was_opened_survives_the_next_commits() {
         assert_eq!(refs["main"].as_str(), live.main_tip().as_deref());
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+/// The files a bookmark must leave alone, as bytes.
+fn log_and_manifest(dir: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    (
+        std::fs::read(dir.join("ops.jsonl")).unwrap(),
+        std::fs::read(dir.join("manifest.json")).unwrap(),
+    )
+}
+
+#[test]
+fn a_bookmark_stays_on_its_version_while_main_moves_and_a_branch_grows_from_it() {
+    let dir = temp("bookmark");
+    let mut live = LiveWorld::open(&dir).expect("open");
+    let e1 = live
+        .submit(&spawn("lighthouse"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+    let e2 = live
+        .submit(&spawn("jetty"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+
+    let files = log_and_manifest(&dir);
+    let done = live.bookmark("  before the jetty ", Some(&e1)).unwrap();
+    assert_eq!(done.name, "before the jetty", "stored trimmed");
+    assert_eq!((done.at.as_str(), done.revision), (e1.as_str(), Some(1)));
+    assert_eq!(
+        log_and_manifest(&dir),
+        files,
+        "a bookmark appends no entry and leaves manifest.json's bytes"
+    );
+    // The head by default.
+    live.bookmark("jetty", None).unwrap();
+    assert_eq!(refs_on_disk(&dir)["jetty"], json!(e2));
+    // Read back by a fresh open.
+    let reopened = LiveWorld::open(&dir).unwrap();
+    assert_eq!(reopened.bookmarks()["before the jetty"], e1);
+    drop(reopened);
+
+    // A commit to main moves main, not a bookmark; a branch off the
+    // bookmarked entry leaves it there too.
+    let e3 = live
+        .submit(&spawn("buoy"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+    live.submit_at(Some(&e1), &spawn("bell"), "test", None)
+        .unwrap();
+    let refs = refs_on_disk(&dir);
+    assert_eq!(refs["before the jetty"], json!(e1), "{refs}");
+    assert_eq!(refs["jetty"], json!(e2), "{refs}");
+    assert_eq!(refs["main"], json!(e3), "{refs}");
+
+    // Renamed, it stays on its entry; removed, its entry stays in the log.
+    let renamed = live.rename_bookmark("jetty", "the jetty").unwrap();
+    assert_eq!(
+        (renamed.was.as_deref(), renamed.at.as_str()),
+        (Some("jetty"), e2.as_str())
+    );
+    let removed = live.remove_bookmark("the jetty").unwrap();
+    assert_eq!(removed.at, e2);
+    let refs = refs_on_disk(&dir);
+    assert!(
+        refs.get("jetty").is_none() && refs.get("the jetty").is_none(),
+        "{refs}"
+    );
+    assert!(live.entries().iter().any(|e| e.id.as_deref() == Some(&e2)));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_bookmark_is_refused_a_name_it_cannot_have_and_an_entry_it_cannot_name() {
+    let dir = temp("bookmark-refused");
+    let mut live = LiveWorld::open(&dir).expect("open");
+    let refused = |result: Result<_, localgpt_world_agent::live::Rejected>| match result {
+        Ok(done) => panic!("not refused: {done:?}"),
+        Err(rejected) => rejected.errors.join("; "),
+    };
+    // The base, before any entry.
+    assert!(refused(live.bookmark("start", None)).contains("the base is none"));
+    let e1 = live
+        .submit(&spawn("lighthouse"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+    assert!(refused(live.bookmark("main", None)).contains("names the head"));
+    assert!(refused(live.bookmark("   ", None)).contains("needs a name"));
+    assert!(refused(live.bookmark(&"a".repeat(65), None)).contains("at most 64"));
+    live.bookmark(&"a".repeat(64), None).expect("64 is allowed");
+    // Characters, not bytes: 64 of a two-byte letter are taken, 65 not.
+    live.bookmark(&"é".repeat(64), None)
+        .expect("64 characters of two bytes each");
+    assert!(refused(live.bookmark(&"é".repeat(65), None)).contains("this one has 65"));
+    assert!(refused(live.bookmark("one\ttwo", None)).contains("control"));
+    assert!(refused(live.bookmark("x", Some("nope"))).contains("no entry 'nope'"));
+    assert!(refused(live.bookmark("x", Some("base"))).contains("the base is none"));
+    // Taken: the same name in another normal form, saying where it points.
+    live.bookmark("café", None).unwrap();
+    let taken = refused(live.bookmark("cafe\u{301}", None));
+    let short = &e1["sha256:".len().."sha256:".len() + 7];
+    assert_eq!(
+        taken,
+        format!("\"café\" already names {short} (r1): remove it first, or choose another name")
+    );
+    // Main is not a bookmark to rename or remove.
+    assert!(refused(live.remove_bookmark("main")).contains("not a bookmark"));
+    assert!(refused(live.rename_bookmark("main", "trunk")).contains("not a bookmark"));
+    assert!(refused(live.remove_bookmark("nothing")).contains("no bookmark named"));
+    std::fs::remove_dir_all(&dir).ok();
+
+    // An entry without an id (a log written before ids) cannot be named.
+    let dir = temp("bookmark-line");
+    headless::run(
+        &dir,
+        Command::Submit {
+            batch: spawn("old"),
+            author: "old".into(),
+            message: None,
+            at: None,
+        },
+    )
+    .unwrap();
+    let log = dir.join("ops.jsonl");
+    let mut entry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&log).unwrap()).unwrap();
+    entry.as_object_mut().unwrap().remove("id");
+    std::fs::write(&log, format!("{entry}\n")).unwrap();
+    let mut live = LiveWorld::open(&dir).expect("an old log opens");
+    assert_eq!(live.entries().len(), 1, "the old entry reads");
+    let said = refused(live.bookmark("old", Some("line-0")));
+    assert!(said.contains("has no id"), "{said}");
+    assert!(refused(live.bookmark("old", None)).contains("has no id"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_rename_is_refused_the_names_a_bookmark_is_refused() {
+    let dir = temp("bookmark-rename");
+    let mut live = LiveWorld::open(&dir).expect("open");
+    let refused = |result: Result<_, localgpt_world_agent::live::Rejected>| match result {
+        Ok(done) => panic!("not refused: {done:?}"),
+        Err(rejected) => rejected.errors.join("; "),
+    };
+    let e1 = live
+        .submit(&spawn("lighthouse"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+    live.submit(&spawn("jetty"), "test", None).unwrap();
+    live.bookmark("café", Some(&e1)).unwrap();
+    live.bookmark("jetty", None).unwrap();
+    let before = refs_on_disk(&dir);
+    let short = &e1["sha256:".len().."sha256:".len() + 7];
+    // Onto a name another bookmark holds, as written and in another form.
+    assert_eq!(
+        refused(live.rename_bookmark("jetty", "café")),
+        format!("\"café\" already names {short} (r1): remove it first, or choose another name")
+    );
+    assert!(refused(live.rename_bookmark("jetty", "cafe\u{301}")).contains("already names"));
+    // Onto the head's name, or one too long.
+    assert!(refused(live.rename_bookmark("jetty", "main")).contains("names the head"));
+    assert!(refused(live.rename_bookmark("jetty", &"a".repeat(65))).contains("at most 64"));
+    assert_eq!(refs_on_disk(&dir), before, "nothing written");
+    // Onto its own name in another form: its own, not another's.
+    live.rename_bookmark("café", "cafe\u{301}").unwrap();
+    assert_eq!(live.bookmarks()["café"], e1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn two_bookmarks_that_read_the_same_are_asked_for_by_their_exact_characters() {
+    let dir = temp("bookmark-alike");
+    let mut live = LiveWorld::open(&dir).expect("open");
+    let e1 = live
+        .submit(&spawn("lighthouse"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+    let e2 = live
+        .submit(&spawn("jetty"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+    // Another tool wrote "Å" twice: the angstrom sign and A with a ring
+    // above, which both read as U+00C5 in NFC.
+    let (sign, combined) = ("\u{212B}", "A\u{30A}");
+    name_ref_on_disk(&dir, sign, &e1);
+    name_ref_on_disk(&dir, combined, &e2);
+    live.bookmark("jetty", None).unwrap();
+    // The name they read as is taken, made or renamed onto, in any form.
+    let taken = |result: Result<Bookmarked, Rejected>| match result {
+        Ok(done) => panic!("not refused: {done:?}"),
+        Err(rejected) => rejected.errors.join("; "),
+    };
+    assert!(taken(live.bookmark("\u{C5}", None)).contains("already names"));
+    assert!(taken(live.rename_bookmark("jetty", "\u{C5}")).contains("already names"));
+    // Asked for in the third spelling, neither is guessed at.
+    let said = match live.remove_bookmark("\u{C5}") {
+        Ok(done) => panic!("not refused: {done:?}"),
+        Err(rejected) => rejected.errors.join("; "),
+    };
+    assert_eq!(
+        said,
+        "2 bookmarks read the same as \"\u{C5}\", written with different characters \
+         (another tool wrote them): name one exactly as `localgpt world log` prints it"
+    );
+    assert_eq!(live.bookmark_at("\u{C5}"), Err(said));
+    // Each answers to its own characters.
+    assert_eq!(live.bookmark_at(sign).as_deref(), Ok(e1.as_str()));
+    assert_eq!(live.bookmark_at(combined).as_deref(), Ok(e2.as_str()));
+    live.remove_bookmark(sign).unwrap();
+    // One left that reads so: found in any spelling.
+    assert_eq!(live.bookmark_at("\u{C5}").as_deref(), Ok(e2.as_str()));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn in_git_a_bookmark_git_refuses_leaves_the_refs_the_file_and_the_index_as_they_were() {
+    let dir = temp("bookmark-hook");
+    headless::run(&dir, Command::Init { git: true }).expect("init git");
+    let mut live = LiveWorld::open(&dir).expect("open");
+    let e1 = live
+        .submit(&spawn("lighthouse"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+    live.bookmark("kept", Some(&e1)).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // A hook that refuses every commit, at once.
+    let hook = dir.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let held = |live: &LiveWorld| {
+        (
+            live.bookmarks(),
+            std::fs::read_to_string(dir.join("package.json")).unwrap(),
+            git(&["ls-files", "--stage", "--", "package.json"]),
+            git(&["diff", "--cached", "--name-only"]),
+        )
+    };
+    let before = held(&live);
+    assert!(before.3.is_empty(), "nothing staged: {}", before.3);
+    let commits = git(&["rev-list", "--count", "HEAD"]);
+    type Change = fn(&mut LiveWorld) -> Result<Bookmarked, Rejected>;
+    let changes: [(&str, Change); 3] = [
+        ("make", |live| live.bookmark("new", None)),
+        ("rename", |live| live.rename_bookmark("kept", "other")),
+        ("remove", |live| live.remove_bookmark("kept")),
+    ];
+    for (what, change) in changes {
+        let said = match change(&mut live) {
+            Ok(done) => panic!("{what}: not refused: {done:?}"),
+            Err(rejected) => rejected.errors.join("; "),
+        };
+        // The words only the commit step gives: the hook refused it.
+        assert!(
+            said.contains("couldn't write the package: git commit"),
+            "{what}: {said}"
+        );
+        assert_eq!(held(&live), before, "{what}: all or nothing");
+    }
+    assert_eq!(git(&["rev-list", "--count", "HEAD"]), commits);
+    // The next commit takes no refused bookmark along.
+    std::fs::remove_file(&hook).unwrap();
+    live.submit(&spawn("jetty"), "test", None).unwrap();
+    let refs = refs_on_disk(&dir);
+    assert_eq!(refs["kept"], json!(e1), "{refs}");
+    assert!(
+        refs.get("new").is_none() && refs.get("other").is_none(),
+        "{refs}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn in_git_a_refused_bookmark_leaves_package_json_out_of_an_index_that_never_held_it() {
+    // A person's own `git init`, nothing committed: git holds no entry
+    // for package.json.
+    let dir = temp("bookmark-untracked");
+    let mut live = LiveWorld::open(&dir).expect("open");
+    live.submit(&spawn("lighthouse"), "test", None).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "--quiet"]);
+    let hook = dir.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut live = LiveWorld::open(&dir).expect("open in git");
+    assert!(git(&["ls-files", "--stage", "--", "package.json"]).is_empty());
+    let bytes = std::fs::read(dir.join("package.json")).unwrap();
+    let said = match live.bookmark("x", None) {
+        Ok(done) => panic!("not refused: {done:?}"),
+        Err(rejected) => rejected.errors.join("; "),
+    };
+    assert!(
+        said.contains("couldn't write the package: git commit"),
+        "{said}"
+    );
+    assert_eq!(
+        git(&["ls-files", "--stage", "--", "package.json"]),
+        "",
+        "out of the index, as it was"
+    );
+    assert_eq!(std::fs::read(dir.join("package.json")).unwrap(), bytes);
+    assert!(live.bookmarks().is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn in_git_a_bookmark_is_refused_while_a_checkout_waits_to_be_read() {
+    let dir = temp("bookmark-checkout");
+    headless::run(&dir, Command::Init { git: true }).expect("init git");
+    let mut live = LiveWorld::open(&dir).expect("open");
+    live.submit(&spawn("lighthouse"), "test", None).unwrap();
+    live.submit(&spawn("jetty"), "test", None).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        out.stdout
+    };
+    git(&["checkout", "--quiet", "-b", "other", "HEAD~1"]);
+    let package = git(&["show", "other:package.json"]);
+    // What this handle holds is the old checkout's: nothing of it is
+    // written over the new one.
+    let said = match live.bookmark("x", None) {
+        Ok(done) => panic!("not refused: {done:?}"),
+        Err(rejected) => rejected.errors.join("; "),
+    };
+    assert!(said.contains("checkout moved"), "{said}");
+    assert_eq!(git(&["show", "other:package.json"]), package);
+    assert_eq!(std::fs::read(dir.join("package.json")).unwrap(), package);
+    assert!(live.git_moved(), "still a checkout to follow");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_ref_another_tool_wrote_is_kept_as_written_and_removed_by_its_name() {
+    let dir = temp("bookmark-foreign");
+    let mut live = LiveWorld::open(&dir).expect("open");
+    let e1 = live
+        .submit(&spawn("lighthouse"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+    // Another tool names e1 in NFD, a form LocalGPT would not write.
+    let nfd = "cafe\u{301}";
+    name_ref_on_disk(&dir, nfd, &e1);
+    live.bookmark("jetty", None).unwrap();
+    let refs = refs_on_disk(&dir);
+    assert_eq!(refs[nfd], json!(e1), "kept as written: {refs}");
+    assert!(refs.get("café").is_none(), "never rewritten: {refs}");
+    // Removed by its bytes; and named in NFC, the one ref that reads so.
+    live.remove_bookmark(nfd).unwrap();
+    assert!(refs_on_disk(&dir).get(nfd).is_none());
+    name_ref_on_disk(&dir, nfd, &e1);
+    live.remove_bookmark("café").unwrap();
+    assert!(refs_on_disk(&dir).get(nfd).is_none());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn in_git_a_bookmark_is_one_commit_of_package_json_and_not_a_checkout() {
+    let dir = temp("bookmark-git");
+    headless::run(&dir, Command::Init { git: true }).expect("init git");
+    let mut live = LiveWorld::open(&dir).expect("open");
+    let e1 = live
+        .submit(&spawn("lighthouse"), "test", None)
+        .unwrap()
+        .entry
+        .id
+        .unwrap();
+    live.submit(&spawn("jetty"), "test", None).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let steps = |dir: &std::path::Path| -> Vec<(String, usize)> {
+        localgpt_world_agent::live::git_history(dir, None)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.commit, s.manifest.entities.len()))
+            .collect()
+    };
+    let before = steps(&dir);
+    let commits = git(&["rev-list", "--count", "HEAD"]);
+
+    live.bookmark("before the jetty", Some(&e1)).unwrap();
+    assert_eq!(
+        git(&["rev-list", "--count", "HEAD"])
+            .trim()
+            .parse::<u32>()
+            .unwrap(),
+        commits.trim().parse::<u32>().unwrap() + 1,
+        "one commit"
+    );
+    assert_eq!(
+        git(&["show", "--name-only", "--format=%s", "HEAD"]).trim(),
+        "bookmark \"before the jetty\"\n\npackage.json"
+    );
+    assert!(!live.git_moved(), "the app's own commit is not a checkout");
+    assert_eq!(steps(&dir), before, "a bookmark is no keyframe");
+    assert!(git(&["tag"]).trim().is_empty(), "no git tag");
+
+    live.remove_bookmark("before the jetty").unwrap();
+    assert!(!live.git_moved());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_bookmark_is_a_write_sent_to_the_app_that_holds_the_world() {
+    use localgpt_world_agent::headless::{BookmarkChange, HeadlessError};
+    let dir = temp("bookmark-held");
+    let make = || {
+        Command::Bookmark(BookmarkChange::Make {
+            name: "here".into(),
+            at: None,
+        })
+    };
+    assert!(make().writes());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::fs::create_dir_all(dir.join(".live")).unwrap();
+    std::fs::write(
+        dir.join(".live/endpoint.json"),
+        json!({ "url": url }).to_string(),
+    )
+    .unwrap();
+    match headless::run(&dir, make()) {
+        Err(HeadlessError::Open { send_to, .. }) => assert_eq!(send_to, "bookmark"),
+        other => panic!("expected the app's, got {other:?}"),
+    }
+    drop(listener);
+    // With no app, it is written here, with a receipt.
+    headless::run(
+        &dir,
+        Command::Submit {
+            batch: spawn("lighthouse"),
+            author: "test".into(),
+            message: None,
+            at: None,
+        },
+    )
+    .unwrap();
+    let report = headless::run(&dir, make()).expect("no app holds it now");
+    let receipt = report.receipt.unwrap();
+    assert_eq!(receipt["result"], "bookmarked");
+    assert_eq!(receipt["bookmarks"]["here"], receipt["at"]);
+    assert_eq!(receipt["revision"], 1);
+    std::fs::remove_dir_all(&dir).ok();
 }
