@@ -1738,6 +1738,7 @@ mod tests {
                         timestamp_ms: 1000,
                         tip: true,
                         head: true,
+                        ..Default::default()
                     }],
                     current: Some("e1".into()),
                     status: None,
@@ -1809,6 +1810,7 @@ mod tests {
                 timestamp_ms: 2000,
                 tip: true,
                 head: true,
+                ..Default::default()
             });
             history.current = Some("e2".into());
         }

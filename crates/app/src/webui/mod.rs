@@ -455,6 +455,10 @@ struct Row<'a> {
     timestamp_ms: u64,
     tip: bool,
     head: bool,
+    /// For the window's own panel, which reads this typed message: a paired
+    /// device's page is sent nothing new.
+    #[serde(skip)]
+    entities: Option<usize>,
 }
 
 /// Opens the window's side of the protocol, once (an exclusive system, so
@@ -952,6 +956,7 @@ fn history_message(history: &LiveHistory) -> ToPage<'_> {
                 timestamp_ms: row.timestamp_ms,
                 tip: row.tip,
                 head: row.head,
+                entities: row.entities,
             })
             .collect(),
         current: history.current.as_deref(),
@@ -1036,6 +1041,7 @@ mod tests {
             timestamp_ms: 0,
             tip: head,
             head,
+            ..Default::default()
         }
     }
 
@@ -1051,6 +1057,43 @@ mod tests {
             current: current.map(str::to_string),
             status: None,
         }
+    }
+
+    /// A row's entity count reaches the window's panel, which reads the
+    /// typed message, and not a paired device's page, whose JSON keeps the
+    /// nine members `ui/src/bridge.ts` reads.
+    #[test]
+    fn a_rows_count_reaches_the_window_and_not_the_page() {
+        let mut live = history(Some("boat"));
+        live.rows[3].entities = Some(12);
+        let message = history_message(&live);
+        let json = serde_json::to_value(&message).unwrap();
+        let mut keys: Vec<&str> = json["rows"][3]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "author",
+                "head",
+                "id",
+                "message",
+                "parent",
+                "revision",
+                "summary",
+                "timestamp_ms",
+                "tip"
+            ]
+        );
+        let link::ShellEvent::History { rows, .. } = link::ShellEvent::of(&message) else {
+            panic!("a history event");
+        };
+        assert_eq!(rows[3].entities, Some(12));
+        assert_eq!(rows[3], live.rows[3]);
     }
 
     /// The timeline's asks as `ui/src/bridge.ts` writes them.

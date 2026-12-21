@@ -542,7 +542,7 @@ pub struct LiveHistory {
 }
 
 /// One entry of the log, as the history panel shows it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct HistoryRow {
     pub id: String,
     /// The entry it builds on; `None` for one built on the base.
@@ -558,6 +558,10 @@ pub struct HistoryRow {
     pub tip: bool,
     /// Main's tip — the entry whose world `manifest.json` holds.
     pub head: bool,
+    /// How many entities the world holds at this entry: the number
+    /// `localgpt world show --at <id>` prints first. `None` where the
+    /// entry's fold stops, which can happen only off main's path.
+    pub entities: Option<usize>,
 }
 
 /// Ask the canvas to show a point in its history (`None`: the base).
@@ -1767,6 +1771,8 @@ fn copy_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
 fn publish(live: &Live) -> LiveHistory {
     let tips: std::collections::HashSet<&str> = live.view.tips().into_iter().collect();
     let head = live.world.main_tip();
+    // Walked once, the first time; each commit after adds its own.
+    let counts = live.view.entity_counts();
     LiveHistory {
         rows: live
             .view
@@ -1782,6 +1788,7 @@ fn publish(live: &Live) -> LiveHistory {
                 timestamp_ms: e.entry.timestamp_ms,
                 tip: tips.contains(e.id),
                 head: head.as_deref() == Some(e.id),
+                entities: counts.get(e.index).copied().flatten(),
             })
             .collect(),
         current: live.view.tip().map(str::to_string),
@@ -2004,7 +2011,7 @@ pub(super) fn live_world(
             // entry id, or null at the base) — what the history panel's
             // scrubber and playback move.
             ("GET", "/log") => {
-                let mut log = history(&live.world, live.view.history());
+                let mut log = history(&live.world, live.view.history(), live.view.entity_counts());
                 if let Value::Object(map) = &mut log {
                     map.insert("current".into(), json!(live.view.tip()));
                 }
@@ -2840,8 +2847,13 @@ fn live_view(
     }
 }
 
-/// The history as the API reports it.
-fn history(world: &LiveWorld, ids: &localgpt_world_editor::History) -> Value {
+/// The history as the API reports it, each entry with its entity count
+/// (`null` where its fold stops), as `localgpt world log --json` gives it.
+fn history(
+    world: &LiveWorld,
+    ids: &localgpt_world_editor::History,
+    counts: &[Option<usize>],
+) -> Value {
     let entries: Vec<Value> = world
         .entries()
         .iter()
@@ -2866,6 +2878,7 @@ fn history(world: &LiveWorld, ids: &localgpt_world_editor::History) -> Value {
                 "message": intent.as_ref().and_then(|i| i.get("message").cloned()).unwrap_or(Value::Null),
                 "intent": intent,
                 "changes": live::describe_ops(&entry.edit_ops()),
+                "entities": counts.get(n).copied().flatten(),
             })
         })
         .collect();
@@ -3663,6 +3676,54 @@ mod tests {
             name,
             json!({"transform": {"position": at}}),
         )])
+    }
+
+    #[test]
+    fn history_rows_and_the_log_count_what_the_world_holds_at_each_entry() {
+        let mut canvas = Canvas::open(json!([{"id": 1, "name": "crate"}]), false, 0.0);
+        canvas.frame();
+        let spawn = |name: &str| json!([{"SpawnEntity": {"entity": {"name": name}}}]);
+        let (status, body) = canvas.call("POST", "/ops", "", spawn("lamp"));
+        assert!(status < 300, "{body}");
+        let (status, body) = canvas.call("POST", "/ops", "", spawn("rope"));
+        assert!(status < 300, "{body}");
+        let first = canvas.live().world.entries()[0].id.clone().unwrap();
+        // A branch off the first entry that takes the crate away.
+        let (status, body) = canvas.call(
+            "POST",
+            "/ops",
+            &format!("at={first}"),
+            json!([{"DeleteEntity": {"id": 1}}]),
+        );
+        assert!(status < 300, "{body}");
+        canvas.frame();
+
+        let rows = canvas.app.world().resource::<LiveHistory>().rows.clone();
+        let (_, log) = canvas.call("GET", "/log", "", Value::Null);
+        let entries = log["entries"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let mut counts = Vec::new();
+        for (row, entry) in rows.iter().zip(entries) {
+            let (status, world) =
+                canvas.call("GET", "/world", &format!("tip={}", row.id), Value::Null);
+            assert_eq!(status, 200, "{world}");
+            let shown = world["entities"].as_array().map_or(0, Vec::len);
+            assert_eq!(
+                row.entities,
+                Some(shown),
+                "{}: the row and the world",
+                row.id
+            );
+            assert_eq!(
+                entry["entities"],
+                json!(shown),
+                "{}: /log and the world",
+                row.id
+            );
+            counts.push(shown);
+        }
+        // Main: the crate and the lamp, then the rope; the branch: the lamp alone.
+        assert_eq!(counts, [2, 3, 1]);
     }
 
     #[test]

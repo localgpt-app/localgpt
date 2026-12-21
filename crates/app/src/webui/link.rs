@@ -103,6 +103,7 @@ impl ShellEvent {
                         timestamp_ms: row.timestamp_ms,
                         tip: row.tip,
                         head: row.head,
+                        entities: row.entities,
                     })
                     .collect(),
                 current: current.map(str::to_string),

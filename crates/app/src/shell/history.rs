@@ -168,14 +168,23 @@ fn graph(ui: &mut egui::Ui, rows: &[HistoryRow], current: Option<&str>, end: &Sh
     };
     for (i, row) in rows.iter().enumerate() {
         let area = row_at(n - 1 - i);
+        let parent = row
+            .parent
+            .as_deref()
+            .and_then(|p| index.get(p))
+            .map(|&j| &rows[j]);
         let response = ui
             .interact(area, ui.scope_id().with(("entry", &row.id)), Sense::click())
             .on_hover_text(format!(
-                "{}\n{} · {}",
+                "{}\n{}\n{} · {}",
                 row.message.as_deref().unwrap_or(&row.summary),
+                entities_hover(row, parent),
                 short(&row.id),
                 row.id
             ));
+        // Painted, not built from widgets: the label is what a screen
+        // reader (and a test) finds the row by.
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label(row)));
         let here = current == Some(row.id.as_str());
         if here || response.hovered() {
             painter.rect_filled(area, 0.0, theme::RAISED);
@@ -275,6 +284,15 @@ fn text_row(painter: &egui::Painter, area: Rect, left: f32, row: &HistoryRow, he
         theme::MUTED,
     );
     let mut end = author_right - 64.0;
+    let count =
+        painter.layout_no_wrap(entities_text(row), FontId::proportional(11.0), theme::FAINT);
+    let width = count.size().x;
+    painter.galley(
+        pos2(end - width, mid - count.size().y / 2.0),
+        count,
+        theme::FAINT,
+    );
+    end -= width + 8.0;
     if row.head {
         let badge =
             painter.layout_no_wrap("main".to_string(), FontId::proportional(10.0), theme::HEAD);
@@ -300,6 +318,52 @@ fn text_row(painter: &egui::Painter, area: Rect, left: f32, row: &HistoryRow, he
         summary,
         theme::INK,
     );
+}
+
+/// How many entities the world holds at a row, as the row draws it: "12",
+/// or "—" where its fold stops.
+fn entities_text(row: &HistoryRow) -> String {
+    row.entities.map_or_else(|| "—".into(), |n| n.to_string())
+}
+
+/// The row's count, said whole, with how it moved from the version it
+/// builds on.
+fn entities_hover(row: &HistoryRow, parent: Option<&HistoryRow>) -> String {
+    let Some(n) = row.entities else {
+        return "— its world no longer folds: an entry on its path does not apply".into();
+    };
+    let said = entities(n);
+    match parent.and_then(|p| p.entities) {
+        Some(before) if before < n => {
+            format!("{said}, {} more than the version before", n - before)
+        }
+        Some(before) if before > n => {
+            format!("{said}, {} fewer than the version before", before - n)
+        }
+        Some(_) => format!("{said}, as many as the version before"),
+        None => said,
+    }
+}
+
+/// What a screen reader says for a row: its summary, its count and, on
+/// main's tip, "main".
+fn label(row: &HistoryRow) -> String {
+    let mut label = row.summary.clone();
+    match row.entities {
+        Some(n) => label += &format!(", {}", entities(n)),
+        None => label += ", no longer folds",
+    }
+    if row.head {
+        label += ", main";
+    }
+    label
+}
+
+fn entities(n: usize) -> String {
+    match n {
+        1 => "1 entity".to_string(),
+        n => format!("{n} entities"),
+    }
 }
 
 fn count(n: usize) -> String {
@@ -355,6 +419,7 @@ mod tests {
             timestamp_ms: 0,
             tip: false,
             head: false,
+            ..Default::default()
         }
     }
 
@@ -380,6 +445,105 @@ mod tests {
         assert_eq!(short("entry-7"), "entry-7");
         assert_eq!(truncate("an agent", 9), "an agent");
         assert_eq!(truncate("a long author name", 9), "a long a…");
+    }
+
+    fn counted(id: &str, parent: Option<&str>, entities: Option<usize>) -> HistoryRow {
+        HistoryRow {
+            entities,
+            ..row(id, parent)
+        }
+    }
+
+    #[test]
+    fn a_rows_count_says_how_it_moved_from_the_version_it_builds_on() {
+        let base_up = counted("a", None, Some(1));
+        let grew = counted("b", Some("a"), Some(4));
+        let shrank = counted("c", Some("b"), Some(3));
+        let same = counted("d", Some("c"), Some(3));
+        let stopped = counted("e", Some("d"), None);
+        assert_eq!(entities_text(&grew), "4");
+        assert_eq!(entities_text(&stopped), "—");
+        assert_eq!(entities_hover(&base_up, None), "1 entity");
+        assert_eq!(
+            entities_hover(&grew, Some(&base_up)),
+            "4 entities, 3 more than the version before"
+        );
+        assert_eq!(
+            entities_hover(&shrank, Some(&grew)),
+            "3 entities, 1 fewer than the version before"
+        );
+        assert_eq!(
+            entities_hover(&same, Some(&shrank)),
+            "3 entities, as many as the version before"
+        );
+        // A parent whose fold stopped says nothing to compare with.
+        assert_eq!(entities_hover(&same, Some(&stopped)), "3 entities");
+        assert!(entities_hover(&stopped, Some(&same)).starts_with("— "));
+        assert_eq!(label(&grew), "b, 4 entities");
+        assert_eq!(label(&stopped), "e, no longer folds");
+        let head = HistoryRow {
+            head: true,
+            ..grew.clone()
+        };
+        assert_eq!(label(&head), "b, 4 entities, main");
+    }
+
+    #[test]
+    fn a_row_is_found_by_its_label_and_a_click_on_it_seeks() {
+        use std::sync::mpsc::channel;
+
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+
+        struct Panel {
+            history: History,
+            state: State,
+            end: ShellEnd,
+        }
+
+        let (asks, asked) = channel();
+        let (_tell, events) = channel();
+        let rows = vec![
+            counted("e1", None, Some(2)),
+            HistoryRow {
+                head: true,
+                tip: true,
+                ..counted("e2", Some("e1"), Some(12))
+            },
+        ];
+        let panel = Panel {
+            history: History::default(),
+            state: State {
+                history: Some(crate::shell::state::History {
+                    rows,
+                    current: Some("e2".into()),
+                    status: None,
+                }),
+                ..State::default()
+            },
+            end: ShellEnd { events, asks },
+        };
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(360.0, 320.0))
+            .allow_missing_glyphs()
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui, panel: &mut Panel| {
+                    panel.history.ui(ui, &panel.state, &panel.end);
+                },
+                panel,
+            );
+        harness.run_steps(2);
+        let _ = harness.get_by_label("e2, 12 entities, main");
+        harness.get_by_label("e1, 2 entities").click();
+        harness.run_steps(2);
+        let sent: Vec<FromPage> = asked.try_iter().collect();
+        assert_eq!(
+            sent,
+            [FromPage::Seek {
+                id: Some("e1".into())
+            }]
+        );
     }
 
     #[test]
