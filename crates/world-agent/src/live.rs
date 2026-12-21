@@ -3177,6 +3177,15 @@ the lint holds the result to `line-crossed` like any shot.
   remains the person's camera: look at `.live/preview.png` first to see
   whether your corner of the world is in frame.
 - `localgpt world selection` — what the person has selected; "this" means it.
+- `localgpt world log` — every entry, oldest first, with its id, how many
+  entities the world holds there (what `show --at <id>` counts), the head,
+  and the bookmarks on it. `localgpt world bookmark "before the moat"`
+  names the head (`--at <id>` another entry) so it can be come back to: a
+  bookmark stays on its version while the head moves, and is written to
+  `package.json` alone, never the log. `goto --bookmark <name>` and `show
+  --bookmark <name>` go to it by name; `--rename <old> <new>` and `--remove
+  <name>` change it. `main` is the head's and refused; over MCP it is
+  `world_bookmark`.
 - `localgpt world undo` — undoes the head's newest change by appending its
   inverse: a new entry under your name, with a receipt like a batch's and
   `undid revision N` under it. `--at <id>`: the newest on that entry's path

@@ -40,7 +40,7 @@ An open `.world` package's tools over stdio, forwarded to the app that has the w
 |------|--------------|
 | `world_submit` | Commit a batch of edit ops, whole or not at all (`ops`; `message`, `author`, `at`) |
 | `world_undo` | Take back the newest edit by appending its inverse (`author`, `at`) |
-| `world_log`, `world_tips` | The history, and where it ends: every branch tip, the head, the entry on screen; each entry's entity count and the bookmarks |
+| `world_log`, `world_tips` | `world_log`: the history, every entry with its entity count, the head, the entry on screen and the bookmarks; `world_tips`: where it ends, every branch tip, the head and the entry on screen |
 | `world_goto` | Show an entry in the app's window; nothing is written (`tip`, or `bookmark` by name) |
 | `world_bookmark` | Name a version: a bookmark stays on its entry while the head moves, written to `package.json` alone (`name`; `at`, else the head; `rename_to`; `remove`) |
 | `world_verify` | Whether the fold of the log still equals the head, and the placed entities' meshes and textures their hashes |

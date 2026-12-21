@@ -27,6 +27,7 @@ Everything above the first `## ` heading, this included, is not shown.
 - Looking through a shot, a keyed camera aims and focuses on a keyed actor where both are at that moment, and the shots' thumbnails follow.
 - Keys, in the bar, or the question mark wherever nothing is being typed, lists every key the window has, and a quiet line under the panels shows the few that apply right now.
 - What's new, beside it, opens this list.
+- On a live canvas, the history says how many things the world holds at each version, and a right-click on a version bookmarks it under a name that stays there while new edits land.
 
 ## 0.7.0
 

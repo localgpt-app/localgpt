@@ -117,9 +117,9 @@ The history is a tree, and the canvas can show any point in it without writing a
 
 - **Undo is per author, with redo.** Cmd+Z takes back your own newest change, Cmd+Alt+Z anyone's, Cmd+Shift+Z redoes. An undo appends the inverse — nothing is ever removed from the log — and an own undo that a later batch built on is refused naming that entry. Over the API: `POST /undo` (with an `own` flag) and `POST /redo`; from the terminal, `localgpt world undo --own` and `localgpt world redo`.
 - **Branches.** A batch sent `at` an earlier entry (`POST /ops?at=<id>`, an id from `GET /log` or `GET /tips`) starts a branch there; the head — `manifest.json`, main's tip — stays where it was. The canvas follows a commit that continues what is on screen and otherwise only grows the history, so an agent working on main never yanks a person off the point they chose.
-- **The history panel** in the [desktop app](/docs/app/#package) draws the log as `git log --graph` does: newest at the top, one lane per branch, main's head and the entry on screen marked. Click an entry to seek there; the transport under it steps through the entries in write order, scrubs, and plays them, so you watch the world being made. Every move is a seek — `POST /goto` — so nothing is written.
+- **The history panel** in the [desktop app](/docs/app/#package) draws the log as `git log --graph` does: newest at the top, one lane per branch, main's head and the entry on screen marked. Click an entry to seek there; the transport under it steps through the entries in write order, scrubs, and plays them, so you watch the world being made. Every move is a seek — `POST /goto` — so nothing is written. Each entry shows how many entities the world holds there, counted in one walk of the log when the canvas opens and again when it follows a git checkout, on the window's thread. Each fork costs a copy of the world: 10,000 entries in a line take under 7 ms, a branch every 10 entries over a 10,000-entity world about 1 s, and a full binary tree of 8,191 entries over one about 4 s. A right-click bookmarks an entry: a name in `package.json`'s `refs`, beside `main`, that stays on that version while main moves; `localgpt world bookmark`, `world_bookmark` and `POST /bookmark` make the same one, and `goto --bookmark` goes to it by name.
 - **Replay.** `localgpt-gen --replay <ops.jsonl | package | .world archive>` rebuilds a world batch by batch in the window as a time-lapse, loading each commit's own assets.
-- **Git.** In a package made with `--git`, every batch is a commit authored by whoever sent it; `localgpt world history` walks them, and a `git checkout` under the open app is followed within a moment.
+- **Git.** In a package made with `--git`, every batch is a commit authored by whoever sent it; `localgpt world history` walks them, and a `git checkout` under the open app is followed within a moment. A bookmark is a commit of `package.json` alone, which the replay skips; it stays in `package.json` and is no git branch or tag, so a reader that looks only at git's own refs does not see it.
 - **Verify.** `GET /verify` or `localgpt world verify` checks that folding the log gives the manifest, and that the meshes and textures of the world's placed entities match their hashes (a creation's parts, the soundtrack and an entity's own sound are not checked).
 - **Guards.** A direct write to `manifest.json` is put back as it was and noted in `.live/refusals.jsonl` (`GET /refusals`) and in the history's status line: the world changes only through ops.
 
@@ -127,11 +127,12 @@ The history is a tree, and the canvas can show any point in it without writing a
 
 | Route | What it does |
 |---|---|
-| `GET /world` | the world now (`?tip=<id>` for any tip) |
+| `GET /world` | the world now (`?tip=<id>` for any tip, `?bookmark=<name>` for a bookmark's) |
 | `POST /ops` | commit a batch (`?at=<id>` branches; `?author=` names the sender) |
 | `POST /undo`, `POST /redo` | per-author undo and redo |
-| `GET /log`, `GET /tips` | every entry with its id and `current`; every branch end |
-| `POST /goto` | show any point in the history — a view move, not an edit |
+| `GET /log`, `GET /tips` | `/log`: every entry with its id and entity count, the head, `current` and the bookmarks; `/tips`: every branch end, the head and `current` |
+| `POST /goto` | show any point in the history (`{"tip": id}`, or `{"bookmark": name}`) — a view move, not an edit |
+| `POST /bookmark` | name a version (`{"name", "at"}`), or rename (`{"rename": [old, new]}`) or remove (`{"remove": name}`) a bookmark; writes `package.json` alone |
 | `GET /verify`, `GET /refusals` | the fold against the head; direct writes put back |
 | `GET /screenshot`, `GET /selection` | a PNG of the canvas as drawn (`?time_s=2&camera=dolly` for one moment through one camera, `camera=<name or id>`, `#5` written `%235` in a URL; 400, 404 or 422 with the reason when it can't be taken); what the person has selected, as drawn |
 | `GET /board` | a previs package's printable board (`?tip=<a>&vs=<b>` compares two) |
