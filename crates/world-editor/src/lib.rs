@@ -21,6 +21,9 @@
 //!    document on screen and the document at this tip" as ordered ops, which
 //!    is the only thing a renderer needs in order to move.
 //!
+//! And [`counts`]: how many entities each entry's world holds, every entry
+//! at once, in one walk of the tree — what a history panel shows per row.
+//!
 //! ## Not an authority
 //!
 //! `world-agent`'s `LiveWorld` owns the package and the commit: ingestion
@@ -49,6 +52,7 @@
 //! is its business. No CRDT: forks are explicit and a merge is validated
 //! against the document, which is the format's decision, not this crate's.
 
+pub mod counts;
 mod delta;
 mod editor;
 mod fold;

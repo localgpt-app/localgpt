@@ -22,6 +22,7 @@
 //! its caller read, and what it emits is ops for a renderer to apply.
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use openworldformat::doc::WorldDoc;
 use openworldformat::oplog::OpLogEntry;
@@ -81,6 +82,10 @@ pub struct Editor {
     /// a newtype here.
     selection: BTreeSet<u64>,
     revision: u64,
+    /// Each entry's entity count, in file order: walked the first time
+    /// [`Self::entity_counts`] is asked, then kept up to date a commit at a
+    /// time. A view nobody asks (a comparison, a tips listing) never walks.
+    counts: OnceLock<Vec<Option<usize>>>,
 }
 
 impl Editor {
@@ -126,6 +131,7 @@ impl Editor {
             doc,
             selection: BTreeSet::new(),
             revision,
+            counts: OnceLock::new(),
         })
     }
 
@@ -188,7 +194,9 @@ impl Editor {
     pub fn committed(&mut self, entry: OpLogEntry) -> Result<Delta, EditorError> {
         let revision = entry.revision;
         let id = self.history.push(entry)?;
-        let doc = self.cache.doc_at(&self.history, Some(&id))?;
+        let folded = self.cache.doc_at(&self.history, Some(&id));
+        self.count_newest(folded.as_ref().ok().map(WorldDoc::len));
+        let doc = folded?;
         let delta = delta_between(&self.doc, &doc);
         self.doc = doc;
         self.tip = Some(id);
@@ -212,9 +220,36 @@ impl Editor {
     pub fn observe(&mut self, entry: OpLogEntry) -> Result<Option<Delta>, EditorError> {
         let id = self.history.push(entry)?;
         if self.history.parent_of(&id) != self.tip.as_deref() {
+            if self.counts.get().is_some() {
+                let count = self
+                    .cache
+                    .doc_at(&self.history, Some(&id))
+                    .ok()
+                    .map(|doc| doc.len());
+                self.count_newest(count);
+            }
             return Ok(None);
         }
-        self.goto(Some(&id)).map(Some)
+        let moved = self.goto(Some(&id));
+        let count = moved.as_ref().ok().map(|_| self.doc.len());
+        self.count_newest(count);
+        moved.map(Some)
+    }
+
+    /// How many entities each entry's world holds, in the log's file order;
+    /// `None` where the fold stops. The first call walks the whole tree once
+    /// ([`crate::counts::entity_counts`]); after that each commit the view
+    /// takes adds its own.
+    pub fn entity_counts(&self) -> &[Option<usize>] {
+        self.counts
+            .get_or_init(|| crate::counts::entity_counts(self.cache.base(), &self.history).counts)
+    }
+
+    /// Record the newest entry's count, once the counts have been asked for.
+    fn count_newest(&mut self, count: Option<usize>) {
+        if let Some(counts) = self.counts.get_mut() {
+            counts.push(count);
+        }
     }
 
     /// Show the document at `tip` — a scrub. Returns the ops that move a
@@ -461,5 +496,40 @@ mod tests {
         editor.select([1]);
         editor.deselect_all();
         assert!(editor.selection().is_empty());
+    }
+
+    #[test]
+    fn counts_are_walked_only_when_asked_for() {
+        let mut editor = Editor::open(world_with_cube(), linear_log(5)).unwrap();
+        editor.goto(Some("e2")).unwrap();
+        editor.goto(None).unwrap();
+        assert!(editor.counts.get().is_none(), "a view nobody asked walked");
+        assert_eq!(
+            editor.entity_counts(),
+            [Some(2), Some(3), Some(4), Some(5), Some(6)]
+        );
+    }
+
+    #[test]
+    fn counts_asked_for_keep_up_with_every_commit_the_view_takes() {
+        let mut editor = Editor::open(world_with_cube(), linear_log(2)).unwrap();
+        assert_eq!(editor.entity_counts(), [Some(2), Some(3)]);
+        // Followed: the next on the line on screen.
+        editor.observe(entry("e3", Some("e2"), 3)).unwrap();
+        // Not followed: a branch off e1 while the view is at e3.
+        assert!(
+            editor
+                .observe(entry("b1", Some("e1"), 4))
+                .unwrap()
+                .is_none()
+        );
+        // Taken unconditionally.
+        editor.committed(entry("b2", Some("b1"), 5)).unwrap();
+        let fresh = crate::counts::entity_counts(editor.cache.base(), editor.history());
+        assert_eq!(editor.entity_counts(), fresh.counts.as_slice());
+        assert_eq!(
+            editor.entity_counts(),
+            [Some(2), Some(3), Some(4), Some(3), Some(4)]
+        );
     }
 }
