@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use localgpt_gen::gen3d::live::HistoryRow;
+use localgpt_gen::gen3d::live::{BookmarkAnswer, HistoryRow};
 
 use crate::document::DocumentView;
 use crate::scene::SceneView;
@@ -66,10 +66,13 @@ impl State {
     }
 }
 
+#[derive(Default)]
 pub struct History {
     pub rows: Vec<HistoryRow>,
     pub current: Option<String>,
     pub status: Option<String>,
+    /// The canvas's answer to the window's newest bookmark ask.
+    pub bookmark_answer: BookmarkAnswer,
 }
 
 /// The world's clock as the app last said it, and when: while it plays, the
@@ -127,11 +130,13 @@ impl State {
                 rows,
                 current,
                 status,
+                bookmark_answer,
             } => {
                 self.history = Some(History {
                     rows,
                     current,
                     status,
+                    bookmark_answer,
                 })
             }
             ShellEvent::Playback(playing) => self.playing = playing,

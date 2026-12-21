@@ -38,7 +38,7 @@ use base64::Engine;
 use bevy::ecs::message::Messages;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use localgpt_gen::gen3d::live::{LiveHistory, SeekTo};
+use localgpt_gen::gen3d::live::{BookmarkAnswer, LiveHistory, SeekTo};
 use serde::{Deserialize, Serialize};
 
 use crate::document::{Document, DocumentAsk, DocumentView};
@@ -373,6 +373,9 @@ enum ToPage<'a> {
         rows: Vec<Row<'a>>,
         current: Option<&'a str>,
         status: Option<&'a str>,
+        /// The window's panel's alone ([`LiveHistory::bookmark_answer`]).
+        #[serde(skip)]
+        bookmark_answer: &'a BookmarkAnswer,
     },
     #[serde(rename = "playback")]
     Playback { playing: bool },
@@ -459,6 +462,8 @@ struct Row<'a> {
     /// device's page is sent nothing new.
     #[serde(skip)]
     entities: Option<usize>,
+    #[serde(skip)]
+    bookmarks: &'a [String],
 }
 
 /// Opens the window's side of the protocol, once (an exclusive system, so
@@ -957,10 +962,12 @@ fn history_message(history: &LiveHistory) -> ToPage<'_> {
                 tip: row.tip,
                 head: row.head,
                 entities: row.entities,
+                bookmarks: &row.bookmarks,
             })
             .collect(),
         current: history.current.as_deref(),
         status: history.status.as_deref(),
+        bookmark_answer: &history.bookmark_answer,
     }
 }
 
@@ -1056,6 +1063,7 @@ mod tests {
             ],
             current: current.map(str::to_string),
             status: None,
+            bookmark_answer: BookmarkAnswer::default(),
         }
     }
 
@@ -1066,6 +1074,7 @@ mod tests {
     fn a_rows_count_reaches_the_window_and_not_the_page() {
         let mut live = history(Some("boat"));
         live.rows[3].entities = Some(12);
+        live.rows[3].bookmarks = vec!["before the boat".into()];
         let message = history_message(&live);
         let json = serde_json::to_value(&message).unwrap();
         let mut keys: Vec<&str> = json["rows"][3]
@@ -1093,7 +1102,36 @@ mod tests {
             panic!("a history event");
         };
         assert_eq!(rows[3].entities, Some(12));
+        assert_eq!(rows[3].bookmarks, ["before the boat"]);
         assert_eq!(rows[3], live.rows[3]);
+    }
+
+    /// The canvas's answer to the window's bookmark ask reaches the shell's
+    /// state, through the message, the event and the state's apply; what a
+    /// paired device receives keeps its own members and no answer.
+    #[test]
+    fn the_answer_to_a_window_bookmark_reaches_the_shell_and_not_the_page() {
+        let mut live = history(Some("boat"));
+        live.status = Some("revision 9 · agent moved the crate".into());
+        live.bookmark_answer = BookmarkAnswer {
+            n: 3,
+            refused: Some("\"moat\" already names 1a2b3c4 (r1)".into()),
+        };
+        let message = history_message(&live);
+        let json = serde_json::to_value(&message).unwrap();
+        let mut keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["current", "rows", "status", "t"]);
+        let mut state = crate::shell::State::default();
+        state.apply(link::ShellEvent::of(&message));
+        let history = state.history.expect("the history");
+        assert_eq!(history.bookmark_answer, live.bookmark_answer);
+        assert_eq!(history.status, live.status);
     }
 
     /// The timeline's asks as `ui/src/bridge.ts` writes them.

@@ -11,7 +11,7 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use bevy::prelude::*;
-use localgpt_gen::gen3d::live::HistoryRow;
+use localgpt_gen::gen3d::live::{BookmarkAnswer, HistoryRow};
 
 use super::{FromPage, Host, ToPage, remote::RemoteView, term::Tab};
 use crate::document::DocumentView;
@@ -30,6 +30,7 @@ pub enum ShellEvent {
         rows: Vec<HistoryRow>,
         current: Option<String>,
         status: Option<String>,
+        bookmark_answer: BookmarkAnswer,
     },
     Playback(bool),
     Title(Option<String>),
@@ -90,7 +91,9 @@ impl ShellEvent {
                 rows,
                 current,
                 status,
+                bookmark_answer,
             } => Self::History {
+                bookmark_answer: (*bookmark_answer).clone(),
                 rows: rows
                     .iter()
                     .map(|row| HistoryRow {
@@ -104,6 +107,7 @@ impl ShellEvent {
                         tip: row.tip,
                         head: row.head,
                         entities: row.entities,
+                        bookmarks: row.bookmarks.to_vec(),
                     })
                     .collect(),
                 current: current.map(str::to_string),

@@ -518,6 +518,7 @@ mod tests {
                     rows,
                     current: Some("e2".into()),
                     status: None,
+                    ..Default::default()
                 }),
                 ..State::default()
             },
@@ -569,6 +570,7 @@ mod tests {
                     rows,
                     current: Some("e2".into()),
                     status: None,
+                    ..Default::default()
                 }),
                 playing: false,
                 ..State::default()

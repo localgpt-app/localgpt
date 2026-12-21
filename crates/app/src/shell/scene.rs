@@ -1742,6 +1742,7 @@ mod tests {
                     }],
                     current: Some("e1".into()),
                     status: None,
+                    ..Default::default()
                 }),
                 ..State::default()
             },

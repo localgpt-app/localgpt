@@ -33,6 +33,8 @@ use bevy::picking::pointer::{Location, PointerAction, PointerButton, PointerId, 
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
+/// What the window and `POST /bookmark` ask of the authority.
+pub use localgpt_world_agent::headless::BookmarkChange;
 use localgpt_world_agent::lint;
 use localgpt_world_agent::live::{self, LiveWorld};
 use localgpt_world_agent::presentation::{self, Sampler};
@@ -148,6 +150,8 @@ pub(crate) struct Live {
     /// Set whenever the history or the canvas's place in it changes, so the
     /// rail's snapshot is rebuilt once rather than every frame.
     history_dirty: bool,
+    /// The answer to the window's newest bookmark ask ([`LiveHistory`]).
+    bookmark_answer: BookmarkAnswer,
     /// Set whenever the scene applied ops, so the shot thumbnails re-render
     /// even when the shot list itself is unchanged (a prop moved inside a
     /// frame). Flushed to [`super::shots::ThumbsDirty`] each frame.
@@ -539,6 +543,21 @@ pub struct LiveHistory {
     pub current: Option<String>,
     /// The newest commit or refusal, in one line.
     pub status: Option<String>,
+    /// The canvas's answer to the window's newest bookmark ask, apart
+    /// from `status`, which anything on the canvas overwrites: the panel's
+    /// name field reads its own answer here.
+    pub bookmark_answer: BookmarkAnswer,
+}
+
+/// The canvas's answer to a bookmark ask from the window.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BookmarkAnswer {
+    /// How many of the window's bookmark asks have been answered, this one
+    /// included: it moves once per ask, so two refusals in the same words
+    /// are two answers.
+    pub n: u64,
+    /// Why it was refused; `None` when it took.
+    pub refused: Option<String>,
 }
 
 /// One entry of the log, as the history panel shows it.
@@ -562,6 +581,9 @@ pub struct HistoryRow {
     /// `localgpt world show --at <id>` prints first. `None` where the
     /// entry's fold stops, which can happen only off main's path.
     pub entities: Option<usize>,
+    /// The bookmarks that name this entry: every ref in `package.json`
+    /// but `main`, whoever wrote it.
+    pub bookmarks: Vec<String>,
 }
 
 /// Ask the canvas to show a point in its history (`None`: the base).
@@ -570,6 +592,12 @@ pub struct HistoryRow {
 /// so a person and an agent moving through history cannot behave differently.
 #[derive(Message, Debug, Clone)]
 pub struct SeekTo(pub Option<String>);
+
+/// Ask the canvas to make, rename or remove a bookmark: the window's history
+/// panel sends these, and `POST /bookmark` takes the same authority call,
+/// so a person and an agent bookmarking cannot behave differently.
+#[derive(Message, Debug, Clone)]
+pub struct BookmarkAsk(pub BookmarkChange);
 
 /// A replay of the git history: keyframes shown one after another.
 struct Replay {
@@ -659,6 +687,7 @@ pub fn setup_live(app: &mut App, dir: &Path, review: bool) -> anyhow::Result<()>
         .init_resource::<LiveReview>()
         .init_resource::<RenderedPrimary>()
         .add_message::<SeekTo>()
+        .add_message::<BookmarkAsk>()
         .add_message::<ReviewDecision>()
         .add_plugins((
             super::canvas_edit::CanvasEditPlugin,
@@ -734,6 +763,7 @@ fn canvas(
         deferred: Vec::new(),
         replay: None,
         history_dirty: true,
+        bookmark_answer: BookmarkAnswer::default(),
         thumbs_dirty: true,
         pose_dirty: true,
         status: None,
@@ -1054,6 +1084,102 @@ fn follow(live: &mut Live, applier: &mut OpsApplier<'_, '_>, done: &live::Commit
     applier.apply_ops(&for_scene(&ops, live.world.dir()));
     live.preview = Some(Timer::from_seconds(0.8, TimerMode::Once));
     true
+}
+
+/// A `POST /bookmark` body as a change: `{"name", "at"}` makes one (`at`
+/// an entry id, the head when absent), `{"rename": [old, new]}` renames
+/// one, `{"remove": name}` removes one.
+/// A body that names two of them is refused, as `/goto` refuses a tip and
+/// a bookmark together: one change at a time.
+fn bookmark_change(body: &Value) -> Result<BookmarkChange, String> {
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let named: Vec<&str> = ["name", "rename", "remove"]
+        .into_iter()
+        .filter(|member| body.get(member).is_some())
+        .collect();
+    if named.len() > 1 {
+        return Err(format!(
+            "one change at a time: \"{}\" and \"{}\" were both sent",
+            named[0], named[1]
+        ));
+    }
+    if let Some(pair) = body.get("rename") {
+        return match pair.as_array().map(Vec::as_slice) {
+            Some([from, to]) => match (text(from), text(to)) {
+                (Some(from), Some(to)) => Ok(BookmarkChange::Rename { from, to }),
+                _ => Err("\"rename\" is [old name, new name]".into()),
+            },
+            _ => Err("\"rename\" is [old name, new name]".into()),
+        };
+    }
+    if let Some(name) = body.get("remove") {
+        return text(name)
+            .map(|name| BookmarkChange::Remove { name })
+            .ok_or_else(|| "\"remove\" is a bookmark's name".into());
+    }
+    let name = body
+        .get("name")
+        .and_then(text)
+        .ok_or("name the bookmark (\"name\"), or send \"rename\" or \"remove\"")?;
+    let at = match body.get("at") {
+        None | Some(Value::Null) => None,
+        Some(at) => Some(text(at).ok_or("\"at\" is an entry id")?),
+    };
+    Ok(BookmarkChange::Make { name, at })
+}
+
+/// Why a bookmark change must wait, in every state where [`follow_git`]
+/// defers a checkout: a replay, a proposal or a drag holds the canvas. A
+/// bookmark writes `package.json` from what the authority holds, which is
+/// the old checkout's while one waits to be followed; refusing it here
+/// leaves the checkout's files as they are until the hold ends. The answer
+/// is `/undo`'s and `/redo`'s, a 409 with the reason.
+fn bookmark_held(live: &Live, dragging: bool) -> Option<Value> {
+    if live.replay.is_some() {
+        Some(json!({"result": "busy", "why": "a replay is running; bookmarks wait for it"}))
+    } else if let Some(pending) = &live.proposal {
+        Some(json!({"result": "busy", "pending": pending.n,
+                    "why": "an agent's proposal is on the canvas; it decides first"}))
+    } else if dragging {
+        Some(json!({"result": "busy", "why": "a drag is in progress; release it first"}))
+    } else {
+        None
+    }
+}
+
+/// One bookmark change through the authority, the window's and the API's.
+fn change_bookmark(
+    live: &mut Live,
+    change: &BookmarkChange,
+) -> Result<live::Bookmarked, Vec<String>> {
+    match change {
+        BookmarkChange::Make { name, at } => {
+            // `"head"` is main's tip, as everywhere an id goes.
+            let at = match at.as_deref() {
+                Some("head") => live.world.main_tip(),
+                _ => at.clone(),
+            };
+            live.world.bookmark(name, at.as_deref())
+        }
+        BookmarkChange::Rename { from, to } => live.world.rename_bookmark(from, to),
+        BookmarkChange::Remove { name } => live.world.remove_bookmark(name),
+    }
+    .map_err(|refused| refused.errors)
+}
+
+/// What a bookmark change did, for the window's status line.
+fn bookmark_said(done: &live::Bookmarked) -> String {
+    let short: String = done
+        .at
+        .trim_start_matches("sha256:")
+        .chars()
+        .take(7)
+        .collect();
+    match (done.result, &done.was) {
+        ("renamed", Some(was)) => format!("renamed bookmark \"{was}\" to \"{}\"", done.name),
+        ("removed", _) => format!("removed bookmark \"{}\"", done.name),
+        _ => format!("bookmarked {short} as \"{}\"", done.name),
+    }
 }
 
 /// A checkout made under the open window: git's `HEAD` is not the commit
@@ -1773,6 +1899,10 @@ fn publish(live: &Live) -> LiveHistory {
     let head = live.world.main_tip();
     // Walked once, the first time; each commit after adds its own.
     let counts = live.view.entity_counts();
+    let mut bookmarks: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for (name, id) in live.world.bookmarks() {
+        bookmarks.entry(id).or_default().push(name);
+    }
     LiveHistory {
         rows: live
             .view
@@ -1789,10 +1919,12 @@ fn publish(live: &Live) -> LiveHistory {
                 tip: tips.contains(e.id),
                 head: head.as_deref() == Some(e.id),
                 entities: counts.get(e.index).copied().flatten(),
+                bookmarks: bookmarks.get(e.id).cloned().unwrap_or_default(),
             })
             .collect(),
         current: live.view.tip().map(str::to_string),
         status: live.status.clone(),
+        bookmark_answer: live.bookmark_answer.clone(),
     }
 }
 
@@ -1864,7 +1996,7 @@ fn perform_song(
 const ENDPOINTS: &[(&str, &str)] = &[
     (
         "GET /world",
-        "the head as a manifest (manifest.json); ?tip=current for the entry the window shows, ?tip=<id> for any entry, ?tip=null for the base",
+        "the head as a manifest (manifest.json); ?tip=current for the entry the window shows, ?tip=<id> for any entry, ?tip=null for the base, ?bookmark=<name> for a bookmark's entry",
     ),
     (
         "POST /input",
@@ -1888,7 +2020,7 @@ const ENDPOINTS: &[(&str, &str)] = &[
     ),
     (
         "GET /log",
-        "the history: id, parent, revision, author, message, changes — and which entry is the head",
+        "the history: id, parent, revision, author, message, changes, entities (how many the world holds there) — which entry is the head, and the bookmarks (name to entry id)",
     ),
     (
         "GET /proposals",
@@ -1913,7 +2045,11 @@ const ENDPOINTS: &[(&str, &str)] = &[
     ),
     (
         "POST /goto",
-        "move the canvas to an entry ({\"tip\": \"id\"}, or null for the base) — a view move; nothing is written",
+        "move the canvas to an entry ({\"tip\": \"id\"}, or null for the base), or to a bookmark ({\"bookmark\": \"name\"}) — a view move; nothing is written",
+    ),
+    (
+        "POST /bookmark",
+        "name a version: {\"name\": ..., \"at\": id (default the head)}; {\"rename\": [old, new]}; {\"remove\": name}. Writes package.json alone: no log entry; main is the head's and refused",
     ),
     (
         "GET /board",
@@ -1942,6 +2078,7 @@ pub(super) fn live_world(
     mut presentation: ResMut<super::behaviors::LivePresentation>,
     mut thumbs_dirty: ResMut<super::shots::ThumbsDirty>,
     mut seeks: MessageReader<SeekTo>,
+    mut bookmark_asks: MessageReader<BookmarkAsk>,
     mut intents: MessageReader<PersonIntent>,
     mut previews: MessageReader<PersonPreview>,
     mut shot_ops: MessageReader<super::shots::ShotOps>,
@@ -1981,6 +2118,28 @@ pub(super) fn live_world(
             ("GET", "/" | "") => Reply::ok(json!({ "endpoints": endpoints() })),
             // The head — or `?tip=current`, the entry the window shows,
             // which `manifest.json` is not while the person looks back.
+            // A bookmark's world, by its name — never where an id goes.
+            ("GET", "/world") if param(&call.query, "bookmark").is_some() => {
+                let name = param(&call.query, "bookmark").unwrap_or_default();
+                if param(&call.query, "tip").is_some() {
+                    Reply::status(400, json!({"error": "name a tip or a bookmark, not both"}))
+                } else {
+                    match live.world.bookmark_at(&name) {
+                        Err(why) => Reply::status(404, json!({ "error": why })),
+                        Ok(tip) => match openworldformat::fold_path(
+                            live.world.base(),
+                            live.world.entries(),
+                            Some(&tip),
+                        ) {
+                            Ok((doc, _)) => Reply::ok(clean_json(&doc.to_manifest())),
+                            Err(e) => Reply::status(
+                                404,
+                                json!({"error": format!("bookmark \"{name}\" names {tip}: {e}")}),
+                            ),
+                        },
+                    }
+                }
+            }
             ("GET", "/world") => match param(&call.query, "tip").as_deref() {
                 None | Some("head") => Reply::ok(clean_json(live.world.head_manifest())),
                 Some("current") => Reply::ok(clean_json(&live.view.doc().to_manifest())),
@@ -2090,6 +2249,26 @@ pub(super) fn live_world(
                     }
                 },
             },
+            ("POST", "/bookmark") => {
+                let body: Value = serde_json::from_slice(&call.body).unwrap_or(Value::Null);
+                let dragging = gesture.as_ref().is_some_and(|g| g.dragging());
+                if let Some(busy) = bookmark_held(live, dragging) {
+                    let _ = call.reply.send(Reply::status(409, busy));
+                    continue;
+                }
+                match bookmark_change(&body) {
+                    Err(e) => Reply::status(400, json!({"result": "rejected", "errors": [e]})),
+                    Ok(change) => match change_bookmark(live, &change) {
+                        Ok(done) => {
+                            live.history_dirty = true;
+                            Reply::ok(live::bookmark_receipt(&done))
+                        }
+                        Err(errors) => {
+                            Reply::status(422, json!({"result": "rejected", "errors": errors}))
+                        }
+                    },
+                }
+            }
             ("POST", "/undo") => take_back(live, &mut applier, &call, false),
             ("POST", "/redo") => take_back(live, &mut applier, &call, true),
             // What was tried outside the API and did not take — a direct
@@ -2163,7 +2342,34 @@ pub(super) fn live_world(
             })),
             ("POST", "/goto") => {
                 let body: Value = serde_json::from_slice(&call.body).unwrap_or_else(|_| json!({}));
-                let asked = if let Some(t) = param(&call.query, "tip") {
+                // A bookmark is asked for by name, in its own member — never
+                // where an id goes — and one or the other, not both.
+                let bookmark = param(&call.query, "bookmark").or_else(|| {
+                    body.get("bookmark")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+                let tip_named = param(&call.query, "tip").is_some() || body.get("tip").is_some();
+                let asked = if let Some(name) = bookmark {
+                    if tip_named {
+                        let _ = call.reply.send(Reply::status(
+                            400,
+                            json!({"result": "rejected",
+                                   "errors": ["name a tip or a bookmark, not both"]}),
+                        ));
+                        continue;
+                    }
+                    match live.world.bookmark_at(&name) {
+                        Ok(tip) => Some(tip),
+                        Err(why) => {
+                            let _ = call.reply.send(Reply::status(
+                                404,
+                                json!({"result": "rejected", "errors": [why]}),
+                            ));
+                            continue;
+                        }
+                    }
+                } else if let Some(t) = param(&call.query, "tip") {
                     // `?tip=null` is how a query string says the base.
                     (t != "null").then_some(t)
                 } else if let Some(t) = body.get("tip") {
@@ -2186,7 +2392,7 @@ pub(super) fn live_world(
                     let _ = call.reply.send(Reply::status(
                         400,
                         json!({"result": "rejected",
-                               "errors": ["name a tip, or send null for the base"]}),
+                               "errors": ["name a tip or a bookmark, or send null for the base"]}),
                     ));
                     continue;
                 };
@@ -2306,6 +2512,24 @@ pub(super) fn live_world(
         }
     }
 
+    // The window's bookmark changes, through the authority as the API's
+    // are, and refused in the same states.
+    let dragging = gesture.as_ref().is_some_and(|g| g.dragging());
+    for BookmarkAsk(change) in bookmark_asks.read() {
+        let answer = match bookmark_held(live, dragging) {
+            Some(busy) => Err(busy["why"].as_str().unwrap_or_default().to_string()),
+            None => change_bookmark(live, change).map_err(|errors| errors.join("; ")),
+        };
+        live.status = Some(match &answer {
+            Ok(done) => bookmark_said(done),
+            Err(why) => format!("refused: {why}"),
+        });
+        live.bookmark_answer = BookmarkAnswer {
+            n: live.bookmark_answer.n + 1,
+            refused: answer.err(),
+        };
+        live.history_dirty = true;
+    }
     // The rail's requests, through the same seek the API uses. A drag in
     // progress holds an entity where the pointer has it, not where the
     // document says: it is released before the canvas moves through
@@ -2885,6 +3109,8 @@ fn history(
     json!({
         "revision": world.revision(),
         "head": world.main_tip(),
+        // Every ref but main, name to entry id: a version a person named.
+        "bookmarks": world.bookmarks(),
         "entries": entries,
     })
 }
@@ -3415,10 +3641,19 @@ mod tests {
     impl Canvas {
         /// A package of `entities`, review on or off, the clock held at `at`.
         fn open(entities: Value, review: bool, at: f64) -> Self {
+            Self::open_with(entities, review, at, false)
+        }
+
+        /// As [`Self::open`], the package a git repository when `git`.
+        fn open_with(entities: Value, review: bool, at: f64, git: bool) -> Self {
             use super::super::{behaviors, plugin, registry, shots};
             let dir = tempfile::tempdir().unwrap();
             let manifest = json!({"version": 3, "meta": {"name": "canvas"}, "entities": entities});
             std::fs::write(dir.path().join("manifest.json"), manifest.to_string()).unwrap();
+            if git {
+                LiveWorld::open(dir.path()).unwrap();
+                live::init_git(dir.path()).unwrap();
+            }
             let world = LiveWorld::open(dir.path()).unwrap();
             let (calls, rx) = channel();
             let (live, mut presentation) = canvas(world, rx, review).unwrap();
@@ -3453,6 +3688,7 @@ mod tests {
             .init_resource::<shots::LiveShots>()
             .init_resource::<shots::ThumbsDirty>()
             .add_message::<SeekTo>()
+            .add_message::<BookmarkAsk>()
             .add_message::<PersonIntent>()
             .add_message::<PersonPreview>()
             .add_message::<shots::ShotOps>()
@@ -3724,6 +3960,360 @@ mod tests {
         }
         // Main: the crate and the lamp, then the rope; the branch: the lamp alone.
         assert_eq!(counts, [2, 3, 1]);
+    }
+
+    /// Two entries on main, a crate then a lamp; the first's id.
+    fn two_entries(canvas: &mut Canvas) -> String {
+        for name in ["lamp", "rope"] {
+            let (status, body) = canvas.call(
+                "POST",
+                "/ops",
+                "",
+                json!([{"SpawnEntity": {"entity": {"name": name}}}]),
+            );
+            assert!(status < 300, "{body}");
+        }
+        canvas.live().world.entries()[0].id.clone().unwrap()
+    }
+
+    #[test]
+    fn a_bookmark_made_through_the_api_is_listed_gone_to_and_shown_on_its_row() {
+        let mut canvas = Canvas::open(json!([{"id": 1, "name": "crate"}]), false, 0.0);
+        canvas.frame();
+        let first = two_entries(&mut canvas);
+        let (status, body) = canvas.call(
+            "POST",
+            "/bookmark",
+            "",
+            json!({"name": "before the rope", "at": first}),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["result"], "bookmarked");
+        let (status, body) = canvas.call("POST", "/bookmark", "", json!({"name": "main"}));
+        assert_eq!(status, 422, "main is the head's: {body}");
+        // One change at a time, as /goto takes a tip or a bookmark.
+        for both in [
+            json!({"name": "a", "remove": "before the rope"}),
+            json!({"rename": ["before the rope", "b"], "name": "a"}),
+        ] {
+            let (status, body) = canvas.call("POST", "/bookmark", "", both.clone());
+            assert_eq!(status, 400, "{both}: {body}");
+            assert!(
+                body["errors"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("one change at a time")
+            );
+        }
+
+        let (_, log) = canvas.call("GET", "/log", "", Value::Null);
+        assert_eq!(log["bookmarks"], json!({"before the rope": first}), "{log}");
+        canvas.frame();
+        let rows = canvas.app.world().resource::<LiveHistory>().rows.clone();
+        assert_eq!(rows[0].bookmarks, ["before the rope"]);
+        assert!(rows[1].bookmarks.is_empty());
+
+        // Gone to by name, in its own member; a tip and a bookmark together
+        // are refused, so a name is never read where an id goes.
+        let (status, body) =
+            canvas.call("POST", "/goto", "", json!({"bookmark": "before the rope"}));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(canvas.live().view.tip(), Some(first.as_str()));
+        let (status, _) = canvas.call(
+            "POST",
+            "/goto",
+            "",
+            json!({"bookmark": "before the rope", "tip": null}),
+        );
+        assert_eq!(status, 400);
+        let (status, _) = canvas.call("POST", "/goto", "", json!({"bookmark": "nowhere"}));
+        assert_eq!(status, 404);
+        let (status, world) =
+            canvas.call("GET", "/world", "bookmark=before%20the%20rope", Value::Null);
+        assert_eq!(status, 200, "{world}");
+        assert_eq!(world["entities"].as_array().map_or(0, Vec::len), 2);
+
+        // The window's ask takes the same path.
+        canvas
+            .app
+            .world_mut()
+            .write_message(BookmarkAsk(BookmarkChange::Remove {
+                name: "before the rope".into(),
+            }));
+        canvas.frame();
+        canvas.frame();
+        let rows = canvas.app.world().resource::<LiveHistory>().rows.clone();
+        assert!(rows[0].bookmarks.is_empty(), "{rows:?}");
+    }
+
+    #[test]
+    fn in_git_bookmarking_an_older_version_leaves_the_canvas_on_it() {
+        let mut canvas = Canvas::open_with(json!([{"id": 1, "name": "crate"}]), false, 0.0, true);
+        canvas.frame();
+        let first = two_entries(&mut canvas);
+        let dir = canvas.live().world.dir().to_path_buf();
+        let keyframes = |dir: &Path| -> Vec<String> {
+            live::git_history(dir, None)
+                .unwrap()
+                .iter()
+                .map(|f| format!("{} {} — {}", &f.commit[..7], f.author, f.subject))
+                .collect()
+        };
+        let before = keyframes(&dir);
+        let (status, _) = canvas.call("POST", "/goto", "", json!({"tip": first}));
+        assert_eq!(status, 200);
+        let (status, body) = canvas.call("POST", "/bookmark", "", json!({"name": "first"}));
+        assert_eq!(status, 200, "{body}");
+        // The default is the head, not the entry on screen.
+        assert_eq!(body["at"], json!(canvas.live().world.main_tip()));
+        let (status, body) = canvas.call(
+            "POST",
+            "/bookmark",
+            "",
+            json!({"name": "looking back", "at": first}),
+        );
+        assert_eq!(status, 200, "{body}");
+        for _ in 0..4 {
+            canvas.frame();
+        }
+        assert_eq!(
+            canvas.live().view.tip(),
+            Some(first.as_str()),
+            "the canvas stays on the version the person looks at"
+        );
+        let status = canvas.live().status.clone().unwrap_or_default();
+        assert!(!status.contains("git moved"), "{status}");
+        // A bookmark is no keyframe: the replay walks the same commits.
+        let (status, body) = canvas.call("POST", "/replay", "", Value::Null);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["commits"], json!(before));
+    }
+
+    /// The answer to the window's bookmark asks, as the last snapshot has it.
+    fn answer_of(canvas: &Canvas) -> BookmarkAnswer {
+        canvas
+            .app
+            .world()
+            .resource::<LiveHistory>()
+            .bookmark_answer
+            .clone()
+    }
+
+    #[test]
+    fn a_bookmark_waits_while_a_replay_or_a_proposal_holds_a_checkout_back() {
+        for hold in ["replay", "proposal"] {
+            let mut canvas =
+                Canvas::open_with(json!([{"id": 1, "name": "crate"}]), false, 0.0, true);
+            canvas.frame();
+            two_entries(&mut canvas);
+            let dir = canvas.live().world.dir().to_path_buf();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {args:?}");
+                out.stdout
+            };
+            if hold == "replay" {
+                let (status, body) = canvas.call("POST", "/replay", "seconds=10", Value::Null);
+                assert_eq!(status, 200, "{body}");
+            } else {
+                canvas.live().review = true;
+                let (status, body) = canvas.call(
+                    "POST",
+                    "/ops",
+                    "",
+                    json!([{"SpawnEntity": {"entity": {"name": "bell"}}}]),
+                );
+                assert_eq!(status, 202, "{body}");
+            }
+            git(&["checkout", "--quiet", "-b", "other", "HEAD~1"]);
+            let package = git(&["show", "other:package.json"]);
+
+            let (status, body) = canvas.call("POST", "/bookmark", "", json!({"name": "x"}));
+            assert_eq!(status, 409, "{hold}: {body}");
+            assert!(
+                body["why"].as_str().unwrap().contains(hold),
+                "{hold}: {body}"
+            );
+            let asked = answer_of(&canvas).n;
+            canvas
+                .app
+                .world_mut()
+                .write_message(BookmarkAsk(BookmarkChange::Make {
+                    name: "y".into(),
+                    at: None,
+                }));
+            canvas.frame();
+            let said = canvas.live().status.clone().unwrap_or_default();
+            assert!(
+                said.starts_with("refused: ") && said.contains(hold),
+                "{hold}: {said}"
+            );
+            // Answered all the same, with the hold's reason: the panel's
+            // wait ends.
+            let answered = answer_of(&canvas);
+            assert_eq!(answered.n, asked + 1, "{hold}");
+            assert!(
+                answered
+                    .refused
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(hold),
+                "{hold}: {answered:?}"
+            );
+            // The guard looks every half second: the checkout waits.
+            for _ in 0..14 {
+                canvas.frame();
+            }
+            assert_eq!(git(&["show", "other:package.json"]), package, "{hold}");
+            assert_eq!(std::fs::read(dir.join("package.json")).unwrap(), package);
+            assert_eq!(canvas.live().view.revision(), 2, "{hold}: held");
+
+            // The hold ends; the checkout is followed as it was.
+            if hold == "replay" {
+                canvas.live().replay = None;
+            } else {
+                canvas.app.world_mut().write_message(ReviewDecision(false));
+            }
+            let mut followed = false;
+            for _ in 0..14 {
+                canvas.frame();
+                followed |= canvas.live().view.revision() == 1;
+            }
+            assert!(followed, "{hold}: the checkout is followed");
+            assert!(canvas.live().world.bookmarks().is_empty(), "{hold}");
+            assert_eq!(git(&["show", "other:package.json"]), package, "{hold}");
+        }
+    }
+
+    /// The answer the window's name field reads: one per window ask,
+    /// taken or refused, with its own reason, apart from the status.
+    #[test]
+    fn each_window_bookmark_ask_is_answered_in_the_snapshot_and_no_api_one_is() {
+        let mut canvas = Canvas::open(json!([{"id": 1, "name": "crate"}]), false, 0.0);
+        canvas.frame();
+        two_entries(&mut canvas);
+        let answer = |canvas: &mut Canvas| {
+            canvas
+                .app
+                .world()
+                .resource::<LiveHistory>()
+                .bookmark_answer
+                .clone()
+        };
+        let start = answer(&mut canvas).n;
+        let ask = |canvas: &mut Canvas, name: &str| {
+            canvas
+                .app
+                .world_mut()
+                .write_message(BookmarkAsk(BookmarkChange::Make {
+                    name: name.into(),
+                    at: None,
+                }));
+        };
+        // Refused: the answer moves and says why.
+        ask(&mut canvas, "main");
+        canvas.frame();
+        let refused = answer(&mut canvas);
+        assert_eq!(refused.n, start + 1);
+        assert!(
+            refused
+                .refused
+                .as_deref()
+                .unwrap()
+                .contains("names the head"),
+            "{refused:?}"
+        );
+        // Taken: it moves, with no reason.
+        ask(&mut canvas, "moat");
+        canvas.frame();
+        assert_eq!(
+            answer(&mut canvas),
+            BookmarkAnswer {
+                n: start + 2,
+                refused: None
+            }
+        );
+        // An ask through the API is the API's: the window's answer stays.
+        let (status, body) = canvas.call("POST", "/bookmark", "", json!({"name": "jetty"}));
+        assert_eq!(status, 200, "{body}");
+        canvas.frame();
+        assert_eq!(answer(&mut canvas).n, start + 2);
+        // A refused ask and a refused seek in one frame: the status is the
+        // seek's, the answer keeps the bookmark's own reason.
+        ask(&mut canvas, "main");
+        canvas
+            .app
+            .world_mut()
+            .write_message(SeekTo(Some("sha256:nowhere".into())));
+        canvas.frame();
+        let both = answer(&mut canvas);
+        assert_eq!(both.n, start + 3);
+        assert!(
+            both.refused.as_deref().unwrap().contains("names the head"),
+            "{both:?}"
+        );
+        let status = canvas
+            .app
+            .world()
+            .resource::<LiveHistory>()
+            .status
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            status.starts_with("refused: ") && !status.contains("names the head"),
+            "the seek's: {status}"
+        );
+    }
+
+    #[test]
+    fn a_bookmark_waits_while_a_drag_is_held() {
+        let mut canvas = Canvas::open(json!([{"id": 1, "name": "crate"}]), false, 0.0);
+        canvas.frame();
+        two_entries(&mut canvas);
+        canvas
+            .app
+            .insert_resource(super::super::canvas_edit::CanvasGesture::held());
+        let (status, body) = canvas.call("POST", "/bookmark", "", json!({"name": "x"}));
+        assert_eq!(status, 409, "{body}");
+        assert!(body["why"].as_str().unwrap().contains("drag"), "{body}");
+        let asked = answer_of(&canvas).n;
+        canvas
+            .app
+            .world_mut()
+            .write_message(BookmarkAsk(BookmarkChange::Make {
+                name: "y".into(),
+                at: None,
+            }));
+        canvas.frame();
+        let said = canvas.live().status.clone().unwrap_or_default();
+        assert!(
+            said.starts_with("refused: ") && said.contains("drag"),
+            "{said}"
+        );
+        // Answered all the same, with the drag's reason.
+        let answered = answer_of(&canvas);
+        assert_eq!(answered.n, asked + 1);
+        assert!(
+            answered
+                .refused
+                .as_deref()
+                .unwrap_or_default()
+                .contains("drag"),
+            "{answered:?}"
+        );
+        assert!(canvas.live().world.bookmarks().is_empty());
+        // Released, the same ask takes.
+        canvas
+            .app
+            .world_mut()
+            .remove_resource::<super::super::canvas_edit::CanvasGesture>();
+        let (status, body) = canvas.call("POST", "/bookmark", "", json!({"name": "x"}));
+        assert_eq!(status, 200, "{body}");
     }
 
     #[test]

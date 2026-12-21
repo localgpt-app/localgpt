@@ -228,6 +228,21 @@ impl CanvasGesture {
     pub fn dragging(&self) -> bool {
         self.0.as_ref().is_some_and(|g| g.drag.is_some())
     }
+
+    /// A drag held, on nothing in particular: what the canvas sees while a
+    /// hand holds one. A test's.
+    #[cfg(test)]
+    pub(crate) fn held() -> Self {
+        let mut gesture = Gesture::new(Vec::new());
+        gesture.drag = Some(Grab {
+            origin: Vec3::ZERO,
+            normal: Vec3::Y,
+            offset: Vec3::ZERO,
+            vertical: false,
+            handle: None,
+        });
+        Self(Some(gesture))
+    }
 }
 
 /// The entities being moved, turned or scaled — the one the gesture is on

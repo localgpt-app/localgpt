@@ -44,7 +44,7 @@ use eframe::wgpu;
 
 use crate::webui::FromPage;
 use crate::webui::link::{self, ShellEnd};
-use state::State;
+pub(crate) use state::State;
 
 /// Bevy's ticks a second (default 60).
 pub const LOCALGPT_APP_SHELL_HZ: &str = "LOCALGPT_APP_SHELL_HZ";
