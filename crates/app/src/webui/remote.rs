@@ -414,6 +414,18 @@ impl Remote {
         }
     }
 
+    /// Not listening, remembering nothing: a test's.
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        Self::at(None, 0)
+    }
+
+    /// As if the device on `conn` had sent `raw`: a test's.
+    #[cfg(test)]
+    pub(crate) fn heard(&self, conn: u64, raw: &str) {
+        let _ = self.inbox_tx.send(Inbound::Message(conn, raw.to_string()));
+    }
+
     /// Everything the devices said since the last frame.
     pub fn take_inbox(&self) -> Vec<Inbound> {
         self.inbox

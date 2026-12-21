@@ -38,7 +38,7 @@ use base64::Engine;
 use bevy::ecs::message::Messages;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use localgpt_gen::gen3d::live::{BookmarkAnswer, LiveHistory, SeekTo};
+use localgpt_gen::gen3d::live::{BookmarkAnswer, BookmarkAsk, BookmarkChange, LiveHistory, SeekTo};
 use serde::{Deserialize, Serialize};
 
 use crate::document::{Document, DocumentAsk, DocumentView};
@@ -350,6 +350,61 @@ pub enum FromPage {
     /// A saved session as one `.world` file, where the save dialog says.
     #[serde(rename = "share.export")]
     ShareExport { dir: PathBuf },
+    /// Make, rename or remove a bookmark from the history panel's menu.
+    /// The window's alone ([`window_only`]): a paired device's is dropped.
+    #[serde(rename = "history.bookmark")]
+    HistoryBookmark { edit: BookmarkEdit },
+}
+
+/// What the history panel's menu asks of a bookmark.
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "do", rename_all = "lowercase")]
+pub enum BookmarkEdit {
+    /// Name the entry `at` (the head when `None`).
+    Make {
+        name: String,
+        at: Option<String>,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+impl From<BookmarkEdit> for BookmarkChange {
+    fn from(edit: BookmarkEdit) -> Self {
+        match edit {
+            BookmarkEdit::Make { name, at } => Self::Make { name, at },
+            BookmarkEdit::Rename { from, to } => Self::Rename { from, to },
+            BookmarkEdit::Remove { name } => Self::Remove { name },
+        }
+    }
+}
+
+/// What belongs to this computer, or to the person at its window, is the
+/// window's to ask: Open…, a link for its browser, the listener, sharing,
+/// and bookmarks. A paired device's ask of one of these is dropped.
+pub fn window_only(message: &FromPage) -> bool {
+    matches!(
+        message,
+        FromPage::Open { .. }
+            | FromPage::OpenFile
+            | FromPage::RemoteOn { .. }
+            | FromPage::RemotePair
+            | FromPage::RemoteForget { .. }
+            | FromPage::ShareHost { .. }
+            | FromPage::ShareStop
+            | FromPage::ShareMcp { .. }
+            | FromPage::ShareSessions
+            | FromPage::ShareFind
+            | FromPage::ShareJoin { .. }
+            | FromPage::ShareReplay { .. }
+            | FromPage::ShareExport { .. }
+            | FromPage::HistoryBookmark { .. }
+    )
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,6 +546,7 @@ fn open_page(world: &mut World, mut opened: Local<bool>) {
 #[derive(SystemParam)]
 struct Asks<'w> {
     seeks: Option<ResMut<'w, Messages<SeekTo>>>,
+    bookmarks: Option<ResMut<'w, Messages<BookmarkAsk>>>,
     document: Option<ResMut<'w, Messages<DocumentAsk>>>,
     open: Option<ResMut<'w, Messages<OpenFile>>>,
     timeline: Option<ResMut<'w, Messages<TimelineAsk>>>,
@@ -556,26 +612,7 @@ fn read_page(
                 continue;
             }
         };
-        // What belongs to this computer is the window's to ask: Open…, a
-        // link for its browser, the listener.
-        if client != Client::Window
-            && matches!(
-                message,
-                FromPage::Open { .. }
-                    | FromPage::OpenFile
-                    | FromPage::RemoteOn { .. }
-                    | FromPage::RemotePair
-                    | FromPage::RemoteForget { .. }
-                    | FromPage::ShareHost { .. }
-                    | FromPage::ShareStop
-                    | FromPage::ShareMcp { .. }
-                    | FromPage::ShareSessions
-                    | FromPage::ShareFind
-                    | FromPage::ShareJoin { .. }
-                    | FromPage::ShareReplay { .. }
-                    | FromPage::ShareExport { .. }
-            )
-        {
+        if client != Client::Window && window_only(&message) {
             continue;
         }
         match message {
@@ -596,6 +633,9 @@ fn read_page(
             FromPage::Seek { id } => {
                 play.playing = false;
                 ask(&mut asks.seeks, SeekTo(id));
+            }
+            FromPage::HistoryBookmark { edit } => {
+                ask(&mut asks.bookmarks, BookmarkAsk(edit.into()));
             }
             FromPage::Step { to } => {
                 play.playing = false;
@@ -1132,6 +1172,90 @@ mod tests {
         let history = state.history.expect("the history");
         assert_eq!(history.bookmark_answer, live.bookmark_answer);
         assert_eq!(history.status, live.status);
+    }
+
+    /// A bookmark is the window's to make: the same message decoded from a
+    /// paired device's JSON is window-only, so `read_page` drops it.
+    #[test]
+    fn a_devices_bookmark_is_dropped_as_the_windows_alone() {
+        let read = |json: &str| serde_json::from_str::<FromPage>(json).expect(json);
+        for json in [
+            r#"{"t":"history.bookmark","edit":{"do":"make","name":"moat","at":null}}"#,
+            r#"{"t":"history.bookmark","edit":{"do":"rename","from":"moat","to":"keep"}}"#,
+            r#"{"t":"history.bookmark","edit":{"do":"remove","name":"moat"}}"#,
+        ] {
+            assert!(window_only(&read(json)), "{json}");
+        }
+        assert_eq!(
+            read(r#"{"t":"history.bookmark","edit":{"do":"make","name":"moat","at":"e1"}}"#),
+            FromPage::HistoryBookmark {
+                edit: BookmarkEdit::Make {
+                    name: "moat".into(),
+                    at: Some("e1".into())
+                }
+            }
+        );
+        // A device still moves through history.
+        assert!(!window_only(&read(r#"{"t":"seek","id":"e1"}"#)));
+    }
+
+    /// What `read_page` does with a bookmark: the window's is asked of the
+    /// canvas, a paired device's is dropped there, and the device's seek in
+    /// the same frame still goes through.
+    #[test]
+    fn read_page_asks_the_windows_bookmark_and_drops_a_devices() {
+        let (shell, asks) = std::sync::mpsc::channel();
+        let remote = remote::Remote::idle();
+        remote.heard(
+            7,
+            r#"{"t":"history.bookmark","edit":{"do":"make","name":"moat","at":null}}"#,
+        );
+        remote.heard(
+            7,
+            r#"{"t":"history.bookmark","edit":{"do":"remove","name":"keep"}}"#,
+        );
+        remote.heard(7, r#"{"t":"seek","id":"e1"}"#);
+        shell
+            .send(FromPage::HistoryBookmark {
+                edit: BookmarkEdit::Make {
+                    name: "from the window".into(),
+                    at: None,
+                },
+            })
+            .unwrap();
+        let mut app = App::new();
+        app.insert_resource(Settings {
+            cwd: std::env::temp_dir(),
+        })
+        .init_resource::<Play>()
+        .insert_resource(remote)
+        .init_resource::<Frames>()
+        .insert_non_send(Terms::default())
+        .insert_non_send(Page::new(None, Some(asks), Mirror::default()))
+        .add_message::<BookmarkAsk>()
+        .add_message::<SeekTo>()
+        .add_systems(Update, read_page);
+        app.update();
+        let bookmarks: Vec<BookmarkChange> = app
+            .world_mut()
+            .resource_mut::<Messages<BookmarkAsk>>()
+            .drain()
+            .map(|BookmarkAsk(change)| change)
+            .collect();
+        assert_eq!(
+            bookmarks,
+            [BookmarkChange::Make {
+                name: "from the window".into(),
+                at: None
+            }]
+        );
+        let seeks: Vec<Option<String>> = app
+            .world_mut()
+            .resource_mut::<Messages<SeekTo>>()
+            .drain()
+            .map(|SeekTo(tip)| tip)
+            .collect();
+        assert_eq!(seeks, [Some("e1".to_string())], "the device was heard");
     }
 
     /// The timeline's asks as `ui/src/bridge.ts` writes them.
