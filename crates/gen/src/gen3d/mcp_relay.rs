@@ -325,11 +325,18 @@ mod tests {
             .await
             .expect("the connection ends");
         assert!(matches!(end, Ok(0) | Err(_)), "{end:?}");
-        assert!(
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_err(),
-            "nothing listens"
-        );
+        // Nothing listens once the relay is gone. A process another test in
+        // this binary spawns (git, for a git-backed canvas) can inherit the
+        // listener in the instant before it is marked close-on-exec, and
+        // holds the port until it exits: wait that out, a few seconds at
+        // most, which a relay still listening never passes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            assert!(std::time::Instant::now() < deadline, "nothing listens");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
