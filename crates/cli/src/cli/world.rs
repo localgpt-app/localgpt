@@ -36,7 +36,7 @@ use localgpt_world_agent::agent_env::{AUTHOR_ENV, WORLD_DIR_ENV};
 use localgpt_world_agent::headless::{self, Command as WorldCommand, HeadlessError};
 use localgpt_world_agent::live::{self, LiveWorld};
 use localgpt_world_agent::{find, inventory, lint, next, shots};
-use localgpt_world_editor::{Editor, History};
+use localgpt_world_editor::{Editor, History, counts};
 use serde_json::{Value, json};
 
 use super::world_api::{Answer, Api};
@@ -1149,23 +1149,34 @@ async fn world_at(dir: &Path, at: Option<&str>) -> Result<(Value, String)> {
 /// The log in the API's shape, read from the folder.
 fn offline_log(dir: &Path) -> Result<Value> {
     let live = LiveWorld::open(dir).map_err(|e| anyhow!("{e}"))?;
-    // A log that will not open as a tree — a dangling parent, say — still
-    // prints, without ids: reading history should degrade, not fail.
+    // A log that will not open as a tree — a dangling parent, say — would
+    // print without ids or counts: reading history should degrade, not fail.
+    // Today `LiveWorld::open` refuses such a log first, since folding the
+    // head reads the whole log as a tree by the same rules.
     let history = History::open(live.entries().to_vec()).ok();
+    // Each entry's entity count, the number `world show --at <id>` prints
+    // first: one walk of the tree, `null` where an entry's fold stops.
+    let counts = history
+        .as_ref()
+        .map(|history| counts::entity_counts(live.base(), history).counts);
     let entries: Vec<Value> = live
         .entries()
         .iter()
         .enumerate()
         .map(|(n, entry)| {
             let id = history.as_ref().and_then(|h| h.id_at(n));
-            json!({
+            let mut row = json!({
                 "id": id,
                 "parent": id.and_then(|id| history.as_ref()?.parent_of(id)),
                 "revision": entry.revision,
                 "author": entry.author.name,
                 "message": live::message_of(entry),
                 "changes": live::describe_ops(&entry.edit_ops()),
-            })
+            });
+            if let Some(counts) = &counts {
+                row["entities"] = json!(counts[n]);
+            }
+            row
         })
         .collect();
     Ok(json!({
@@ -1218,6 +1229,19 @@ fn log_lines(log: &Value, last: Option<usize>) -> Vec<String> {
             );
             if let Some(id) = id {
                 line = format!("{id} {line}");
+            }
+            // How many entities this version holds; a dash where its fold
+            // stops. Absent from a log that carries no counts.
+            match entry.get("entities") {
+                Some(Value::Number(count)) => {
+                    let count = count.as_u64().unwrap_or_default();
+                    line += &format!(
+                        "  {count} {}",
+                        if count == 1 { "entity" } else { "entities" }
+                    );
+                }
+                Some(Value::Null) => line += "  — entities (no longer folds)",
+                _ => {}
             }
             // File order is not the chain once a log branches: say what an
             // entry builds on wherever it is not the line above.
@@ -1873,6 +1897,79 @@ mod tests {
         })
         .await;
         assert_eq!(last, lines_now[1..]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn each_entrys_count_in_the_log_is_what_show_prints_at_it() {
+        let dir = package("log-counts");
+        submit(&dir, "lighthouse");
+        submit(&dir, "jetty");
+        let first = offline_log(&dir).unwrap()["entries"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // A branch off the first entry that takes the lighthouse away, then
+        // adds two buoys: its counts differ from main's at every step.
+        let branch = |batch: Value, at: String| {
+            headless::run(
+                &dir,
+                WorldCommand::Submit {
+                    batch,
+                    author: "test".into(),
+                    message: None,
+                    at: Some(at),
+                },
+            )
+            .expect("a branch")
+        };
+        branch(
+            json!({"ops": [{"DeleteEntity": {"id": "lighthouse"}}]}),
+            first,
+        );
+        let gone = offline_log(&dir).unwrap()["entries"][2]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        branch(
+            json!({"ops": [{"SpawnEntity": {"entity": {"name": "buoy"}}},
+                           {"SpawnEntity": {"entity": {"name": "bell"}}}]}),
+            gone,
+        );
+        let logged: Value = serde_json::from_str(
+            &lines(WorldCommands::Log {
+                dir: Some(dir.clone()),
+                last: None,
+                out: Out { json: true },
+            })
+            .await[0],
+        )
+        .unwrap();
+        let entries = logged["entries"].as_array().unwrap();
+        let mut counts = Vec::new();
+        for entry in entries {
+            let id = entry["id"].as_str().unwrap();
+            let shown: Value = serde_json::from_str(
+                &lines(WorldCommands::Show {
+                    dir: Some(dir.clone()),
+                    at: Some(id.to_string()),
+                    grouped: false,
+                    out: Out { json: true },
+                })
+                .await[0],
+            )
+            .unwrap();
+            let at_entry = shown["entities"].as_array().map_or(0, Vec::len);
+            assert_eq!(entry["entities"], json!(at_entry), "{id}: {entry}");
+            counts.push(at_entry);
+        }
+        // Main grows by one each time; the branch drops to zero and then
+        // holds two.
+        assert_eq!(counts, [1, 2, 0, 2], "{logged}");
+        let text = lines(log(&dir)).await;
+        assert!(text[0].ends_with("  1 entity"), "{text:?}");
+        assert!(text[2].contains("  0 entities  (builds on"), "{text:?}");
+        assert!(text[3].contains("  2 entities"), "{text:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

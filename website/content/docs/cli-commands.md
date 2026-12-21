@@ -38,6 +38,7 @@ localgpt world submit [<dir>] [<batch> | -]   # commit a batch of edit ops — w
 localgpt world undo [<dir>] [--own] [--at <id>]   # take back the newest edit by appending its inverse
 localgpt world redo [<dir>] [--own] [--at <id>]   # take the newest undo back
 localgpt world log [<dir>] [--last <n>]       # every committed batch with ids, the head marked
+                                              #   and how many entities the world holds at each: what show --at <id> counts
 localgpt world tips [<dir>]                   # every branch end, the head marked
 localgpt world show [<dir>] [--at <entry>] [--grouped]   # the world in a line per entity; --at current, <id> or base
                                               #   --grouped: a line a group with its count and size, its members beneath
