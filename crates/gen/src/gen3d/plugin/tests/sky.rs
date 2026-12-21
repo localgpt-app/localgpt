@@ -2057,3 +2057,54 @@ fn an_added_sun_at_minus_zero_is_plain_zero() {
     let lux = record.entity.light.as_ref().unwrap().intensity;
     assert_eq!(lux.to_bits(), 0.0f32.to_bits(), "the record");
 }
+
+/// A clear and a world opened put the sky's fog back to the default, not
+/// only off: after `sunset`, a bare `fog_enabled` draws the default
+/// fog's colour and distances, not sunset's.
+#[test]
+fn a_clear_or_an_opened_world_puts_the_default_fog_back() {
+    let dir = workspace("fog-default");
+    let (mut app, mut link) = sky_scene(&dir);
+    let saved = save(&mut link, &mut app, "plain");
+    let want = crate::terrain::SkyFog {
+        enabled: true,
+        ..crate::terrain::SkyFog::default()
+    };
+    for (what, clearing) in [
+        (
+            "a clear",
+            GenCommand::ClearScene {
+                keep_camera: true,
+                keep_lights: true,
+            },
+        ),
+        (
+            "an opened world",
+            GenCommand::LoadWorld {
+                path: saved.clone(),
+                clear: true,
+            },
+        ),
+    ] {
+        send_ok(
+            &mut link,
+            &mut app,
+            sky(serde_json::json!({"preset": "sunset"})),
+        );
+        app.update();
+        send_ok(&mut link, &mut app, clearing);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(fogged_cameras(&mut app), 0, "{what}: drawn");
+        send_ok(
+            &mut link,
+            &mut app,
+            sky(serde_json::json!({"fog_enabled": true})),
+        );
+        app.update();
+        let fog = app.world().resource::<crate::terrain::SkyFog>().clone();
+        assert_eq!(fog, want, "{what}");
+        assert_eq!(fogged_cameras(&mut app), 1, "{what}: drawn again");
+    }
+}

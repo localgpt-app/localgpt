@@ -1235,15 +1235,16 @@ struct GenCommandParams<'w, 's> {
     cameras_3d: Query<'w, 's, Entity, With<Camera3d>>,
 }
 
-/// Take the sky's fog off every camera, and out of what the sky holds, so a
-/// camera added later draws none: a world opened, or a scene cleared, shows
-/// no fog it does not hold. The fog is Gen's own and never saved.
+/// Take the sky's fog off every camera, and put what the sky holds back to
+/// the default fog (none, in day's colour, from 50 to 200 metres), so a
+/// camera added later draws none and a later fog value alone starts from
+/// the default, not from the scene before: a world opened, or a scene
+/// cleared, shows no fog it does not hold. The fog is Gen's own and never
+/// saved.
 fn take_sky_fog_off(params: &mut GenCommandParams, commands: &mut Commands) {
-    if let Some(fog) = params.sky.as_mut()
-        && fog.enabled
-    {
+    if let Some(fog) = params.sky.as_mut() {
         // Without a change: the cameras are cleared here.
-        fog.bypass_change_detection().enabled = false;
+        *fog.bypass_change_detection() = crate::terrain::SkyFog::default();
     }
     for camera in &params.cameras_3d {
         commands
