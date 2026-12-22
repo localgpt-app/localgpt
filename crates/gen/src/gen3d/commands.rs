@@ -774,7 +774,7 @@ pub enum BehaviorDef {
         /// Name of entity to orbit around (mutually exclusive with `center_point`).
         #[serde(default)]
         center: Option<String>,
-        /// Fixed point to orbit around [x,y,z] (used if `center` is None).
+        /// Fixed point to orbit around `[x,y,z]`, used when `center` is absent.
         #[serde(default)]
         center_point: Option<[f32; 3]>,
         /// Orbit radius.
@@ -794,7 +794,8 @@ pub enum BehaviorDef {
         #[serde(default)]
         tilt: f32,
     },
-    /// Spin (rotate) around a local axis.
+    /// Spin (rotate) around a local axis: the angle at time `t` is
+    /// `speed × t + phase`, about `axis` through `pivot`.
     Spin {
         /// Local axis to spin around.
         #[serde(default = "default_y_axis")]
@@ -802,12 +803,13 @@ pub enum BehaviorDef {
         /// Rotation speed in degrees per second.
         #[serde(default = "default_spin_speed")]
         speed: f32,
-        /// Degrees already turned at time zero.
+        /// Degrees added to the angle at time zero.
         #[serde(default, skip_serializing_if = "is_zero")]
         phase: f32,
-        /// The local point the entity turns about: metres in the shape's own
-        /// frame, before the scale, the origin by default. `[0, -h/2, 0]`
-        /// makes a wheel of a spin — the base stays, the rest turns about it.
+        /// The point the entity turns about, in its local frame — the frame
+        /// its shape is defined in, metres, before the transform's scale:
+        /// the origin by default, `[0, -height/2, 0]` for a shape's base.
+        /// The pivot stays where the authored transform put it.
         #[serde(default, skip_serializing_if = "is_origin")]
         pivot: [f32; 3],
     },
@@ -831,7 +833,9 @@ pub enum BehaviorDef {
         /// Name of entity to look at.
         target: String,
     },
-    /// Scale pulsation (breathing effect).
+    /// Scale pulsation (breathing effect): the scale at time `t` is
+    /// `min + (max − min) × (sin(2π × frequency × t + phase) + 1) / 2`,
+    /// about `pivot`.
     Pulse {
         /// Minimum scale multiplier.
         #[serde(default = "default_pulse_min")]
@@ -842,37 +846,42 @@ pub enum BehaviorDef {
         /// Pulse frequency in Hz.
         #[serde(default = "default_bob_frequency")]
         frequency: f32,
-        /// Phase offset in degrees.
+        /// Degrees added to the wave's argument at time zero.
         #[serde(default, skip_serializing_if = "is_zero")]
         phase: f32,
-        /// The local point the entity scales about, as a spin's: `[0, -h/2, 0]`
-        /// keeps a breathing thing on the ground.
+        /// The point the entity scales about, in its local frame — the frame
+        /// its shape is defined in, metres, before the transform's scale:
+        /// the origin by default, `[0, -height/2, 0]` to keep a shape's base
+        /// on the ground. The pivot stays where the authored transform put it.
         #[serde(default, skip_serializing_if = "is_origin")]
         pivot: [f32; 3],
     },
-    /// A pendulum: `amplitude × sin(2π × frequency × t + phase)` degrees about
-    /// `axis`, through `pivot` — a hanging sign, a bell, a seat.
+    /// Swing (a pendulum): a rotation about a local axis through a pivot
+    /// that oscillates — the angle at time `t` is
+    /// `amplitude × sin(2π × frequency × t + phase)` — a hanging sign, a
+    /// bell, a seat on its ropes.
     Swing {
-        /// The hinge, a local axis. Default: X.
+        /// Local axis to swing about. Default: X, a hinge across the entity.
         #[serde(default = "default_x_axis")]
         axis: [f32; 3],
-        /// How far it rocks each way, in degrees.
+        /// How far it swings each way, in degrees.
         #[serde(default = "default_swing_amplitude")]
         amplitude: f32,
-        /// Rocks per second.
+        /// Swings per second, in Hz.
         #[serde(default = "default_bob_frequency")]
         frequency: f32,
-        /// Phase offset in degrees.
+        /// Degrees added to the wave's argument at time zero.
         #[serde(default, skip_serializing_if = "is_zero")]
         phase: f32,
-        /// The point it hangs from, in the shape's own frame before the scale;
-        /// `[0, h/2, 0]` hangs it from its top.
+        /// The point the entity swings about, in its local frame — the frame
+        /// its shape is defined in, metres, before the transform's scale:
+        /// the origin by default, `[0, height/2, 0]` for a shape's top.
         #[serde(default, skip_serializing_if = "is_origin")]
         pivot: [f32; 3],
     },
     /// Follow a path of waypoints in sequence.
     PathFollow {
-        /// Ordered waypoints [[x,y,z], ...].
+        /// Ordered waypoints `[[x,y,z], ...]`, absolute positions in the parent frame.
         waypoints: Vec<[f32; 3]>,
         /// Movement speed in units per second.
         #[serde(default = "default_path_speed")]
