@@ -133,6 +133,8 @@ mod tests {
     /// bridge, and the bridge ends when its input does.
     #[tokio::test]
     async fn the_bridge_carries_lines_both_ways() {
+        use std::time::Duration;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let window = tokio::spawn(async move {
@@ -157,11 +159,27 @@ mod tests {
         drop(client);
 
         let mut answer = Vec::new();
-        seen.read_to_end(&mut answer).await.unwrap();
+        // Everything the bridge and the window need has been asked already,
+        // so each of these returns at once. Bounded all the same: a hang
+        // anywhere in the exchange — the window never reading the line,
+        // never answering or never hanging up — leaves the bridge waiting
+        // with `bridge_out` still open, so `seen` never ends, and without the
+        // bound the test would hold the run until the job's own time limit.
+        tokio::time::timeout(Duration::from_secs(5), seen.read_to_end(&mut answer))
+            .await
+            .expect("the bridge ends")
+            .unwrap();
         assert_eq!(answer, b"{\"answer\":{\"id\":1}}\n");
 
-        running.await.unwrap().unwrap();
-        window.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the bridge's task ends")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), window)
+            .await
+            .expect("the window's task ends")
+            .unwrap();
     }
 
     #[tokio::test]
