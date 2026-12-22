@@ -644,11 +644,12 @@ mod tests {
     #[test]
     fn the_sun_stands_where_its_angles_say() {
         use SkyPreset::*;
+        use std::f32::consts::FRAC_1_SQRT_2;
         for (p, toward) in [
             (Day, Vec3::new(0.0, 0.8660, 0.5)),
             (Sunset, Vec3::new(-0.9962, 0.0872, 0.0)),
             (Night, Vec3::new(0.0, -0.1736, -0.9848)),
-            (Overcast, Vec3::new(0.0, 0.7071, 0.7071)),
+            (Overcast, Vec3::new(0.0, FRAC_1_SQRT_2, FRAC_1_SQRT_2)),
         ] {
             let got = preset(p).sun_direction();
             assert!(got.abs_diff_eq(toward, 1e-3), "{p:?}: {got:.4}");

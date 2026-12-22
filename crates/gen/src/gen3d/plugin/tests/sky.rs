@@ -781,7 +781,7 @@ fn a_light_and_a_sky_call_in_one_frame_end_as_in_two() {
         }
         app.update();
         app.update();
-        let e = entity_named(&mut app, "main_light");
+        let e = entity_named(&app, "main_light");
         let drawn = app.world().get::<DirectionalLight>(e).unwrap();
         let (colour, shadows) = (drawn.color.to_srgba(), drawn.shadow_maps_enabled);
         assert!(

@@ -1331,9 +1331,7 @@ mod tests {
         taken.entities.push(bare(30, "4C", [9.0, 0.0, 9.0]));
         let said = propose(&taken, &Ask::Coverage(covered("MAYA", "KAI"))).unwrap_err();
         assert!(said.contains("4C") && said.contains("#30"), "{said}");
-        for said in [said] {
-            assert!(!said.contains('\n'));
-        }
+        assert!(!said.contains('\n'));
     }
 
     /// Whole millimetres per axis: 1 on two axes is within, 2 on one is not,
