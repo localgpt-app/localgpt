@@ -17892,6 +17892,87 @@ mod tests {
         frame_done(v);
     }
 
+    /// A box and a cylinder `gen_spawn_primitive` places are solid to the
+    /// edges they are drawn with and no further: a ray cast straight down
+    /// meets a 4 × 1 × 4 box's top a decimetre inside its edge, a cylinder's
+    /// cap a decimetre inside its rim, and nothing a decimetre beyond either.
+    #[cfg(feature = "physics")]
+    #[test]
+    fn a_placed_primitive_is_solid_to_its_drawn_edges() {
+        let mut v = Vec::new();
+        let (mut app, mut link) = lone_boat("primitive-collider");
+        app.add_systems(
+            Update,
+            crate::physics::auto_collider_system.after(process_gen_commands),
+        );
+        let placed = |name: &str, kind: &str, dimensions: serde_json::Value, at: [f32; 3]| {
+            GenCommand::SpawnPrimitive(
+                serde_json::from_value(serde_json::json!({
+                    "name": name, "shape": kind, "dimensions": dimensions, "position": at,
+                }))
+                .unwrap(),
+            )
+        };
+        step(
+            &mut app,
+            &mut link,
+            placed(
+                "slab",
+                "Cuboid",
+                serde_json::json!({"x": 4.0, "y": 1.0, "z": 4.0}),
+                [0.0, 0.0, 10.0],
+            ),
+        );
+        step(
+            &mut app,
+            &mut link,
+            placed(
+                "pillar",
+                "Cylinder",
+                serde_json::json!({"radius": 1.0, "height": 2.0}),
+                [10.0, 0.0, 0.0],
+            ),
+        );
+        app.update();
+        let (slab, pillar) = (
+            live_named(&app, "slab").unwrap(),
+            live_named(&app, "pillar").unwrap(),
+        );
+        for (e, x, z, top, place) in [
+            (
+                slab,
+                1.9,
+                11.9,
+                Some(0.5),
+                "the slab's top, a decimetre inside its edge",
+            ),
+            (slab, 2.1, 10.0, None, "a decimetre beyond the slab's edge"),
+            (
+                pillar,
+                10.9,
+                0.0,
+                Some(1.0),
+                "the pillar's cap, a decimetre inside its rim",
+            ),
+            (
+                pillar,
+                11.1,
+                0.0,
+                None,
+                "a decimetre beyond the pillar's rim",
+            ),
+        ] {
+            let got = collider_y(&app, e, x, z);
+            let ok = match (got, top) {
+                (Some(g), Some(w)) => (g - w).abs() < 1e-3,
+                (None, None) => true,
+                _ => false,
+            };
+            frame_chk!(v, ok, "{place}: {got:?}");
+        }
+        frame_done(v);
+    }
+
     /// `gen_add_terrain` refuses noise settings its noise cannot draw, and
     /// says why; a seed at the top of its range is placed lower.
     #[test]

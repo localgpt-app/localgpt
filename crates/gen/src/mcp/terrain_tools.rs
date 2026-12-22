@@ -37,7 +37,7 @@ impl Tool for GenAddTerrainTool {
             description: "Generate procedural terrain from noise, with a collision mesh of its \
                           surface that undo and redo keep (a terrain loaded from a folder \
                           collides through what it draws: its mesh file, or a flat one's \
-                          plane, whose box for now covers only the middle half of each side). \
+                          plane, whose box covers it to its edges). \
                           A terrain with heights is stored as a mesh file, which undo, redo and \
                           saves keep; a flat one is a plane, or a mesh file when a side is over \
                           400 m (wider than the format lets a plane be), which the answer says. \

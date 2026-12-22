@@ -183,7 +183,7 @@ from their files, but the saved record holds none of the placing tool's
 settings, so the height query and terrain followers do not see a loaded
 terrain at all; one placed after the load is seen. A loaded terrain still
 collides through what it draws: its mesh file once that loads, or a flat one's
-plane, whose box collider for now covers only the middle half of each side.
+plane, whose box collider covers it to its edges.
 
 Water, flat terrain and the blockout's region volumes and hero slots are the
 format's own shapes (a plane, a box), so they are saved whole; water's waves
