@@ -287,6 +287,18 @@ mod tests {
         );
     }
 
+    /// Sends when dropped: set beside a future in a task, it says when the
+    /// task is cancelled and that future is dropped.
+    struct SayWhenDropped(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for SayWhenDropped {
+        fn drop(&mut self) {
+            if let Some(say) = self.0.take() {
+                let _ = say.send(());
+            }
+        }
+    }
+
     /// The desktop app switches its relay off by dropping the handle: the
     /// listener goes, and so does a client that was connected.
     #[tokio::test]
@@ -300,9 +312,19 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let (bridge, _channels) = create_gen_channels();
         let tools = crate::mcp_server::create_mcp_tools(bridge);
+        // The listener is `serve_relay`'s, so it goes when that future is
+        // dropped, and that is what the test waits to hear. Asking the port
+        // instead — a connection refused — would rest on the freed port
+        // staying free, and the OS hands a freed `:0` port to any parallel
+        // test that binds one. Declared first, so it is dropped after the
+        // future beside it.
+        let (listener_gone, gone) = tokio::sync::oneshot::channel();
         let relay = McpRelay {
             port,
-            task: tokio::spawn(serve_relay(listener, tools)),
+            task: tokio::spawn(async move {
+                let _gone = SayWhenDropped(Some(listener_gone));
+                serve_relay(listener, tools).await
+            }),
         };
         assert_eq!(relay.port(), port);
 
@@ -325,18 +347,9 @@ mod tests {
             .await
             .expect("the connection ends");
         assert!(matches!(end, Ok(0) | Err(_)), "{end:?}");
-        // Nothing listens once the relay is gone. A process another test in
-        // this binary spawns (git, for a git-backed canvas) can inherit the
-        // listener in the instant before it is marked close-on-exec, and
-        // holds the port until it exits: wait that out, a few seconds at
-        // most, which a relay still listening never passes.
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        tokio::time::timeout(Duration::from_secs(5), gone)
             .await
-            .is_ok()
-        {
-            assert!(std::time::Instant::now() < deadline, "nothing listens");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+            .expect("the listener goes with the relay")
+            .unwrap();
     }
 }
