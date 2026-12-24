@@ -680,7 +680,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{}: no indices", shape.kind()))
                 .iter()
                 .collect();
-            for tri in indices.chunks_exact(3) {
+            for tri in indices.as_chunks::<3>().0 {
                 let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| Vec3::from_array(positions[i]));
                 let normal = (b - a).cross(c - a);
                 if normal.length_squared() < 1e-12 {
