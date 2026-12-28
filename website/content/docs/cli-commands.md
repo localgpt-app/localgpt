@@ -117,6 +117,7 @@ A line per camera says what the camera is on, when it aims at an entity, then wh
 | `shot-timing` | warning | a shot ends at or before the second it starts |
 | `duplicate` | warning | two entities are the same shape in the same place |
 | `tiny-world` | warning | the whole world is smaller than 5 cm: probably not authored in metres |
+| `off-its-cell` | warning | an entity's `ext-h3` map cell placement does not read, or is not where its transform draws it, and the placement is what counts |
 | `sunk` | note | a shape's centre is at the top of the ground under it, so half of it is below: a position is a shape's centre |
 | `overlap` | note | two things that each rest on something share space: one was put into the other |
 | `carried-not-run` | note | content the format carries and this app does not run: it is kept, and nothing happens |

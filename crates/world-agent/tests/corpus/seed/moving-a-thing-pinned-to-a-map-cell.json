@@ -1,0 +1,28 @@
+{
+  "what": "A plain move of an entity that carries `ext-h3`: its placement follows the transform, and the receipt says so.",
+  "source": "seed",
+  "world": "raft",
+  "batch": [
+    {
+      "ModifyEntity": {
+        "id": "crate",
+        "patch": {
+          "transform": {
+            "position": [
+              12.0,
+              0.2,
+              0.0
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "committed": {
+      "warnings": [
+        "its ext-h3 placement follows, to the nearest 5.8 mm, into cell "
+      ]
+    }
+  }
+}

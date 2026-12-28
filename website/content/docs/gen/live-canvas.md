@@ -85,6 +85,12 @@ claude mcp add scene -- localgpt world mcp scene-1.world    # Claude Code, then 
 
 Or start the agent in the folder and tell it to read `AGENTS.md`; the guide and the endpoint are files it can read. In the [desktop app](/docs/app/#agents), a terminal starts there with the folder in `LOCALGPT_WORLD_DIR`, so `localgpt world` finds the world from wherever the agent goes; `--author` puts the agent's name on its batches.
 
+### Things pinned to map cells {#cells}
+
+A world that lives on a globe can pin each entity to a cell of the [H3](https://h3geo.org) grid, with the Open World Format's proposed `ext-h3` extension: a cell and an integer translation, rotation and scale in it, which say where the entity is, beside the `transform` that follows from them. Move, turn or scale such an entity as you would any other, by hand or with a `transform` patch in local metres: the authority rewrites the integers the edit reaches, moves the entity to the cell it now stands over when it leaves its own, and says so on the receipt. The transform comes back rounded to the cell's unit, about 6 mm in the smallest cells. Everything you did not name keeps its cell and its integers, and an undo gives the old ones back exactly.
+
+Sending an `ext-h3` block sets the transform from it, and `"ext-h3": null` unpins the entity. A pinned entity can't hang under a parent that is moved, turned or scaled, and the environment's own `ext-h3`, the world's origin, can't change once something is pinned: both are refused with the reason. Saving a Gen scene with `gen_save_world`, and editing in a hosted session, do not rewrite placements; `localgpt world lint` warns (`off-its-cell`) of a transform its placement disagrees with.
+
 ### Actor and camera tracks {#tracks}
 
 An entity's `ext-cinematography.track` keys its own local translation, rotation (XYZ Euler degrees) and scale at given seconds. Stage a parented actor with ordinary `SpawnEntity` ops, then key the actor's root and a camera with ordinary `ModifyEntity` ops: a track is a field of the entity, with no op kind of its own, and a keyed path is a track, not a `path_follow` behavior. In each channel the key times increase strictly. A key says how it reaches the next — `linear` or `step` interpolation, and `linear`, `ease_in`, `ease_out` or `ease_in_out` easing — and the track's `clip`, `pre` and `post` (`hold`, `base` or `loop`) say what it does outside its keys, as the Open World Format's cinematography extension defines them.
