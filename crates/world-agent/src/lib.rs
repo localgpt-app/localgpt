@@ -5,6 +5,8 @@
 //!   agents change from outside through batches of ops.
 //! - [`headless`]: the same authority for scripts, CI and the terminal —
 //!   the logic behind `localgpt world`.
+//! - [`cells`]: the format's map cells (`ext-h3`) kept true under edits: a
+//!   placed entity's integers and its transform change together.
 //! - [`lint`]: what a world looks like to its cameras, in numbers, and what
 //!   in it is probably a mistake — arithmetic over the document, no renderer.
 //! - [`find`]: which entities a phrase like "the red chair on the left"
@@ -34,6 +36,7 @@
 //! or its API.
 
 pub mod agent_env;
+pub mod cells;
 pub mod find;
 pub mod headless;
 pub mod inventory;

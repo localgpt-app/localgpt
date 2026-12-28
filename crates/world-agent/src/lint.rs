@@ -81,6 +81,7 @@ pub const DUPLICATE: &str = "duplicate";
 pub const TINY_WORLD: &str = "tiny-world";
 pub const SUNK: &str = "sunk";
 pub const OVERLAP: &str = "overlap";
+pub const OFF_ITS_CELL: &str = "off-its-cell";
 pub const CARRIED_NOT_RUN: &str = "carried-not-run";
 pub const NOTHING_TO_DRAW: &str = "nothing-to-draw";
 
@@ -134,6 +135,11 @@ pub const RULES: &[Rule] = &[
         what: "the whole world is smaller than 5 cm: probably not authored in metres",
     },
     Rule {
+        code: OFF_ITS_CELL,
+        severity: Severity::Warning,
+        what: "an entity's ext-h3 map cell placement does not read, or is not where its transform draws it, and the placement is what counts",
+    },
+    Rule {
         code: SUNK,
         severity: Severity::Note,
         what: "a shape's centre is at the top of the ground under it, so half of it is below: a position is a shape's centre",
@@ -183,7 +189,7 @@ const ANIMATED: [&str; 4] = ["position", "translation", "rotation", "scale"];
 
 /// The extensions this workspace has code for, and the one that is a record
 /// with nothing to run. Any other registered extension rides along unread.
-const EXTENSIONS_RUN: [&str; 1] = [cinema::EXTENSION_NAME];
+const EXTENSIONS_RUN: [&str; 2] = [cinema::EXTENSION_NAME, crate::cells::EXTENSION];
 const EXTENSIONS_INERT: [&str; 1] = ["ext-provenance"];
 
 /// The keys of an entity's `ext-cinematography` block, as the extension's
@@ -1033,7 +1039,9 @@ fn metres(v: f64) -> String {
 /// Instances of creations are expanded first, so a placed copy is measured
 /// like anything else; the manifest itself is not changed.
 pub fn lint(manifest: &wt::WorldManifest) -> Report {
-    measure(&expanded(manifest))
+    let mut report = measure(&expanded(manifest));
+    lint_cells(manifest, &mut report.diagnostics);
+    report
 }
 
 /// The manifest with its creations' instances as the parts they stand for.
@@ -1144,6 +1152,22 @@ fn measure(manifest: &wt::WorldManifest) -> Report {
     report
 }
 
+/// A placement the world's own transform contradicts: a tool that knows
+/// nothing of map cells moved the entity, or wrote a block by hand.
+fn lint_cells(manifest: &wt::WorldManifest, out: &mut Vec<Diagnostic>) {
+    for (name, what) in crate::cells::disagreements(manifest) {
+        out.push(Diagnostic::new(
+            OFF_ITS_CELL,
+            &[&name],
+            what,
+            format!(
+                "send its `{0}` block again to draw it there, or `\"{0}\": null` to keep it where it is drawn",
+                crate::cells::EXTENSION
+            ),
+        ));
+    }
+}
+
 /// [`lint`] for a world held as JSON: a manifest as `manifest.json` and the
 /// open app's API give it.
 pub fn lint_json(world: &Value) -> Result<Report, String> {
@@ -1189,10 +1213,13 @@ pub fn lint_at(manifest: &wt::WorldManifest, time_s: Option<f64>) -> Result<Repo
     let time_s = checked_time(time_s)?;
     // Expanded first: a placed copy's parts have poses, and their own
     // behaviors, like anything else.
+    let authored = manifest;
     let manifest = expanded(manifest);
     let sampled = presentation::sample_at(&manifest, time_s)
         .map_err(|error| presentation::explain(&manifest, &error))?;
     let mut report = measure(&sampled);
+    // A placement says where a thing was authored, not where a track has it.
+    lint_cells(authored, &mut report.diagnostics);
     report.time_s = Some(time_s);
     report.poses = sampled
         .entities
@@ -3012,7 +3039,7 @@ mod tests {
             );
             assert_eq!(super::rule(rule.code), Some(rule));
         }
-        assert_eq!(RULES.len(), 13);
+        assert_eq!(RULES.len(), 14);
     }
 
     // --- overlap ---------------------------------------------------------

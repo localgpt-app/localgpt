@@ -47,6 +47,7 @@ use sync::{
 };
 use wt::{EditOp, WorldEntity, WorldManifest};
 
+use crate::cells;
 use crate::session::sha256_hex;
 
 /// The world now.
@@ -444,6 +445,7 @@ impl LiveWorld {
             trial: start,
             spawned: BTreeMap::new(),
             stored: BTreeMap::new(),
+            notes: Vec::new(),
         };
         let mut committed = Vec::with_capacity(ops.len());
         let mut errors = Vec::new();
@@ -474,6 +476,7 @@ impl LiveWorld {
         if !errors.is_empty() {
             return Err(Rejected { errors });
         }
+        warnings.append(&mut ingest.notes);
         // And what the batch brought that this app keeps and does not run —
         // a host action it does not have, an extension it has no code for.
         // The world holds it for a reader that does; said here, or "nothing
@@ -1497,6 +1500,8 @@ struct Ingest {
     next_id: u64,
     spawned: BTreeMap<String, u64>,
     stored: BTreeMap<String, String>,
+    /// What the receipt says of the ops as committed.
+    notes: Vec<String>,
 }
 
 impl Ingest {
@@ -1559,6 +1564,9 @@ impl Ingest {
             .bind_committed_refs(&mut op)
             .map_err(|e| e.to_string())?;
         self.store_assets(&mut op)?;
+        // A thing pinned to a map cell has a placement and a transform that
+        // say one thing: the op is made to change both, or refused.
+        self.notes.extend(cells::settle(&mut op, &self.trial)?);
         self.trial
             .apply(&op)
             .map_err(|e| format!("doesn't apply: {e}"))?;
@@ -2975,6 +2983,19 @@ EOF
   A position is the shape's center, for every shape (a pyramid's base sits
   at −height/2): a 1.5 m cuboid rests on the ground at y 0.75.
 
+## Things pinned to map cells (ext-h3)
+
+A world that lives on a globe carries `ext-h3` on its entities: an H3 `cell`
+and an integer `translation`, `rotation` and `scale` in it. The integers are
+where the entity is, and its `transform` follows from them. Move, turn or
+scale one with an ordinary `transform` patch in local metres: the app writes
+the integers that say so and the receipt tells you, so don't work them out.
+Expect the transform to come back rounded to the cell's unit (about 6 mm in
+the smallest cells). Sending an `ext-h3` block sets the transform from it, and
+`"ext-h3": null` unpins the entity. A pinned entity can't hang under a parent
+that is moved, turned or scaled, and the environment's own `ext-h3`, the
+world's origin, can't change once something is pinned.
+
 ## Assets are files you write
 
 Write meshes (.glb), textures (.png) and sounds into `assets/` under any name,
@@ -3202,7 +3223,7 @@ the lint holds the result to `line-crossed` like any shot.
   screenshot: it says in numbers what a picture leaves you to judge. The
   warnings are `camera-inside`, `empty-frame`, `subject-hidden`,
   `focus-out-of-frame`, `dangling-target`, `line-crossed`, `shot-timing`,
-  `duplicate` and `tiny-world`; the notes, which are often deliberate, are
+  `duplicate`, `tiny-world` and `off-its-cell`; the notes, which are often deliberate, are
   `sunk`, `overlap`, `carried-not-run` and `nothing-to-draw`. `--at` as for `show`,
   `--time-s 2` to read the world at that second (the authored transform,
   then the track, then the behaviors), `--strict` to exit 1 on a warning,

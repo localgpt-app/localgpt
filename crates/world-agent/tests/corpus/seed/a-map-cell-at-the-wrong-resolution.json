@@ -1,0 +1,23 @@
+{
+  "what": "A placement whose `resolution` is not the one its cell's index encodes: the refusal says which that is.",
+  "source": "seed",
+  "world": "raft",
+  "batch": [
+    {
+      "ModifyEntity": {
+        "id": "crate",
+        "patch": {
+          "ext-h3": {
+            "cell": "8f568c6a3180726",
+            "resolution": 12
+          }
+        }
+      }
+    }
+  ],
+  "expect": {
+    "rejected": [
+      "/ModifyEntity/patch/ext-h3/resolution: 12, and cell 8f568c6a3180726 is one of resolution 15"
+    ]
+  }
+}

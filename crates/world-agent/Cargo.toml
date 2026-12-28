@@ -32,6 +32,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # A bookmark name LocalGPT writes is stored in NFC, and compared in it.
 unicode-normalization = "0.1.25"
+# `cells`: an H3 cell's centre and the cell under a point, for `ext-h3` (the
+# format's crate takes centres as data and embeds no H3 library). Pure Rust.
+# Without `std` it brings no hasher.
+h3o = { version = "0.11", default-features = false }
 # A refused op says where in it the wrong value is, as a JSON pointer.
 serde_path_to_error = "0.1"
 tracing = { workspace = true }

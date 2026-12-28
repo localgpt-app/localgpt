@@ -1,0 +1,20 @@
+{
+  "what": "A pinned entity put under a parent that stands somewhere: `ext-h3` places in the world, not in a parent, so it is refused with the way out.",
+  "source": "seed",
+  "world": "raft",
+  "batch": [
+    {
+      "ModifyEntity": {
+        "id": "crate",
+        "patch": {
+          "parent": "pole"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "rejected": [
+      "send \"ext-h3\": null to unpin it"
+    ]
+  }
+}
