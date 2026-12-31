@@ -217,7 +217,7 @@ pub fn run(
                 .ok_or("the shell needs wgpu")?;
             let tex = render.renderer.write().register_native_texture(
                 &render.device,
-                &target.view,
+                &target.shown,
                 wgpu::FilterMode::Linear,
             );
             Ok(Box::new(Shell::new(

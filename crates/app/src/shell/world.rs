@@ -33,8 +33,12 @@ use localgpt_gen::gen3d::offscreen::OffscreenRenderTarget;
 /// The world's texture, as Bevy's cameras know it.
 pub const VIEW: ManualTextureViewHandle = ManualTextureViewHandle(0x5e11);
 /// What Bevy renders into: the format `ManualTextureView::with_default_format`
-/// says, which egui samples as colour.
+/// says.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// The same texture as egui samples it: the bytes as they are. egui takes a
+/// texture's values as already encoded, so a view that decoded them would
+/// show the world far darker than it is drawn.
+const SHOWN: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// The texture before the panel has a size.
 pub const INITIAL: [u32; 2] = [1600, 1000];
 /// How long a new panel size must hold before the texture follows it.
@@ -44,7 +48,10 @@ const SETTLE: Duration = Duration::from_millis(120);
 pub struct Target {
     // Kept alive while egui or Bevy may still draw with its view.
     _texture: wgpu::Texture,
+    /// What Bevy draws into.
     pub view: wgpu::TextureView,
+    /// What the panel shows.
+    pub shown: wgpu::TextureView,
     pub size: [u32; 2],
 }
 
@@ -65,12 +72,19 @@ impl Target {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            view_formats: &[SHOWN],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shown = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(SHOWN),
+            // Only read: the format need not take drawing too.
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            ..Default::default()
+        });
         Self {
             _texture: texture,
             view,
+            shown,
             size,
         }
     }
@@ -582,7 +596,7 @@ impl Panel {
             .write()
             .update_egui_texture_from_wgpu_texture(
                 &render.device,
-                &target.view,
+                &target.shown,
                 wgpu::FilterMode::Linear,
                 self.tex,
             );
