@@ -305,6 +305,15 @@ pub enum WorldCommands {
         #[command(subcommand)]
         kind: ShotsCommand,
     },
+    /// A world from an idea: a seed file, a share code or a number
+    ///
+    /// Settings and a small program become a whole place, the same one every
+    /// time: land, buildings, plants, light and sound, committed as one entry.
+    /// `localgpt world seed guide` says how to write one.
+    Seed {
+        #[command(subcommand)]
+        command: super::world_seed::SeedCommands,
+    },
     /// Serve the open world's tools to any MCP agent (stdio)
     Mcp {
         /// The world folder; else $LOCALGPT_WORLD_DIR, else the one you're in
@@ -420,7 +429,7 @@ pub struct TakeBack {
 pub struct Out {
     /// Print the reply as JSON, the shape the open app's API gives
     #[arg(long)]
-    json: bool,
+    pub(super) json: bool,
 }
 
 /// Run a `localgpt world` subcommand.
@@ -448,21 +457,21 @@ pub async fn run(command: WorldCommands) -> Result<()> {
 /// What a command prints, and whether it failed: a refusal or a problem
 /// goes to stderr and the exit is non-zero.
 #[derive(Debug, Default, PartialEq)]
-struct Said {
-    out: Vec<String>,
-    err: Vec<String>,
-    failed: bool,
+pub(super) struct Said {
+    pub(super) out: Vec<String>,
+    pub(super) err: Vec<String>,
+    pub(super) failed: bool,
 }
 
 impl Said {
-    fn out(out: Vec<String>) -> Self {
+    pub(super) fn out(out: Vec<String>) -> Self {
         Self {
             out,
             ..Self::default()
         }
     }
 
-    fn failed(err: Vec<String>) -> Self {
+    pub(super) fn failed(err: Vec<String>) -> Self {
         Self {
             err,
             failed: true,
@@ -472,7 +481,7 @@ impl Said {
 
     /// A reply as JSON on stdout — a refusal's too, so a reader parses one
     /// stream — failing when it is one.
-    fn json(value: &Value, failed: bool) -> Self {
+    pub(super) fn json(value: &Value, failed: bool) -> Self {
         Self {
             out: vec![value.to_string()],
             err: Vec::new(),
@@ -485,6 +494,7 @@ async fn say(command: WorldCommands) -> Result<Said> {
     use WorldCommands as C;
     Ok(match command {
         C::Mcp { .. } => unreachable!("served by run"),
+        C::Seed { command } => super::world_seed::say(command).await?,
         C::Init { dir, git } => match Api::holding(&dir) {
             // Opening the package is the authority's; it has one.
             Some(api) => Said::out(vec![format!(
@@ -966,7 +976,10 @@ fn resolve(given: Option<PathBuf>, env: Option<PathBuf>, here: &Path) -> Result<
 /// The world folder comes first when it's given, so a first argument that
 /// isn't a world, with nothing after it, is the command's own: a batch, a
 /// revision, an entry.
-fn folder_first(dir: Option<PathBuf>, next: Option<String>) -> (Option<PathBuf>, Option<String>) {
+pub(super) fn folder_first(
+    dir: Option<PathBuf>,
+    next: Option<String>,
+) -> (Option<PathBuf>, Option<String>) {
     match (dir, next) {
         (Some(dir), None) if !live::is_package(&dir) => {
             (None, Some(dir.to_string_lossy().into_owned()))
@@ -1004,7 +1017,7 @@ fn read_batch(arg: &str) -> Result<Value> {
 /// The batch as the API takes it, `{"ops": […], …}`, with what the flags
 /// say wherever the batch doesn't say it itself: a batch's own author,
 /// message, `at` and `expected_revision` win, as they do at the authority.
-fn envelope(
+pub(super) fn envelope(
     batch: Value,
     author: &str,
     message: Option<String>,
@@ -1059,7 +1072,7 @@ async fn take_back_said(dir: &Path, take_back: TakeBack, redo: bool, out: Out) -
 
 /// A batch in the API's envelope, committed by whoever holds the world: the
 /// open app, else here. What `submit` and `shots --submit` share.
-async fn submitted(dir: &Path, batch: Value, author: String, out: Out) -> Result<Said> {
+pub(super) async fn submitted(dir: &Path, batch: Value, author: String, out: Out) -> Result<Said> {
     Ok(match Api::holding(dir) {
         Some(api) => answered(api.post("/ops", batch).await?, out, receipt_lines),
         None => committed(
@@ -1826,7 +1839,7 @@ fn receipt_lines(receipt: &Value) -> Vec<String> {
 
 /// Why nothing happened: a reason per op, a busy canvas, or the problems
 /// `verify` found — either authority's.
-fn refusal_lines(body: &Value) -> Vec<String> {
+pub(super) fn refusal_lines(body: &Value) -> Vec<String> {
     if body["result"] == "busy" {
         return vec![format!(
             "busy: {}",

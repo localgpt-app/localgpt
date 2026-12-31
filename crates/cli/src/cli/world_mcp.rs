@@ -24,12 +24,14 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use async_trait::async_trait;
 use localgpt_world_agent::agent_env::Endpoint;
+use localgpt_world_agent::generate::SeedAsk;
 use localgpt_world_agent::mcp::Tool;
 use localgpt_world_agent::mcp::{ToolOutput, ToolSchema, run_mcp_stdio_server};
 use localgpt_world_agent::{lint, next, shots};
 use serde_json::{Value, json};
 
 use super::world_api::Api;
+use super::world_seed;
 
 /// Serve the world in `dir` (or the one the agent is in) over stdio MCP.
 pub async fn run(dir: Option<PathBuf>) -> Result<()> {
@@ -71,6 +73,7 @@ fn tools(api: Api) -> Vec<Box<dyn Tool>> {
         Box::new(SelectionTool(api.clone())),
         Box::new(FindTool(api.clone())),
         Box::new(ShotsTool(api.clone())),
+        Box::new(SeedTool(api.clone())),
         Box::new(LinkTool(api)),
     ]
 }
@@ -545,6 +548,127 @@ fn for_tools(reply: String) -> String {
             next::json(&receipt, &steps)
         }
         _ => reply,
+    }
+}
+
+struct SeedTool(Api);
+
+impl SeedTool {
+    /// The ask the arguments make; `None` when they make none, which asks
+    /// for the guide.
+    fn ask(args: &Value) -> Result<Option<SeedAsk>> {
+        let string = |key: &str| -> Result<Option<String>> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(text)) => Ok(Some(text.clone())),
+                Some(_) => anyhow::bail!("`{key}` is a string"),
+            }
+        };
+        let flag = |key: &str| -> Result<bool> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(false),
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("`{key}` is true or false")),
+            }
+        };
+        let (world, code) = (string("world")?, string("code")?);
+        if world.is_some() && code.is_some() {
+            anyhow::bail!("`world` or `code`, not both");
+        }
+        let mut ask = SeedAsk {
+            what: world.or(code),
+            fresh: flag("fresh")?,
+            anyway: flag("anyway")?,
+            ..SeedAsk::default()
+        };
+        match args.get("number") {
+            None | Some(Value::Null) => {}
+            Some(n) => {
+                let n = n
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("`number` is a whole number from 0 to {}", u32::MAX)
+                    })?;
+                ask.number = Some(n);
+            }
+        }
+        match args.get("set") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(set)) => {
+                for (name, value) in set {
+                    let value = match value {
+                        Value::String(text) => text.clone(),
+                        value => value.to_string(),
+                    };
+                    ask.change(name, &value)
+                        .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+                }
+            }
+            Some(_) => anyhow::bail!("`set` is an object: {{\"relief\": 60}}"),
+        }
+        let some = ask.what.is_some() || ask.number.is_some() || !ask.set.is_empty();
+        Ok(some.then_some(ask))
+    }
+}
+
+#[async_trait]
+impl Tool for SeedTool {
+    fn name(&self) -> &str {
+        "world_seed"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "world_seed".to_string(),
+            description: "Make a whole place from an idea: land, buildings, plants, light and \
+                 sound out of settings and a small program you write, the same place every time \
+                 for the same text and number. Call it with no arguments first: it returns the \
+                 guide to writing one, the seed world that stands here as a file to change, and \
+                 the ones made before with their share codes. Then send `world` (the whole text: \
+                 settings, a line of `---`, the program), or a share `code`; `number` alone is a \
+                 variation of the place that stands, and `set` changes its settings. It is \
+                 committed as one entry. Made again, what a person changed by hand since stays \
+                 changed, and what the new plan no longer has is kept and named."
+                .to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "world": {"type": "string", "description": "The seed file's text: one JSON object of settings, a line holding only ---, then the program."},
+                    "code": {"type": "string", "description": "A share code (w1-…) to rebuild, in place of `world`."},
+                    "number": {"type": "integer", "minimum": 0, "description": "The number to make it with. Alone, the standing place with another number: a variation."},
+                    "set": {"type": "object", "description": "Changes to the place that stands (or to `world`): settings by name, or numbers its program names at its top, e.g. {\"relief\": 60, \"houses\": 12}."},
+                    "message": {"type": "string", "description": "The idea, in the person's words. It is the entry's message in the history."},
+                    "fresh": {"type": "boolean", "description": "Put this in the standing place's stead, dropping what was changed by hand in it. Default false."},
+                    "anyway": {"type": "boolean", "description": "Commit a program that stops partway: what it made by then stands. Default false: it is refused, naming the line."}
+                }
+            }),
+        }
+    }
+
+    async fn execute(&self, arguments: &str) -> Result<String> {
+        let args = self::arguments(arguments)?;
+        let rows = world_seed::runs(self.0.dir()).await?;
+        let Some(ask) = Self::ask(&args)? else {
+            return Ok(world_seed::about(&rows));
+        };
+        let message = args["message"].as_str().map(str::to_string);
+        let (batch, work) = world_seed::batch_of(&rows, &ask, message)
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+        let reply = self
+            .0
+            .call(reqwest::Method::POST, "/ops", Some(batch))
+            .await?;
+        Ok(
+            match serde_json::from_str::<Value>(&for_tools(reply.clone())) {
+                Ok(mut receipt) if receipt.is_object() => {
+                    receipt["seed_world"] = world_seed::facts(&work);
+                    receipt.to_string()
+                }
+                _ => reply,
+            },
+        )
     }
 }
 
@@ -1025,6 +1149,7 @@ mod tests {
                 "world_lint",
                 "world_log",
                 "world_screenshot",
+                "world_seed",
                 "world_selection",
                 "world_shots",
                 "world_show",

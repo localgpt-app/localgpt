@@ -15,6 +15,7 @@ pub mod answer;
 pub mod code;
 pub mod ears;
 pub mod glb;
+pub mod guide;
 pub mod land;
 pub mod lang;
 pub mod look;
@@ -30,6 +31,7 @@ pub mod walk;
 pub mod world;
 
 pub use code::{Code, decode, encode};
+pub use guide::guide;
 pub use lang::Oops;
 pub use places::from_number;
 pub use recipe::Recipe;

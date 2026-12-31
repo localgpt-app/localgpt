@@ -54,4 +54,5 @@ pub mod session;
 pub mod shots;
 pub mod starter;
 
+pub use localgpt_seed as seed;
 pub use paths::world_pack_dir;

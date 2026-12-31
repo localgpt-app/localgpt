@@ -475,7 +475,7 @@ impl LiveWorld {
                 .map_err(Rejected::one)?;
                 if plan.ops.is_empty() {
                     return Err(Rejected::one(
-                        "nothing would change: the world already is what this run makes",
+                        "nothing would change: this run makes the world that already stands",
                     ));
                 }
                 (std::mem::take(&mut plan.ops), Some(plan))
@@ -590,6 +590,62 @@ impl LiveWorld {
             .map(|(_, path)| path)
             .unwrap_or_default();
         self.standing(&path, &self.head)
+    }
+
+    /// A batch as the ops it would commit at entry `at` (`None`: the head),
+    /// a `run` worked out into what it makes: what a reviewer is shown. The
+    /// batch itself is what is committed when they accept.
+    pub fn expanded(&self, at: Option<&str>, batch: &Value) -> Result<Value, Rejected> {
+        let Some(ask) = batch.get("run") else {
+            return Ok(batch.clone());
+        };
+        let ask = Request::read(ask).map_err(Rejected::one)?;
+        let (doc, standing) = match at {
+            None => (self.head.clone(), self.runs()),
+            Some(at) => {
+                let (doc, path) = self.fork_point(at)?;
+                let standing = self.standing(&path, &doc);
+                (doc, standing)
+            }
+        };
+        let plan = generate::plan(
+            &doc,
+            &standing,
+            self.next_entity_id().max(doc.next_id()),
+            &self.dir.join(ASSETS),
+            &ask,
+        )
+        .map_err(Rejected::one)?;
+        Ok(json!({ "ops": plan.ops }))
+    }
+
+    /// Every run in the history, oldest first, as its entry has it: the
+    /// entry's id, revision, author and message, the generator and its
+    /// arguments, and whether it `stands` in the head. What the open app's
+    /// `GET /runs` answers; [`Run::read`] reads a row back.
+    pub fn runs_report(&self) -> Value {
+        let standing = self.runs();
+        let rows: Vec<Value> = self
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let run = Run::of(entry)?;
+                let tool = entry.ops.iter().find_map(|op| match op {
+                    SessionOp::Tool(t) => Some(t),
+                    _ => None,
+                })?;
+                Some(json!({
+                    "id": entry.id,
+                    "revision": entry.revision,
+                    "author": entry.author.name,
+                    "message": message_of(entry),
+                    "stands": standing.contains(&run),
+                    "generator": tool.tool,
+                    "args": tool.args,
+                }))
+            })
+            .collect();
+        json!({ "runs": rows })
     }
 
     /// The runs that stand at entry `at`.

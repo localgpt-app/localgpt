@@ -7,6 +7,7 @@ pub mod world;
 pub mod world_api;
 pub mod world_link;
 pub mod world_mcp;
+pub mod world_seed;
 
 use std::ffi::OsString;
 

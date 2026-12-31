@@ -2,7 +2,10 @@
 //! the world's (land, sea, sky, plants), its program the small language an
 //! agent writes, its seed the world's number.
 
-use localgpt_seed::{Recipe, build, encode, from_number, made};
+use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher};
+
+use localgpt_seed::{Recipe, World, answer, build, decode, encode, from_number, made};
 use serde_json::{Map, Value, json};
 
 use super::{Generator, Inputs, Made, Run};
@@ -108,4 +111,154 @@ pub fn seed_code(run: &Run) -> Option<String> {
     let print = build(number, &recipe).print;
     let own = from_number(number) == recipe;
     Some(encode(number, (!own).then_some(&recipe), &print))
+}
+
+/// A number for a new variation. Which one is chance's; what it makes is not.
+pub fn new_number() -> u32 {
+    // The standard library's own source of chance: a hasher's random keys.
+    let drawn = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    // Seven digits: enough to say out loud.
+    (drawn % 9_000_000) as u32 + 1_000_000
+}
+
+/// What someone asks of a seed world. Nothing given is the standing world
+/// again.
+#[derive(Clone, Debug, Default)]
+pub struct SeedAsk {
+    /// A seed file's text (settings, `---`, program), a share code, or a
+    /// number.
+    pub what: Option<String>,
+    pub number: Option<u32>,
+    /// Settings, or numbers the program names at its top, to change.
+    pub set: Vec<(String, String)>,
+    /// Put a new world in the standing one's place, hand edits and all.
+    pub fresh: bool,
+    /// Take a program that stops partway: what it made by then stands.
+    pub anyway: bool,
+}
+
+impl SeedAsk {
+    /// Ask for one change: a setting, a number the program names at its
+    /// top, or the world's `number`.
+    pub fn change(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let (name, value) = (name.trim(), value.trim());
+        if name == "number" {
+            let number = value
+                .parse()
+                .map_err(|_| format!("\"number\" is a whole number from 0 to {}", u32::MAX))?;
+            self.number = Some(number);
+        } else {
+            self.set.push((name.to_string(), value.to_string()));
+        }
+        Ok(())
+    }
+}
+
+/// An ask worked out: the run to commit, and what it makes.
+pub struct SeedWork {
+    /// The batch's `run`.
+    pub run: Map<String, Value>,
+    pub name: String,
+    pub number: u32,
+    /// The code that rebuilds it.
+    pub code: String,
+    /// The world, in a line for a person or an agent.
+    pub line: String,
+    pub notes: Vec<String>,
+}
+
+/// Work an ask out against the seed world that stands, building it once to
+/// see that it does. An error is what to fix, in the lines of the text as it
+/// was given.
+pub fn seed_ask(standing: Option<&Run>, ask: &SeedAsk) -> Result<SeedWork, String> {
+    let now = standing.and_then(seed_recipe);
+    let mut notes = Vec::new();
+    let mut print = None;
+    let was = now.as_ref().filter(|_| !ask.fresh).map(|(n, _)| *n);
+    let (number, mut recipe) = match ask.what.as_deref().map(str::trim) {
+        None => {
+            let (n, recipe) =
+                now.ok_or("no seed world stands here yet: give a seed file, a code or a number")?;
+            (ask.number.unwrap_or(n), recipe)
+        }
+        Some(what) if what.starts_with('{') || what.contains("---") => {
+            let read = answer::read(what)?;
+            let number = ask.number.or(read.number).or(was);
+            (number.unwrap_or_else(new_number), read.recipe)
+        }
+        Some(what) => match what.parse::<u32>() {
+            Ok(n) => (n, from_number(n)),
+            Err(_) => {
+                let code = decode(what)?;
+                let recipe = code.recipe.unwrap_or_else(|| from_number(code.number));
+                print = ask.number.is_none().then_some(code.print);
+                (ask.number.unwrap_or(code.number), recipe)
+            }
+        },
+    };
+    for (name, value) in &ask.set {
+        recipe = recipe.with(name, value)?;
+        print = None;
+    }
+    // Built as it was written, so what goes wrong is said in its own lines.
+    let world = build(number, &recipe);
+    if let Some(note) = world.notes.first() {
+        let shared = print.is_some();
+        if note.stage == "read" || !(ask.anyway || shared) {
+            return Err(note.oops.to_string());
+        }
+        notes.push(format!(
+            "the program stopped there: {}. What stands is what it had made by then",
+            note.oops
+        ));
+    }
+    if print.is_some_and(|p| p != world.print) {
+        notes
+            .push("this code's world came out differently here than where it was made".to_string());
+    }
+    let recipe = recipe.accept().map_err(|oops| oops.to_string())?;
+    let own = from_number(number) == recipe;
+    Ok(SeedWork {
+        run: seed_run(number, &recipe, ask.fresh),
+        name: recipe.name.clone(),
+        number,
+        code: encode(number, (!own).then_some(&recipe), &world.print),
+        line: line_of(&world),
+        notes,
+    })
+}
+
+/// A world in a line: `Mill village, number 7: 42 shapes (3 house, well), 120
+/// plants, 3 lamps`.
+fn line_of(w: &World) -> String {
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for name in made::group_names(w).into_iter().flatten() {
+        let kind = name
+            .rsplit_once('-')
+            .filter(|(_, n)| n.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(name.as_str(), |(kind, _)| kind);
+        *kinds.entry(kind.to_string()).or_default() += 1;
+    }
+    let things: Vec<String> = kinds
+        .into_iter()
+        .map(|(kind, n)| match n {
+            1 => kind,
+            n => format!("{n} {kind}"),
+        })
+        .collect();
+    let things = if things.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", things.join(", "))
+    };
+    format!(
+        "{}, number {}: {} shapes{things}, {} plants, {} lamps",
+        w.recipe.name,
+        w.number,
+        w.parts.len(),
+        w.plants.len(),
+        w.lamps.len()
+    )
 }

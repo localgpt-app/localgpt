@@ -851,7 +851,13 @@ fn propose(
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or(author);
-    let ingested = match openworldformat::ingest(live.view.doc(), &batch) {
+    // A generator's run is shown as what it would make, and committed, once
+    // accepted, as the run it is.
+    let ingested = match live
+        .world
+        .expanded(at.as_deref(), &batch)
+        .and_then(|shown| openworldformat::ingest(live.view.doc(), &shown))
+    {
         Ok(ingested) => ingested,
         Err(refused) => {
             eprintln!("[live] refused: {}", refused.errors.join(" · "));
@@ -2044,6 +2050,10 @@ const ENDPOINTS: &[(&str, &str)] = &[
         "every branch end in the history, which one is the head, and where the canvas is",
     ),
     (
+        "GET /runs",
+        "every generator's run in the history (a seed world's settings, number and program), and which stand in the head; POST /ops takes {\"run\": {...}} in place of \"ops\"",
+    ),
+    (
         "POST /goto",
         "move the canvas to an entry ({\"tip\": \"id\"}, or null for the base), or to a bookmark ({\"bookmark\": \"name\"}) — a view move; nothing is written",
     ),
@@ -2176,6 +2186,7 @@ pub(super) fn live_world(
                 }
                 Reply::ok(log)
             }
+            ("GET", "/runs") => Reply::ok(live.world.runs_report()),
             // How many synthesized events still wait to be emitted, one per
             // frame — a driver waits for zero before it reads, so a slow
             // stretch of frames never makes a check read too early.

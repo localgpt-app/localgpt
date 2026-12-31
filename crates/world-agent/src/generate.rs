@@ -32,7 +32,9 @@ use serde_json::{Map, Value, json};
 
 mod seed;
 
-pub use seed::{SEED_WORLD, seed_code, seed_recipe, seed_run};
+pub use seed::{
+    SEED_WORLD, SeedAsk, SeedWork, new_number, seed_ask, seed_code, seed_recipe, seed_run,
+};
 
 /// The largest whole number every JSON reader keeps exactly.
 const MAX_SEED: u64 = 9_007_199_254_740_991;
@@ -141,38 +143,42 @@ impl Run {
 
     /// Read back from an entry, when it is a run's.
     pub fn of(entry: &OpLogEntry) -> Option<Self> {
-        entry.ops.iter().find_map(|op| {
-            let SessionOp::Tool(t) = op else { return None };
-            let args = t.args.as_object()?;
-            let ids = |v: &Value| -> Option<Vec<u64>> {
-                v.as_array()?.iter().map(Value::as_u64).collect()
-            };
-            Some(Self {
-                generator: t.tool.clone(),
-                version: u32::try_from(args.get("version")?.as_u64()?).ok()?,
-                inputs: Inputs {
-                    seed: args.get("seed")?.as_u64()?,
-                    params: args
-                        .get("params")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default(),
-                    program: args
-                        .get("program")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                },
-                root: args.get("root")?.as_u64()?,
-                prefix: args.get("prefix")?.as_str()?.to_string(),
-                made: args
-                    .get("made")?
-                    .as_array()?
-                    .iter()
-                    .map(Value::as_u64)
-                    .collect(),
-                made_sha256: args.get("made_sha256")?.as_str()?.to_string(),
-                kept: args.get("kept").and_then(ids).unwrap_or_default(),
-            })
+        entry.ops.iter().find_map(|op| match op {
+            SessionOp::Tool(t) => Self::read(&t.tool, &t.args),
+            _ => None,
+        })
+    }
+
+    /// Read back from a `tool` op's name and arguments.
+    pub fn read(generator: &str, args: &Value) -> Option<Self> {
+        let args = args.as_object()?;
+        let ids =
+            |v: &Value| -> Option<Vec<u64>> { v.as_array()?.iter().map(Value::as_u64).collect() };
+        Some(Self {
+            generator: generator.to_string(),
+            version: u32::try_from(args.get("version")?.as_u64()?).ok()?,
+            inputs: Inputs {
+                seed: args.get("seed")?.as_u64()?,
+                params: args
+                    .get("params")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default(),
+                program: args
+                    .get("program")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            },
+            root: args.get("root")?.as_u64()?,
+            prefix: args.get("prefix")?.as_str()?.to_string(),
+            made: args
+                .get("made")?
+                .as_array()?
+                .iter()
+                .map(Value::as_u64)
+                .collect(),
+            made_sha256: args.get("made_sha256")?.as_str()?.to_string(),
+            kept: args.get("kept").and_then(ids).unwrap_or_default(),
         })
     }
 
