@@ -125,7 +125,7 @@ Under it, **Join a session** takes an address, or finds the sessions on this net
 | Where | Key | What it does |
 |-------|-----|--------------|
 | Anywhere | **?** | Open or close this list of keys (Esc closes it too); not while a field, the document or a terminal has the keys |
-| Anywhere | **Shift+⌘E** | Speak, in every panel: your words are typed in the terminal or the field you were in, and never sent. Again ends it; held down, letting go does |
+| Anywhere | **Shift+⌘E** | Speak: your words are typed where you were typing, and never sent. Again ends it; so does letting go of it held down |
 | World | **W A S D** | Fly forward, left, back and right (not while looking through a shot) |
 | World | **Space**, **Q** | Rise, descend |
 | World | **Right-drag** | Look around |

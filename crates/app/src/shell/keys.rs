@@ -158,7 +158,7 @@ pub const KEYS: &[Row] = &[
     row(
         Anywhere,
         &[super::voice::KEY],
-        "Speak, in every panel: your words are typed in the terminal or the field you were in, and never sent. Again ends it; held down, letting go does",
+        "Speak: your words are typed where you were typing, and never sent. Again ends it; so does letting go of it held down",
         Voice,
         Some("speak"),
     ),
@@ -826,6 +826,7 @@ mod tests {
         };
         assert_eq!(typing(Terminal), ["new line", "copy, paste"]);
         assert_eq!(typing(Document), ["find", "copy, cut, paste", "undo, redo"]);
+        assert!(typing(Anywhere).is_empty());
         assert_eq!(typing(Find), ["next, before", "close"]);
         assert_eq!(typing(Field), ["copy, cut, paste", "undo, redo"]);
         // `?` opens the map only where nothing types.
