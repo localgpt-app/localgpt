@@ -48,7 +48,14 @@ pub struct OpsApplier<'w, 's> {
     gltf_sources: Query<'w, 's, &'static super::registry::GltfSource>,
     audio_engine: ResMut<'w, super::audio::AudioEngine>,
     audio_emitters: Query<'w, 's, &'static super::audio::AudioEmitter>,
+    ambience_holders: Query<'w, 's, &'static super::audio::AmbienceHolder>,
     pending_world: ResMut<'w, PendingWorldSetup>,
+}
+
+/// Whether an entity's sound is heard all around rather than from where it
+/// stands.
+fn is_layer(audio: &wt::AudioDef) -> bool {
+    audio.kind == wt::AudioKind::Ambient && audio.radius.is_none()
 }
 
 impl OpsApplier<'_, '_> {
@@ -120,14 +127,47 @@ impl OpsApplier<'_, '_> {
         }
     }
 
+    /// Hear an entity's sound all around, for as long as it is there: what
+    /// an ambient sound with no radius is.
+    fn hold(&mut self, entity: Entity, name: &str, audio: &wt::AudioDef) {
+        self.audio_engine
+            .hold_layer(name, &audio.source, audio.volume);
+        self.commands
+            .entity(entity)
+            .insert(super::audio::AmbienceHolder {
+                layer: name.to_string(),
+            });
+    }
+
+    /// Stop the sounds of an entity and of everything under it: they go
+    /// with it.
+    fn silence(&mut self, entity: Entity) {
+        let mut under = vec![entity];
+        while let Some(entity) = under.pop() {
+            if let Ok(emitter) = self.audio_emitters.get(entity) {
+                let name = emitter.emitter_name.clone();
+                super::audio::handle_remove_audio_emitter(&name, &mut self.audio_engine);
+            }
+            if let Ok(holder) = self.ambience_holders.get(entity) {
+                self.audio_engine.drop_layer(&holder.layer);
+            }
+            if let Ok(children) = self.children.get(entity) {
+                under.extend(children.iter());
+            }
+        }
+    }
+
     /// Start an entity's own sound, as loading a world does: an emitter
-    /// named after it and attached to it. An ambient sound with no radius is
-    /// a layer of the world's ambience, not an emitter.
+    /// named after it and attached to it, or, for an ambient sound with no
+    /// radius, a layer heard all around.
     fn sound(&mut self, entity: &wt::WorldEntity) {
         let Some(audio) = &entity.audio else {
             return;
         };
-        if audio.kind == wt::AudioKind::Ambient && audio.radius.is_none() {
+        if is_layer(audio) {
+            if let Some(held_by) = self.registry.get_entity_by_id(&entity.id) {
+                self.hold(held_by, entity.name.as_str(), audio);
+            }
             return;
         }
         let Some(sound) = super::compat::audio_source_to_emitter(&audio.source) else {
@@ -170,11 +210,7 @@ impl OpsApplier<'_, '_> {
                 let Some(bevy_entity) = self.registry.get_entity_by_id(id) else {
                     return;
                 };
-                // Its sound goes with it.
-                if let Ok(emitter) = self.audio_emitters.get(bevy_entity) {
-                    let name = emitter.emitter_name.clone();
-                    super::audio::handle_remove_audio_emitter(&name, &mut self.audio_engine);
-                }
+                self.silence(bevy_entity);
                 self.registry.remove_by_entity(bevy_entity);
                 self.commands.entity(bevy_entity).despawn();
             }
@@ -399,8 +435,14 @@ impl OpsApplier<'_, '_> {
                     if self.audio_engine.emitter_names.contains(had) {
                         super::audio::handle_remove_audio_emitter(had, &mut self.audio_engine);
                     }
+                    self.audio_engine.drop_layer(had);
                 }
+                // It may have been the other kind.
+                self.commands
+                    .entity(bevy_entity)
+                    .remove::<(super::audio::AudioEmitter, super::audio::AmbienceHolder)>();
                 match audio {
+                    Some(def) if is_layer(def) => self.hold(bevy_entity, &name, def),
                     Some(def) => {
                         let cmd = super::commands::AudioEmitterCmd {
                             name: name.clone(),
@@ -419,11 +461,7 @@ impl OpsApplier<'_, '_> {
                             None,
                         );
                     }
-                    None => {
-                        self.commands
-                            .entity(bevy_entity)
-                            .remove::<super::audio::AudioEmitter>();
-                    }
+                    None => {}
                 }
             }
         }

@@ -80,6 +80,24 @@ pub struct AudioEngine {
     file_clock: Arc<AtomicU32>,
     /// The open world's `assets/`, where a file sound's relative path is.
     assets: Option<PathBuf>,
+    /// The sounds heard all around that entities hold, by entity name.
+    held: HashMap<String, HeldLayer>,
+}
+
+/// A sound heard all around that an entity holds (`kind: ambient`, with no
+/// radius), as the world gives it.
+#[derive(Debug)]
+struct HeldLayer {
+    volume: f32,
+    /// How much of that volume is heard where the listener stands.
+    share: f32,
+    muted: bool,
+}
+
+/// Marker for an entity that holds a sound heard all around.
+#[derive(Component)]
+pub struct AmbienceHolder {
+    pub layer: String,
 }
 
 pub struct EmitterMeta {
@@ -141,6 +159,9 @@ impl AudioEngine {
         for name in self.emitter_names.drain() {
             let _ = self.update_tx.send(AudioUpdate::RemoveEmitter { name });
         }
+        for (name, _) in self.held.drain() {
+            let _ = self.update_tx.send(AudioUpdate::DropLayer { name });
+        }
         let _ = self.update_tx.send(AudioUpdate::StopSoundtrack);
         self.emitter_meta.clear();
         self.ambience_layer_names.clear();
@@ -177,6 +198,67 @@ impl AudioEngine {
         let _ = self.update_tx.send(AudioUpdate::MuteSoundtrack(muted));
     }
 
+    /// Hear `sound` all around for as long as an entity holds it, in place
+    /// of the one it held.
+    pub fn hold_layer(&mut self, name: &str, sound: &AudioSource, volume: f32) {
+        let _ = self.update_tx.send(AudioUpdate::HoldLayer {
+            name: name.to_string(),
+            sound: self.playable(sound),
+            volume,
+        });
+        let layer = HeldLayer {
+            volume,
+            share: 1.0,
+            muted: false,
+        };
+        self.held.insert(name.to_string(), layer);
+    }
+
+    /// Stop the sound an entity held.
+    pub fn drop_layer(&mut self, name: &str) {
+        if self.held.remove(name).is_some() {
+            let _ = self.update_tx.send(AudioUpdate::DropLayer {
+                name: name.to_string(),
+            });
+        }
+    }
+
+    /// Hear a held layer at `share` of the volume the world gives it, where
+    /// the listener stands now.
+    pub fn share_layer(&mut self, name: &str, share: f32) {
+        let Some(layer) = self.held.get_mut(name) else {
+            return;
+        };
+        if (layer.share - share).abs() < 0.01 {
+            return;
+        }
+        layer.share = share;
+        if !layer.muted {
+            let _ = self.update_tx.send(AudioUpdate::EaseLayer {
+                name: name.to_string(),
+                volume: layer.volume * share,
+            });
+        }
+    }
+
+    /// What is heard of each held layer now, its volume with its share.
+    pub fn held_levels(&self) -> impl Iterator<Item = (&str, f32)> {
+        self.held.iter().map(|(name, layer)| {
+            let share = if layer.muted { 0.0 } else { layer.share };
+            (name.as_str(), layer.volume * share)
+        })
+    }
+
+    /// Play a short sound once, `pan` from -1 on the left to 1.
+    pub fn play_once(&mut self, samples: Arc<[f32]>, rate: u32, volume: f32, pan: f32) {
+        let _ = self.update_tx.send(AudioUpdate::PlayOnce {
+            samples,
+            rate,
+            volume,
+            pan,
+        });
+    }
+
     /// Silence an ambience layer or an emitter by name, or give it back the
     /// volume the world gives it. `false` when nothing sounds by that name.
     pub fn mute(&mut self, name: &str, muted: bool) -> bool {
@@ -185,6 +267,14 @@ impl AudioEngine {
             let _ = self.update_tx.send(AudioUpdate::SetEmitterVolume {
                 name: name.to_string(),
                 volume: at(meta.base_volume),
+            });
+            return true;
+        }
+        if let Some(layer) = self.held.get_mut(name) {
+            layer.muted = muted;
+            let _ = self.update_tx.send(AudioUpdate::EaseLayer {
+                name: name.to_string(),
+                volume: at(layer.volume * layer.share),
             });
             return true;
         }
@@ -284,6 +374,24 @@ enum AudioUpdate {
         name: String,
         volume: f32,
     },
+    HoldLayer {
+        name: String,
+        sound: AudioSource,
+        volume: f32,
+    },
+    DropLayer {
+        name: String,
+    },
+    EaseLayer {
+        name: String,
+        volume: f32,
+    },
+    PlayOnce {
+        samples: Arc<[f32]>,
+        rate: u32,
+        volume: f32,
+        pan: f32,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +433,7 @@ pub fn start_audio_engine() -> Option<AudioEngine> {
                 soundtrack_position,
                 file_clock,
                 assets: None,
+                held: HashMap::new(),
             })
         }
         Err(e) => {
@@ -337,6 +446,10 @@ pub fn start_audio_engine() -> Option<AudioEngine> {
 /// How often the thread wakes, when nothing is sent, to report where the
 /// song is — about two frames.
 const SOUNDTRACK_POLL: Duration = Duration::from_millis(30);
+
+/// How long a held layer takes to reach a new level: long enough that a
+/// step into a doorway is heard as walking in.
+const LAYER_EASE: Duration = Duration::from_millis(350);
 
 fn audio_thread_main(
     rx: mpsc::Receiver<AudioUpdate>,
@@ -458,6 +571,25 @@ fn apply_update(
             AudioUpdate::AmbienceVolume { name, volume } => {
                 engine.set_ambience_volume(&name, volume);
             }
+            AudioUpdate::HoldLayer {
+                name,
+                sound,
+                volume,
+            } => {
+                engine.hold_layer(&name, &sound, volume);
+            }
+            AudioUpdate::DropLayer { name } => {
+                engine.drop_layer(&name);
+            }
+            AudioUpdate::EaseLayer { name, volume } => {
+                engine.ease_ambience_volume(&name, volume, LAYER_EASE);
+            }
+            AudioUpdate::PlayOnce {
+                samples,
+                rate,
+                volume,
+                pan,
+            } => engine.play_once(&samples, rate, volume, pan),
         }
     }
 }
@@ -487,6 +619,7 @@ pub fn init_audio_engine(mut commands: Commands) {
                 soundtrack_position: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
                 file_clock: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
                 assets: None,
+                held: HashMap::new(),
             });
         }
     }
@@ -740,10 +873,13 @@ pub fn handle_audio_info(engine: &AudioEngine) -> GenResponse {
 /// The old system computed quadratic attenuation and stereo panning here,
 /// per emitter per frame; the kira spatial tracks do both from the positions
 /// alone, so this is now just movement, shipped as channel messages.
+///
+/// World positions, so a sound held by a thing's part (a mill's wheel, a
+/// lamp on a house someone moved) is heard from where the part is.
 pub fn spatial_audio_update(
     engine: Res<AudioEngine>,
-    listener_query: Query<&Transform, With<SpatialAudioListener>>,
-    emitter_query: Query<(&Transform, &AudioEmitter)>,
+    listener_query: Query<&GlobalTransform, With<SpatialAudioListener>>,
+    emitter_query: Query<(&GlobalTransform, &AudioEmitter)>,
 ) {
     if !engine.active {
         return;
@@ -753,8 +889,8 @@ pub fn spatial_audio_update(
         return;
     };
 
-    let position = listener_transform.translation.to_array();
-    let rotation = listener_transform.rotation;
+    let position = listener_transform.translation().to_array();
+    let rotation = listener_transform.rotation();
     let _ = engine.update_tx.send(AudioUpdate::SetListener {
         position,
         orientation: [rotation.x, rotation.y, rotation.z, rotation.w],
@@ -763,7 +899,7 @@ pub fn spatial_audio_update(
     for (emitter_transform, emitter) in emitter_query.iter() {
         let _ = engine.update_tx.send(AudioUpdate::SetEmitterPosition {
             name: emitter.emitter_name.clone(),
-            position: emitter_transform.translation.to_array(),
+            position: emitter_transform.translation().to_array(),
         });
     }
 }
@@ -779,6 +915,11 @@ pub fn auto_infer_audio(
     }
 
     for (entity, name, gen_entity, transform) in query.iter() {
+        // A name with a place in it (`old-mill/house-3`) is a generator's,
+        // which gives its things the sounds they have.
+        if name.as_str().contains('/') {
+            continue;
+        }
         match gen_entity.entity_type {
             super::registry::GenEntityType::Primitive | super::registry::GenEntityType::Mesh => {}
             _ => continue,

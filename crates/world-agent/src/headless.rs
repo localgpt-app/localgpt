@@ -250,7 +250,7 @@ pub fn run(dir: &Path, command: Command) -> Result<Report, HeadlessError> {
                         format!(
                             "committed revision {} on a branch: {}",
                             done.revision,
-                            live::describe_ops(&done.ops).join(" · ")
+                            live::changes_of(&done.entry).join(" · ")
                         ),
                         // The id is what continues the branch; main is
                         // untouched, so say so.
@@ -267,7 +267,7 @@ pub fn run(dir: &Path, command: Command) -> Result<Report, HeadlessError> {
                     let line = format!(
                         "committed revision {}: {}",
                         done.revision,
-                        live::describe_ops(&done.ops).join(" · ")
+                        live::changes_of(&done.entry).join(" · ")
                     );
                     Ok(Report::committed(vec![line], &done, &world))
                 }
@@ -301,7 +301,7 @@ pub fn run(dir: &Path, command: Command) -> Result<Report, HeadlessError> {
                             "r{:<3} {:<10} {}",
                             entry.revision,
                             entry.author.name,
-                            live::describe_ops(&entry.edit_ops()).join(" · ")
+                            live::changes_of(entry).join(" · ")
                         )
                     })
                     .collect(),

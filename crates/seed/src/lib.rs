@@ -26,6 +26,7 @@ pub mod recipe;
 pub mod run;
 pub mod site;
 pub mod soup;
+pub mod steps;
 pub mod tune;
 pub mod walk;
 pub mod world;

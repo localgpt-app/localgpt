@@ -33,6 +33,7 @@ use bevy::picking::pointer::{Location, PointerAction, PointerButton, PointerId, 
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
+use localgpt_world_agent::generate::{Generator as _, Run, SEED_WORLD};
 /// What the window and `POST /bookmark` ask of the authority.
 pub use localgpt_world_agent::headless::BookmarkChange;
 use localgpt_world_agent::lint;
@@ -184,6 +185,28 @@ impl Live {
     pub(crate) fn package_dir(&self) -> &Path {
         self.world.dir()
     }
+
+    /// The entry the canvas shows (`None`: the base), and how many the
+    /// history holds: what changes when either does.
+    pub(super) fn entry_on_screen(&self) -> (Option<String>, usize) {
+        (
+            self.view.tip().map(str::to_string),
+            self.world.entries().len(),
+        )
+    }
+
+    /// The seed world that stands where the canvas is: its run.
+    pub(super) fn seed_run(&self) -> Option<Run> {
+        let runs = self.world.runs_at(self.view.tip()?).ok()?;
+        runs.into_iter()
+            .rev()
+            .find(|run| run.generator == SEED_WORLD.name())
+    }
+
+    /// The light and the haze of the document on screen.
+    pub(super) fn environment(&self) -> Option<wt::EnvironmentDef> {
+        self.view.doc().environment.clone()
+    }
 }
 
 /// A person's input, synthesized for a test that drives the canvas with
@@ -252,6 +275,7 @@ fn key_code(name: &str) -> Option<KeyCode> {
         "KeyY" => KeyCode::KeyY,
         "KeyZ" => KeyCode::KeyZ,
         "KeyL" => KeyCode::KeyL,
+        "Tab" => KeyCode::Tab,
         // The camera's keys, to look from somewhere else.
         "KeyW" => KeyCode::KeyW,
         "KeyA" => KeyCode::KeyA,
@@ -692,6 +716,7 @@ pub fn setup_live(app: &mut App, dir: &Path, review: bool) -> anyhow::Result<()>
         .add_plugins((
             super::canvas_edit::CanvasEditPlugin,
             super::shots::ShotsPlugin,
+            super::seed::SeedPlugin,
         ));
     app.add_systems(Update, review_keys.before(live_world))
         // One clock poses the frame, before the canvas applies what came in
@@ -853,18 +878,25 @@ fn propose(
         .unwrap_or(author);
     // A generator's run is shown as what it would make, and committed, once
     // accepted, as the run it is.
-    let ingested = match live
-        .world
-        .expanded(at.as_deref(), &batch)
-        .and_then(|shown| openworldformat::ingest(live.view.doc(), &shown))
-    {
+    let shown = live.world.expanded(at.as_deref(), &batch);
+    let (ingested, run) = match shown
+        .map_err(|refused| refused.errors)
+        .and_then(
+            |(shown, run)| match openworldformat::ingest(live.view.doc(), &shown) {
+                Ok(ingested) => Ok((ingested, run)),
+                Err(refused) => Err(refused.errors),
+            },
+        ) {
         Ok(ingested) => ingested,
-        Err(refused) => {
-            eprintln!("[live] refused: {}", refused.errors.join(" · "));
-            return Reply::status(422, json!({"result": "rejected", "errors": refused.errors}));
+        Err(errors) => {
+            eprintln!("[live] refused: {}", errors.join(" · "));
+            return Reply::status(422, json!({"result": "rejected", "errors": errors}));
         }
     };
-    let changes = live::describe_ops(&ingested.ops);
+    let changes = match run {
+        Some(prefix) => vec![live::describe_run(&prefix, &ingested.ops)],
+        None => live::describe_ops(&ingested.ops),
+    };
     // A held preview ends: the proposal is read against the document, and
     // shown on it.
     let_go(live, applier);
@@ -1919,7 +1951,7 @@ fn publish(live: &Live) -> LiveHistory {
                 parent: e.entry.parent.clone(),
                 revision: e.entry.revision,
                 author: e.entry.author.name.clone(),
-                summary: live::describe_ops(&e.entry.edit_ops()).join(", "),
+                summary: live::changes_of(&e.entry).join(", "),
                 message: e.entry.message.clone(),
                 timestamp_ms: e.entry.timestamp_ms,
                 tip: tips.contains(e.id),
@@ -2240,13 +2272,13 @@ pub(super) fn live_world(
                         let on_screen = follow(live, &mut applier, &done);
                         live.status = Some(status_line(
                             &done,
-                            &live::describe_ops(&done.ops).join(" · "),
+                            &live::changes_of(&done.entry).join(" · "),
                         ));
                         eprintln!(
                             "[live] revision {}{} · {}",
                             done.revision,
                             if done.forked { " (a branch)" } else { "" },
-                            live::describe_ops(&done.ops).join(" · ")
+                            live::changes_of(&done.entry).join(" · ")
                         );
                         // The receipt every writer gets, `localgpt world`'s
                         // too, and whether the canvas shows it: not when the
@@ -2936,6 +2968,7 @@ fn live_view(
     soundtrack: Option<Res<localgpt_world_bevy::modulation::Soundtrack>>,
     presentation: Res<super::behaviors::LivePresentation>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    here: super::seed::Here,
 ) {
     let live = &mut *live;
     if let Some(def) = live.camera.take()
@@ -3038,6 +3071,9 @@ fn live_view(
                 "view": cameras.single().ok().map(|(_, global)| json!({
                     "position": global.translation().to_array(),
                     "forward": global.forward().as_vec3().to_array(),
+                    // In a seed world: on foot or not, on what, and how
+                    // loud each sound heard all around is there.
+                    "place": here.report(),
                 })),
                 // The primary as the scene draws it.
                 "scene": selection
@@ -3112,7 +3148,7 @@ fn history(
                 // intent keeps it too, with `via`.
                 "message": intent.as_ref().and_then(|i| i.get("message").cloned()).unwrap_or(Value::Null),
                 "intent": intent,
-                "changes": live::describe_ops(&entry.edit_ops()),
+                "changes": live::changes_of(entry),
                 "entities": counts.get(n).copied().flatten(),
             })
         })

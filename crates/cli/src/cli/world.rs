@@ -1384,7 +1384,7 @@ fn offline_log(dir: &Path) -> Result<Value> {
                 "revision": entry.revision,
                 "author": entry.author.name,
                 "message": live::message_of(entry),
-                "changes": live::describe_ops(&entry.edit_ops()),
+                "changes": live::changes_of(entry),
             });
             if let Some(counts) = &counts {
                 row["entities"] = json!(counts[n]);

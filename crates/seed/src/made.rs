@@ -57,8 +57,8 @@ pub mod name {
 const MAX_GROUPS: usize = 600;
 
 /// The sounds that play from a place, at most this many.
-const MAX_SHORE: usize = 10;
-const MAX_FLOCKS: usize = 3;
+const MAX_SHORE: usize = 12;
+const MAX_FLOCKS: usize = 6;
 const MAX_HUMS: usize = 12;
 
 struct Making<'w> {
@@ -123,8 +123,6 @@ pub fn made(w: &World) -> Made {
     m.sounds();
 
     let look = &m.look;
-    let most = |c: V3| c.into_iter().fold(1e-6, f64::max);
-    let sky = most(look.sky_light);
     let eyes = [
         f64::from(w.spawn[0]) / 100.0,
         f64::from(w.spawn[4]) / 100.0 + 1.62,
@@ -135,16 +133,7 @@ pub fn made(w: &World) -> Made {
     let ahead = [sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)];
     let toward: V3 = std::array::from_fn(|i| eyes[i] + ahead[i] * 20.0);
     let mut world = wt::WorldManifest::new(w.recipe.name.clone());
-    world.environment = Some(wt::EnvironmentDef {
-        background_color: Some(rgba(mix3(look.sky_low, look.sky_top, 0.35))),
-        ambient_intensity: Some(num(sky * AMBIENT)),
-        ambient_color: Some(rgba(scale(look.sky_light, 1.0 / sky))),
-        // The haze thickens faster than an exponential does; they agree
-        // where half of a thing is gone.
-        fog_density: Some(short(look.haze * 0.8, 1e-6) as f32),
-        fog_color: Some(rgba(look.sky_low)),
-        extra: BTreeMap::new(),
-    });
+    world.environment = Some(environment(look));
     world.camera = Some(wt::CameraDef {
         position: at3(eyes),
         look_at: at3(toward),
@@ -162,6 +151,21 @@ pub fn made(w: &World) -> Made {
     Made {
         world,
         files: m.files,
+    }
+}
+
+/// The light and the haze a world stands in.
+pub fn environment(look: &Look) -> wt::EnvironmentDef {
+    let sky = look.sky_light.into_iter().fold(1e-6, f64::max);
+    wt::EnvironmentDef {
+        background_color: Some(rgba(mix3(look.sky_low, look.sky_top, 0.35))),
+        ambient_intensity: Some(num(sky * AMBIENT)),
+        ambient_color: Some(rgba(scale(look.sky_light, 1.0 / sky))),
+        // The haze thickens faster than an exponential does; they agree
+        // where half of a thing is gone.
+        fog_density: Some(short(look.haze * 0.8, 1e-6) as f32),
+        fog_color: Some(rgba(look.sky_low)),
+        extra: BTreeMap::new(),
     }
 }
 
@@ -622,7 +626,11 @@ impl Making<'_> {
 
         // What is heard from a place.
         let level = w.sea_level().unwrap_or(0.0);
-        for (n, s) in spread(&shore(w), MAX_SHORE).into_iter().enumerate() {
+        let start = [w.spawn[0], w.spawn[1]].map(|v| f64::from(v) / 100.0);
+        for (n, s) in about(start, &shore(w), MAX_SHORE, 44.0)
+            .into_iter()
+            .enumerate()
+        {
             let big = s.size;
             let audio = match w.sea() {
                 "water" if big > 0.35 => sound(
@@ -630,74 +638,81 @@ impl Making<'_> {
                         wave_size: num(clamp(big, 0.3, 1.0)),
                     },
                     0.25 + 0.4 * big,
-                    Some(70.0),
+                    Some(150.0),
                 ),
-                "water" => sound(AudioSource::Water { turbulence: 0.35 }, 0.3, Some(34.0)),
+                "water" => sound(AudioSource::Water { turbulence: 0.35 }, 0.3, Some(70.0)),
                 "lava" => sound(
                     AudioSource::Fire {
                         intensity: 0.9,
                         crackle: 0.5,
                     },
                     0.5,
-                    Some(55.0),
+                    Some(90.0),
                 ),
-                "cloud" => sound(AudioSource::WindEmitter { pitch: 420.0 }, 0.3, Some(60.0)),
-                _ => sound(AudioSource::WindEmitter { pitch: 180.0 }, 0.25, Some(50.0)),
+                "cloud" => sound(AudioSource::WindEmitter { pitch: 420.0 }, 0.3, Some(90.0)),
+                _ => sound(AudioSource::WindEmitter { pitch: 180.0 }, 0.25, Some(80.0)),
             };
             let at = [s.x + s.out[0] * 14.0, level + 0.5, s.z + s.out[1] * 14.0];
             self.add(format!("air/shore-{}", n + 1), Some(id), at).audio = Some(audio);
         }
-        let from = |m: &mut Self, what: &[Rustle], name: &str, most: usize, up: f64| {
-            let all: Vec<&Rustler> = plants.iter().filter(|p| what.contains(&p.what)).collect();
-            let spots: Vec<ShoreSpot> = all
-                .iter()
-                .map(|p| ShoreSpot {
-                    x: p.at[0],
-                    z: p.at[2],
-                    size: p.at[1] + up * p.size,
-                    out: [0.0; 2],
-                })
-                .collect();
-            spread(&spots, most)
-                .into_iter()
-                .enumerate()
-                .map(|(n, s)| {
-                    let name = m.free(format!("air/{name}-{}", n + 1));
-                    m.add(name, Some(id), [s.x, s.size, s.z]);
-                    m.entities.len() - 1
-                })
-                .collect::<Vec<_>>()
-        };
+        let from =
+            |m: &mut Self, what: &[Rustle], name: &str, (most, apart): (usize, f64), up: f64| {
+                let all: Vec<&Rustler> = plants.iter().filter(|p| what.contains(&p.what)).collect();
+                let spots: Vec<ShoreSpot> = all
+                    .iter()
+                    .map(|p| ShoreSpot {
+                        x: p.at[0],
+                        z: p.at[2],
+                        size: p.at[1] + up * p.size,
+                        out: [0.0; 2],
+                    })
+                    .collect();
+                about(start, &spots, most, apart)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, s)| {
+                        let name = m.free(format!("air/{name}-{}", n + 1));
+                        m.add(name, Some(id), [s.x, s.size, s.z]);
+                        m.entities.len() - 1
+                    })
+                    .collect::<Vec<_>>()
+            };
         if climate.alive() && !climate.night && trees > 5.0 {
             for (n, e) in from(
                 self,
                 &[Rustle::Leaves, Rustle::Needles],
                 "birds",
-                MAX_FLOCKS,
+                (MAX_FLOCKS, 60.0),
                 4.5,
             )
             .into_iter()
             .enumerate()
             {
-                let wav = self.loop_of(tune::birds(w.number, n as u32));
-                self.entities[e].audio = Some(sound(wav, 0.45, Some(80.0)));
+                let wav = self.loop_of(tune::birds(w.number, n as u32 % 3));
+                self.entities[e].audio = Some(sound(wav, 0.45, Some(130.0)));
             }
         }
         if climate.alive() && climate.night && trees > 5.0 && air != "rain" {
-            for e in from(self, &[Rustle::Leaves, Rustle::Needles], "owl", 1, 5.0) {
+            for e in from(
+                self,
+                &[Rustle::Leaves, Rustle::Needles],
+                "owl",
+                (1, 0.0),
+                5.0,
+            ) {
                 let wav = self.loop_of(tune::owl(w.number));
-                self.entities[e].audio = Some(sound(wav, 0.4, Some(110.0)));
+                self.entities[e].audio = Some(sound(wav, 0.4, Some(160.0)));
             }
         }
         if climate.alive() && w.sea() == "water" && (climate.dusk || air == "rain") {
-            for e in from(self, &[Rustle::Reeds], "frogs", 2, 0.3) {
+            for e in from(self, &[Rustle::Reeds], "frogs", (2, 50.0), 0.3) {
                 let wav = self.loop_of(tune::frogs(w.number));
-                self.entities[e].audio = Some(sound(wav, 0.35, Some(45.0)));
+                self.entities[e].audio = Some(sound(wav, 0.35, Some(80.0)));
             }
         }
-        for e in from(self, &[Rustle::Crystal], "crystals", 3, 1.0) {
+        for e in from(self, &[Rustle::Crystal], "crystals", (3, 40.0), 1.0) {
             let wav = self.loop_of(tune::chimes(w.number));
-            self.entities[e].audio = Some(sound(wav, 0.3, Some(30.0)));
+            self.entities[e].audio = Some(sound(wav, 0.3, Some(50.0)));
         }
         if air == "embers" {
             self.add("air/embers".into(), Some(id), [0.0; 3]).audio = Some(sound(
@@ -816,35 +831,19 @@ pub fn foot_of(w: &World, pieces: &[usize], lamps: &[usize]) -> V3 {
     ]
 }
 
-/// Up to `most` of these, as far from each other as they get: the biggest
-/// first, then always the one farthest from those taken.
-fn spread(spots: &[ShoreSpot], most: usize) -> Vec<ShoreSpot> {
-    let Some(first) = (0..spots.len()).max_by(|&a, &b| {
-        spots[a]
-            .size
-            .partial_cmp(&spots[b].size)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(b.cmp(&a))
-    }) else {
-        return Vec::new();
-    };
-    let gap = |a: &ShoreSpot, b: &ShoreSpot| (a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z);
-    let mut out = vec![spots[first]];
-    let mut away: Vec<f64> = spots.iter().map(|s| gap(s, &spots[first])).collect();
-    while out.len() < most {
-        let mut best = 0;
-        for i in 1..spots.len() {
-            if away[i] > away[best] {
-                best = i;
-            }
-        }
-        // Closer than this, two sound as one.
-        if away[best] < 30.0 * 30.0 {
+/// Up to `most` of these, the nearest to where one starts first, each at
+/// least `apart` metres from the others: closer, two sound as one.
+fn about(start: [f64; 2], spots: &[ShoreSpot], most: usize, apart: f64) -> Vec<ShoreSpot> {
+    let gap = |a: [f64; 2], b: &ShoreSpot| (a[0] - b.x).powi(2) + (a[1] - b.z).powi(2);
+    let mut by_way: Vec<(f64, &ShoreSpot)> = spots.iter().map(|s| (gap(start, s), s)).collect();
+    by_way.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<ShoreSpot> = Vec::new();
+    for (_, spot) in by_way {
+        if out.len() == most {
             break;
         }
-        out.push(spots[best]);
-        for (a, s) in away.iter_mut().zip(spots) {
-            *a = a.min(gap(s, &spots[best]));
+        if out.iter().all(|o| gap([o.x, o.z], spot) >= apart * apart) {
+            out.push(*spot);
         }
     }
     out
@@ -938,25 +937,14 @@ fn near_land(i: usize, j: usize) -> bool {
     inside(i) && inside(j)
 }
 
-/// The depth, in metres, at which the sea's corners reach full alpha. A
-/// renderer that knows it can read the depth back.
-pub const DEEP: f64 = 8.0;
+/// A corner of the sea's surface, at height 0, and how deep it is there.
+pub type SeaCorner = (V3, f64);
 
-/// The sea's surface at height 0, each corner's alpha how deep it is there.
-pub fn sea_mesh(w: &World, look: &Look) -> Soup {
-    let mut soup = Soup::default();
+/// The sea's surface as triangles: over every hollow it fills, and on past
+/// the far land to where the haze takes it.
+pub fn sea_cells(w: &World) -> Vec<[SeaCorner; 3]> {
+    let mut out = Vec::new();
     let level = w.sea_level().unwrap_or(0.0);
-    let color = look.sea_color;
-    let clear = matches!(w.sea(), "water" | "cloud");
-    let ink = |depth: f64| {
-        // Shallows are clear, and a metre or two down it hides the ground.
-        let a = if clear {
-            0.92 * smooth(-0.3, 3.0, depth)
-        } else {
-            1.0
-        };
-        [color[0], color[1], color[2], a]
-    };
     let mut cells = |heights: &[i32], n: usize, step: f64, half: f64, hole: bool| {
         for j in 0..n - 1 {
             for i in 0..n - 1 {
@@ -976,26 +964,45 @@ pub fn sea_mesh(w: &World, look: &Look) -> Soup {
                 if c.iter().all(|c| c.1 < -0.3) {
                     continue;
                 }
-                let [a, b, d, e] = c.map(|(p, depth)| (p, ink(depth)));
-                soup.tri([a, b, d]);
-                soup.tri([d, b, e]);
+                let [a, b, d, e] = c;
+                out.push([a, b, d]);
+                out.push([d, b, e]);
             }
         }
     };
     cells(&w.heights, GRID, STEP, HALF, false);
     cells(&w.far, FAR_GRID, FAR_STEP, FAR_HALF, true);
-    // And on past the far land, to where the haze takes it.
     let (o, i) = (5200.0, FAR_HALF);
-    let deep = ink(40.0);
     for [a, b, c, d] in [
         [-o, -o, o, -i],
         [-o, i, o, o],
         [-o, -i, -i, i],
         [i, -i, o, i],
     ] {
-        let p = |x: f64, z: f64| ([x, 0.0, z], deep);
-        soup.tri([p(a, b), p(a, d), p(c, b)]);
-        soup.tri([p(c, b), p(a, d), p(c, d)]);
+        let p = |x: f64, z: f64| ([x, 0.0, z], 40.0);
+        out.push([p(a, b), p(a, d), p(c, b)]);
+        out.push([p(c, b), p(a, d), p(c, d)]);
+    }
+    out
+}
+
+/// The sea's surface at height 0, each corner's alpha how much of the ground
+/// it hides there.
+pub fn sea_mesh(w: &World, look: &Look) -> Soup {
+    let mut soup = Soup::default();
+    let color = look.sea_color;
+    let clear = matches!(w.sea(), "water" | "cloud");
+    let ink = |(p, depth): SeaCorner| {
+        // Shallows are clear, and a metre or two down it hides the ground.
+        let a = if clear {
+            0.92 * smooth(-0.3, 3.0, depth)
+        } else {
+            1.0
+        };
+        (p, [color[0], color[1], color[2], a])
+    };
+    for corners in sea_cells(w) {
+        soup.tri(corners.map(ink));
     }
     soup
 }
@@ -1131,8 +1138,13 @@ mod tests {
             out: [0.0; 2],
         };
         let spots: Vec<ShoreSpot> = (0..100).map(|i| s(f64::from(i))).collect();
-        let x: Vec<f64> = spread(&spots, 9).iter().map(|s| s.x).collect();
-        assert_eq!(x, [99.0, 0.0, 49.0]);
-        assert!(spread(&[], 3).is_empty());
+        let x = |most, apart| -> Vec<f64> {
+            let taken = about([40.0, 3.0], &spots, most, apart);
+            taken.iter().map(|s| s.x).collect()
+        };
+        // The nearest to the start first, then outward from there.
+        assert_eq!(x(9, 30.0), [40.0, 10.0, 70.0]);
+        assert_eq!(x(2, 30.0), [40.0, 10.0]);
+        assert!(about([0.0; 2], &[], 3, 1.0).is_empty());
     }
 }

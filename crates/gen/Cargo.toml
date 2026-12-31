@@ -15,6 +15,7 @@ name = "localgpt-gen"
 path = "src/main.rs"
 
 [dependencies]
+localgpt-seed = { workspace = true }
 localgpt-world-types = { workspace = true }
 # The format crate itself, for the dry run a reviewed batch gets (ingest
 # against the world on screen, without writing).

@@ -112,6 +112,23 @@ pub struct Me {
 }
 
 impl Me {
+    /// Someone whose eyes are here, off the ground: a camera that flies.
+    pub fn flying(eyes: V3, yaw: f64, pitch: f64) -> Self {
+        let y = eyes[1] - EYES;
+        Self {
+            x: eyes[0],
+            y,
+            z: eyes[2],
+            yaw,
+            pitch,
+            flying: true,
+            on_ground: false,
+            stride: 0.0,
+            fall: 0.0,
+            eased: y,
+        }
+    }
+
     pub fn eyes(&self) -> V3 {
         [self.x, self.eased + EYES, self.z]
     }

@@ -5995,6 +5995,7 @@ dependencies = [
  "jiff",
  "libc",
  "localgpt-previs",
+ "localgpt-seed",
  "localgpt-world-agent",
  "localgpt-world-audio",
  "localgpt-world-bevy",

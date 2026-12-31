@@ -998,8 +998,12 @@ pub fn setup_gen_app(
         // that keeps the pointer and the keys while it has them.
         .add_systems(
             Update,
-            fly_cam_movement
-                .run_if(avatar::in_freefly_mode.and_then(super::shots::not_looking_through)),
+            fly_cam_movement.run_if(
+                avatar::in_freefly_mode
+                    .and_then(super::shots::not_looking_through)
+                    // In a seed world the camera may be walking.
+                    .and_then(super::seed::flying),
+            ),
         )
         .add_systems(
             Update,

@@ -26,16 +26,21 @@
 //! that clock, so files of one length play in phase whenever each was added:
 //! a song's stems, placed as four emitters, still add up to the song
 //! ([`Engine::file_clock`]).
+//!
+//! What is heard all around comes in two kinds of **layer**: the world's own
+//! ambience, replaced whole ([`Engine::set_ambience`]), and one an entity
+//! holds, there while the entity is ([`Engine::hold_layer`]).
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use kira::clock::{ClockHandle, ClockSpeed};
 use kira::listener::ListenerHandle;
+use kira::sound::static_sound::{StaticSoundData, StaticSoundSettings};
 use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle};
 use kira::sound::{FromFileError, PlaybackState};
 use kira::track::{SpatialTrackBuilder, SpatialTrackHandle, TrackBuilder, TrackHandle};
-use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Tween};
+use kira::{AudioManager, AudioManagerSettings, Decibels, DefaultBackend, Frame, Tween};
 use localgpt_world_types as wt;
 use tracing::{debug, warn};
 
@@ -67,7 +72,7 @@ struct Layer {
     name: String,
     track: TrackHandle,
     /// Dropping this stops the voice, so it is held for exactly that.
-    _voice: FundspHandle,
+    _voice: Voice,
 }
 
 /// One playing spatial emitter.
@@ -96,6 +101,8 @@ pub struct Engine {
     manager: AudioManager,
     listener: ListenerHandle,
     ambience: Vec<Layer>,
+    /// The layers entities hold, beside the world's own.
+    held: Vec<Layer>,
     emitters: HashMap<String, Emitter>,
     soundtrack: Option<Song>,
     /// The clock file emitters start on; `None` if the mixer had no room.
@@ -163,6 +170,7 @@ impl Engine {
             manager,
             listener,
             ambience: Vec::new(),
+            held: Vec::new(),
             emitters: HashMap::new(),
             soundtrack: None,
             clock,
@@ -212,25 +220,84 @@ impl Engine {
     pub fn set_ambience(&mut self, layers: &[(String, wt::AudioSource, f32)]) {
         self.ambience.clear();
         for (name, source, volume) in layers {
-            let Some(graph) = crate::graphs::build(source) else {
-                debug!("audio: ambience layer {name} is not synthesis — skipped");
-                continue;
-            };
-            let Ok(mut track) = self
-                .manager
-                .add_sub_track(TrackBuilder::new().volume(amplitude_to_db(*volume)))
-            else {
-                warn!("audio: mixer is full — ambience layer {name} dropped");
-                continue;
-            };
-            match track.play(Fundsp::new(graph, GRAPH_RATE)) {
-                Ok(voice) => self.ambience.push(Layer {
-                    name: name.clone(),
-                    track,
-                    _voice: voice,
-                }),
-                Err(e) => warn!("audio: ambience layer {name} would not play ({e})"),
+            if let Some(layer) = self.layer(name, source, *volume) {
+                self.ambience.push(layer);
             }
+        }
+    }
+
+    /// A layer heard all around, on a track of its own. A file streams, as
+    /// an emitter's does.
+    fn layer(&mut self, name: &str, source: &wt::AudioSource, volume: f32) -> Option<Layer> {
+        let sound = self.sound("layer", name, source)?;
+        let Ok(mut track) = self
+            .manager
+            .add_sub_track(TrackBuilder::new().volume(amplitude_to_db(volume)))
+        else {
+            warn!("audio: mixer is full — ambience layer {name} dropped");
+            return None;
+        };
+        let voice = match sound {
+            Sound::Synth(graph) => track
+                .play(Fundsp::new(graph, GRAPH_RATE))
+                .map(Voice::Synth)
+                .map_err(|e| e.to_string()),
+            Sound::File(data) => track
+                .play(*data)
+                .map(Voice::File)
+                .map_err(|e| e.to_string()),
+        };
+        match voice {
+            Ok(voice) => Some(Layer {
+                name: name.to_string(),
+                track,
+                _voice: voice,
+            }),
+            Err(e) => {
+                warn!("audio: ambience layer {name} would not play ({e})");
+                None
+            }
+        }
+    }
+
+    /// Add a layer an entity holds, in place of the one it had. The world's
+    /// own ambience is left as it is.
+    pub fn hold_layer(&mut self, name: &str, source: &wt::AudioSource, volume: f32) -> bool {
+        self.drop_layer(name);
+        match self.layer(name, source, volume) {
+            Some(layer) => {
+                self.held.push(layer);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stop a layer an entity held.
+    pub fn drop_layer(&mut self, name: &str) -> bool {
+        let before = self.held.len();
+        self.held.retain(|l| l.name != name);
+        self.held.len() < before
+    }
+
+    /// The layers entities hold, in the order they came.
+    pub fn held_names(&self) -> Vec<&str> {
+        self.held.iter().map(|l| l.name.as_str()).collect()
+    }
+
+    /// Play a short sound once: mono `samples` at `rate`, `pan` from -1 on
+    /// the left to 1 on the right.
+    pub fn play_once(&mut self, samples: &[f32], rate: u32, volume: f32, pan: f32) {
+        let data = StaticSoundData {
+            sample_rate: rate,
+            frames: samples.iter().map(|&s| Frame::new(s, s)).collect(),
+            settings: StaticSoundSettings::new()
+                .volume(amplitude_to_db(volume))
+                .panning(pan.clamp(-1.0, 1.0)),
+            slice: None,
+        };
+        if let Err(e) = self.manager.play(data) {
+            debug!("audio: a one-shot would not play ({e})");
         }
     }
 
@@ -239,16 +306,29 @@ impl Engine {
         self.ambience.iter().map(|l| l.name.as_str()).collect()
     }
 
-    /// Volume of one ambience layer, as amplitude.
+    /// Volume of one ambience layer, as amplitude, the world's own or one
+    /// an entity holds.
     pub fn set_ambience_volume(&mut self, name: &str, amplitude: f32) -> bool {
-        if let Some(layer) = self.ambience.iter_mut().find(|l| l.name == name) {
-            layer
-                .track
-                .set_volume(amplitude_to_db(amplitude), instant());
-            true
-        } else {
-            false
-        }
+        self.ease_ambience_volume(name, amplitude, std::time::Duration::ZERO)
+    }
+
+    /// [`Self::set_ambience_volume`], reached over `within`.
+    pub fn ease_ambience_volume(
+        &mut self,
+        name: &str,
+        amplitude: f32,
+        within: std::time::Duration,
+    ) -> bool {
+        let mut layers = self.ambience.iter_mut().chain(&mut self.held);
+        let Some(layer) = layers.find(|l| l.name == name) else {
+            return false;
+        };
+        let tween = Tween {
+            duration: within,
+            ..Default::default()
+        };
+        layer.track.set_volume(amplitude_to_db(amplitude), tween);
+        true
     }
 
     /// Add a spatial emitter. `radius` is where it fades out; kira attenuates
@@ -265,23 +345,8 @@ impl Engine {
         position: [f32; 3],
         radius: f32,
     ) -> bool {
-        let sound = match source {
-            wt::AudioSource::File { path, looping } => {
-                match self.file_sound(Path::new(path), *looping) {
-                    Ok(data) => Sound::File(Box::new(data)),
-                    Err(e) => {
-                        warn!("audio: emitter {name}: {e}");
-                        return false;
-                    }
-                }
-            }
-            _ => match crate::graphs::build(source) {
-                Some(graph) => Sound::Synth(graph),
-                None => {
-                    debug!("audio: emitter {name} is not synthesis — skipped");
-                    return false;
-                }
-            },
+        let Some(sound) = self.sound("emitter", name, source) else {
+            return false;
         };
         let builder = SpatialTrackBuilder::new()
             .volume(amplitude_to_db(volume))
@@ -320,6 +385,29 @@ impl Engine {
             Err(e) => {
                 warn!("audio: emitter {name} would not play ({e})");
                 false
+            }
+        }
+    }
+
+    /// What a source plays; `None` for one that is silent, that nothing
+    /// here can play, or a file that does not decode.
+    fn sound(&self, what: &str, name: &str, source: &wt::AudioSource) -> Option<Sound> {
+        match source {
+            wt::AudioSource::File { path, looping } => {
+                match self.file_sound(Path::new(path), *looping) {
+                    Ok(data) => Some(Sound::File(Box::new(data))),
+                    Err(e) => {
+                        warn!("audio: {what} {name}: {e}");
+                        None
+                    }
+                }
+            }
+            _ => {
+                let graph = crate::graphs::build(source).map(Sound::Synth);
+                if graph.is_none() {
+                    debug!("audio: {what} {name} is not synthesis — skipped");
+                }
+                graph
             }
         }
     }
@@ -715,6 +803,19 @@ mod tests {
                 assert!(engine.set_emitter_volume("campfire", 0.4));
                 assert!(engine.remove_emitter("campfire"));
                 assert!(!engine.remove_emitter("campfire"));
+
+                // A layer an entity holds outlives a new ambience.
+                let hum = wt::AudioSource::Hum {
+                    frequency: 60.0,
+                    warmth: 0.5,
+                };
+                assert!(engine.hold_layer("air/wind", &hum, 0.0));
+                assert!(engine.hold_layer("air/wind", &hum, 0.1), "in its place");
+                engine.set_ambience(&[]);
+                assert_eq!(engine.held_names(), ["air/wind"]);
+                assert!(engine.set_ambience_volume("air/wind", 0.0));
+                assert!(engine.drop_layer("air/wind"));
+                assert!(!engine.drop_layer("air/wind"));
 
                 // Silence is the absence of a voice, so it adds no layer.
                 engine.set_ambience(&[("quiet".to_string(), wt::AudioSource::Silence, 1.0)]);

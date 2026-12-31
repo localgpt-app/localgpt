@@ -30,6 +30,7 @@ pub mod plugin;
 pub mod region_dirty;
 pub mod registry;
 pub mod replay;
+pub mod seed;
 pub mod shots;
 pub mod sync;
 pub mod tools;

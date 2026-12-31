@@ -182,7 +182,7 @@ pub fn receipt(done: &Committed, head: Option<String>, on_screen: Option<bool>) 
         "parent": done.entry.parent,
         "branch": done.forked,
         "head": head,
-        "changes": describe_ops(&done.ops),
+        "changes": changes_of(&done.entry),
         "spawned": done.spawned,
         "stored": done.stored,
         "warnings": done.warnings,
@@ -593,11 +593,16 @@ impl LiveWorld {
     }
 
     /// A batch as the ops it would commit at entry `at` (`None`: the head),
-    /// a `run` worked out into what it makes: what a reviewer is shown. The
-    /// batch itself is what is committed when they accept.
-    pub fn expanded(&self, at: Option<&str>, batch: &Value) -> Result<Value, Rejected> {
+    /// a `run` worked out into what it makes: what a reviewer is shown, with
+    /// the run's prefix when it is one. The batch itself is what is
+    /// committed when they accept.
+    pub fn expanded(
+        &self,
+        at: Option<&str>,
+        batch: &Value,
+    ) -> Result<(Value, Option<String>), Rejected> {
         let Some(ask) = batch.get("run") else {
-            return Ok(batch.clone());
+            return Ok((batch.clone(), None));
         };
         let ask = Request::read(ask).map_err(Rejected::one)?;
         let (doc, standing) = match at {
@@ -616,7 +621,7 @@ impl LiveWorld {
             &ask,
         )
         .map_err(Rejected::one)?;
-        Ok(json!({ "ops": plan.ops }))
+        Ok((json!({ "ops": plan.ops }), Some(plan.run.prefix)))
     }
 
     /// Every run in the history, oldest first, as its entry has it: the
@@ -2320,8 +2325,7 @@ pub fn message_of(entry: &OpLogEntry) -> Option<String> {
 /// An entry as a commit: author, subject (the sender's message, or what the
 /// ops did), and a body listing the ops.
 fn describe_entry(entry: &OpLogEntry) -> (String, String, String) {
-    let ops = entry.edit_ops();
-    let lines = describe_ops(&ops);
+    let lines = changes_of(entry);
     let intent = entry.ops.iter().find_map(|op| match op {
         SessionOp::Tool(t) if t.tool == "live" => Some(&t.args),
         _ => None,
@@ -2337,6 +2341,48 @@ fn describe_entry(entry: &OpLogEntry) -> (String, String, String) {
     };
     let body = format!("revision {}\n\n{}", entry.revision, lines.join("\n"));
     (entry.author.name.clone(), subject, body)
+}
+
+/// What an entry changed, for people: a line per op ([`describe_ops`]), or,
+/// for a generator's run, one line for everything it made.
+pub fn changes_of(entry: &OpLogEntry) -> Vec<String> {
+    let ops = entry.edit_ops();
+    match Run::of(entry) {
+        Some(run) => vec![describe_run(&run.prefix, &ops)],
+        None => describe_ops(&ops),
+    }
+}
+
+/// A run's ops in a line: `made harbour: 212 things`, or, run again,
+/// `made harbour again: 4 added, 31 changed, 1 removed`.
+pub fn describe_run(prefix: &str, ops: &[EditOp]) -> String {
+    let (mut added, mut changed, mut removed) = (0, 0, 0);
+    let mut rooted = false;
+    for op in ops {
+        match op {
+            EditOp::SpawnEntity { entity } => {
+                added += 1;
+                rooted |= entity.name.0 == prefix.trim_end_matches('/');
+            }
+            EditOp::ModifyEntity { .. } => changed += 1,
+            EditOp::DeleteEntity { .. } => removed += 1,
+            _ => {}
+        }
+    }
+    let name = prefix.trim_end_matches('/');
+    if rooted {
+        return format!("made {name}: {added} things");
+    }
+    let parts: Vec<String> = [(added, "added"), (changed, "changed"), (removed, "removed")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    if parts.is_empty() {
+        format!("made {name} again: its light and view")
+    } else {
+        format!("made {name} again: {}", parts.join(", "))
+    }
 }
 
 /// One line per op, for people: `spawn #21 lantern`, `modify #10 (transform)`.
