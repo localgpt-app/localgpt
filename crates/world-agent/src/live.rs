@@ -48,6 +48,7 @@ use sync::{
 use wt::{EditOp, WorldEntity, WorldManifest};
 
 use crate::cells;
+use crate::generate::{self, Request, Run};
 use crate::session::sha256_hex;
 
 /// The world now.
@@ -148,6 +149,8 @@ pub struct Committed {
     /// True when the batch started or extended a branch rather than main —
     /// the head did not move, and `manifest.json` is unchanged.
     pub forked: bool,
+    /// The generator's run this entry is, when the batch asked for one.
+    pub run: Option<Run>,
 }
 
 /// A batch the world refused; nothing changed.
@@ -184,6 +187,9 @@ pub fn receipt(done: &Committed, head: Option<String>, on_screen: Option<bool>) 
         "stored": done.stored,
         "warnings": done.warnings,
     });
+    if let Some(run) = &done.run {
+        receipt["run"] = run.summary();
+    }
     if let Some(on_screen) = on_screen {
         receipt["on_screen"] = json!(on_screen);
     }
@@ -345,19 +351,36 @@ impl LiveWorld {
         author: &str,
         message: Option<&str>,
     ) -> Result<Committed, Rejected> {
-        let (ops, author, message, at, expected) = match input {
+        let (ops, run, author, message, at, expected) = match input {
             Value::Array(ops) => (
                 ops.clone(),
+                None,
                 author.to_string(),
                 message.map(str::to_string),
                 at.map(str::to_string),
                 None,
             ),
             Value::Object(body) => {
-                let Some(Value::Array(ops)) = body.get("ops") else {
-                    return Err(Rejected::one(
-                        "send a JSON array of ops, or {\"ops\": [...], \"author\": ..., \"message\": ..., \"at\": ..., \"expected_revision\": ...}",
-                    ));
+                // A generator's run stands where ops do: it makes its own.
+                let run = match (body.get("run"), body.get("ops")) {
+                    (None | Some(Value::Null), _) => None,
+                    (Some(run), None | Some(Value::Null)) => {
+                        Some(Request::read(run).map_err(Rejected::one)?)
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(Rejected::one(
+                            "a batch holds \"ops\" or a \"run\", not both: a run makes its own ops",
+                        ));
+                    }
+                };
+                let ops = match body.get("ops") {
+                    Some(Value::Array(ops)) => ops.as_slice(),
+                    _ if run.is_some() => &[],
+                    _ => {
+                        return Err(Rejected::one(
+                            "send a JSON array of ops, or {\"ops\": [...], \"author\": ..., \"message\": ..., \"at\": ..., \"expected_revision\": ...}",
+                        ));
+                    }
                 };
                 // The revision the author read, when they say so
                 // (spec/session.md, "Authoring"): a world that moved
@@ -403,16 +426,19 @@ impl LiveWorld {
                         ));
                     }
                 };
-                (ops.clone(), author, message, at, expected)
+                (ops.to_vec(), run, author, message, at, expected)
             }
             _ => return Err(Rejected::one("send a JSON array of ops")),
         };
         // Naming main's tip is committing on main.
         let branch_from = at.filter(|at| Some(at.as_str()) != self.main_tip().as_deref());
         // The world the batch is read against: the head, or the fork point.
-        let start = match &branch_from {
-            None => self.head.clone(),
-            Some(at) => self.fork_point(at)?.0,
+        let (start, path) = match &branch_from {
+            None => (self.head.clone(), None),
+            Some(at) => {
+                let (doc, path) = self.fork_point(at)?;
+                (doc, Some(path))
+            }
         };
         if let Some(expected) = expected {
             // The head's revision, or the fork point's: the document the
@@ -432,6 +458,29 @@ impl LiveWorld {
                 )));
             }
         }
+        let (ops, run) = match run {
+            None => (ops, None),
+            Some(ask) => {
+                let standing = match &path {
+                    None => self.runs(),
+                    Some(path) => self.standing(path, &start),
+                };
+                let mut plan = generate::plan(
+                    &start,
+                    &standing,
+                    self.next_entity_id().max(start.next_id()),
+                    &self.dir.join(ASSETS),
+                    &ask,
+                )
+                .map_err(Rejected::one)?;
+                if plan.ops.is_empty() {
+                    return Err(Rejected::one(
+                        "nothing would change: the world already is what this run makes",
+                    ));
+                }
+                (std::mem::take(&mut plan.ops), Some(plan))
+            }
+        };
         if ops.is_empty() {
             return Err(Rejected::one("the batch holds no ops"));
         }
@@ -482,14 +531,31 @@ impl LiveWorld {
         // The world holds it for a reader that does; said here, or "nothing
         // happened" reads as a bug.
         warnings.extend(carried_by(&committed, &before, &ingest.trial));
+        let (record, run) = match run {
+            None => (None, None),
+            Some(plan) => {
+                warnings.extend(plan.notes);
+                (Some(plan.record), Some(plan.run))
+            }
+        };
 
         let revision = self.next_revision();
         let mut entry = entry(
             revision,
             &author,
-            json!({"via": "ops", "message": message}),
+            json!({"via": if run.is_some() { "run" } else { "ops" }, "message": message}),
             &committed,
         );
+        if let Some(mut record) = record {
+            // The edits this run made, as logged: what a reader can check
+            // without the generator.
+            let edits: Vec<Value> = committed.iter().map(to_value).collect();
+            record.result_hash = Some(format!(
+                "sha256:{}",
+                sha256_hex(openworldformat::oplog::canonical_json(&json!(edits)).as_bytes())
+            ));
+            entry.ops.insert(0, SessionOp::Tool(record));
+        }
         // The entry as it will be logged must fold, by the strict fold every
         // reader uses, to the world it made in memory. A difference means
         // the package would disagree with its own history — as it did when
@@ -513,7 +579,29 @@ impl LiveWorld {
             warnings,
             entry,
             forked,
+            run,
         })
+    }
+
+    /// The generators' runs that stand in the head: each root's newest,
+    /// oldest first, those undone since left out.
+    pub fn runs(&self) -> Vec<Run> {
+        let path = fold_head(&self.base, &self.entries, &self.meta)
+            .map(|(_, path)| path)
+            .unwrap_or_default();
+        self.standing(&path, &self.head)
+    }
+
+    /// The runs that stand at entry `at`.
+    pub fn runs_at(&self, at: &str) -> Result<Vec<Run>, Rejected> {
+        let (doc, path) = self.fork_point(at)?;
+        Ok(self.standing(&path, &doc))
+    }
+
+    fn standing(&self, path: &[usize], doc: &WorldDoc) -> Vec<Run> {
+        let on_path: Vec<&OpLogEntry> = path.iter().map(|&i| &self.entries[i]).collect();
+        let (undone, _) = marks(&on_path);
+        generate::standing(&on_path, &undone, doc)
     }
 
     /// The tip whose fold is the head — spec/package.md's rule, stated once
@@ -778,6 +866,7 @@ impl LiveWorld {
             warnings: vec![said],
             entry,
             forked,
+            run: None,
         })
     }
 
@@ -2823,7 +2912,7 @@ fn append(dir: &Path, entry: &OpLogEntry) -> Result<(), LiveError> {
 
 /// Write a temp file beside the target, then rename it over: a reader sees
 /// the old file or the new one, never half of one.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

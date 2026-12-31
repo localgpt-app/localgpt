@@ -26,6 +26,8 @@ mcp-http = [
 [dependencies]
 localgpt-world-types = { workspace = true }
 localgpt-world-sync = { workspace = true }
+# `generate`: the seed world, a generator with no engine and no I/O in it.
+localgpt-seed = { workspace = true }
 # The format itself: the canonical manifest text a seeded world is written with.
 openworldformat = { workspace = true }
 serde = { workspace = true }

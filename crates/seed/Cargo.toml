@@ -1,0 +1,13 @@
+[package]
+name = "localgpt-seed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Seed worlds — a number and a small program become a whole place, the same one every time, as an Open World Format batch"
+keywords = ["world", "procedural", "seed", "deterministic", "openworldformat"]
+
+[dependencies]
+localgpt-world-types = { workspace = true }
+openworldformat = { workspace = true }
+serde_json = { workspace = true }

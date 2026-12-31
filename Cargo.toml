@@ -6,6 +6,7 @@ members = [
     "crates/doc",
     "crates/previs",
     "crates/previs-web",
+    "crates/seed",
     "crates/verse",
     "crates/world-types",
     "crates/world-export",
@@ -106,6 +107,7 @@ localgpt-world-bevy = { version = "0.7.0", path = "crates/world-bevy" }
 localgpt-world-audio = { version = "0.7.0", path = "crates/world-audio" }
 localgpt-world-sync = { version = "0.7.0", path = "crates/world-sync" }
 localgpt-world-editor = { version = "0.7.0", path = "crates/world-editor" }
+localgpt-seed = { version = "0.7.0", path = "crates/seed" }
 localgpt-world-agent = { version = "0.7.0", path = "crates/world-agent" }
 localgpt-audio-models = { version = "0.7.0", path = "crates/audio-models" }
 # Without its `pdf` feature here: Gen stages and boards and needs no PDF

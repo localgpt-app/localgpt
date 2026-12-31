@@ -15,6 +15,8 @@
 //!   each thing is, counted, with each group's own size.
 //! - [`shots`]: the dialogue arithmetic — five-shot coverage of two people
 //!   and the reverse of a shot — as a proposed batch of ordinary ops.
+//! - [`generate`]: generators, whose run is one batch that keeps what made
+//!   it, and runs again under what a hand changed since.
 //! - [`next`]: how a result names the call worth making next, one way for
 //!   every tool and command, and what a commit's receipt suggests.
 //! - [`presentation`]: a world at a second — each entity's track, then its
@@ -38,6 +40,7 @@
 pub mod agent_env;
 pub mod cells;
 pub mod find;
+pub mod generate;
 pub mod headless;
 pub mod inventory;
 pub mod lint;

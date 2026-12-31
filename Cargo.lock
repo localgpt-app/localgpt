@@ -6062,6 +6062,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "localgpt-seed"
+version = "0.7.0"
+dependencies = [
+ "localgpt-world-types",
+ "openworldformat",
+ "serde_json",
+]
+
+[[package]]
 name = "localgpt-verse"
 version = "0.7.0"
 dependencies = [
@@ -6097,6 +6106,7 @@ dependencies = [
  "etcetera",
  "futures",
  "h3o",
+ "localgpt-seed",
  "localgpt-world-editor",
  "localgpt-world-sync",
  "localgpt-world-types",
