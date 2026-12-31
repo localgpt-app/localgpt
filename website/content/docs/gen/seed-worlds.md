@@ -64,7 +64,7 @@ The program runs in a small language of its own, with no files, no network, no c
 
 ## What a share code carries {#codes}
 
-A number alone is a short code. A place written from an idea carries its settings and its program, squeezed: about a thousand characters. The code also holds a print of the world, so a computer that built something else would say so. What you changed by hand is in the package, not in the code: share the package, or [a link to it](/docs/cli-commands/#world), for that.
+A number alone is a short code. A place written from an idea carries its settings and its program, squeezed: about a thousand characters. The code also holds a print of the world, so a computer that built something else would say so. A code that starts with `w2-` is a world whose program was changed while the rest of it stayed in place; it opens the same way. What you changed by hand is in the package, not in the code: share the package, or [a link to it](/docs/cli-commands/#world), for that.
 
 ## What the format holds, and what the window adds {#format}
 

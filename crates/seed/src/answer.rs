@@ -11,6 +11,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::lang;
 use crate::recipe::Recipe;
 
 /// A seed file: the recipe, and the number when the file names one.
@@ -115,10 +116,11 @@ pub fn read(text: &str) -> Result<Answer, String> {
     if !rest.is_empty() {
         set.insert("program".into(), Value::String(rest));
     }
-    Ok(Answer {
-        recipe: Recipe::read(&set),
-        number,
-    })
+    // Which version reads it is the program's to say, not the writer's.
+    set.remove("v");
+    let mut recipe = Recipe::read(&set);
+    recipe.version = lang::version_of(&recipe.program);
+    Ok(Answer { recipe, number })
 }
 
 /// A recipe as a seed file, laid out to be read and changed.
@@ -126,7 +128,7 @@ pub fn write(recipe: &Recipe, number: u32) -> String {
     let set = recipe.describe();
     let mut out = format!("{{\n  \"number\": {number}");
     for (k, v) in &set {
-        if k == "plants" {
+        if k == "plants" || k == "v" {
             continue;
         }
         out += &format!(",\n  \"{k}\": {v}");
@@ -137,7 +139,7 @@ pub fn write(recipe: &Recipe, number: u32) -> String {
         let rows: Vec<String> = plants.iter().map(|p| format!("    {p}")).collect();
         out += &format!(",\n  \"plants\": [\n{}\n  ]", rows.join(",\n"));
     }
-    format!("{out}\n}}\n---\n{}\n", crate::lang::pretty(&recipe.program))
+    format!("{out}\n}}\n---\n{}\n", lang::pretty(&recipe.program))
 }
 
 #[cfg(test)]

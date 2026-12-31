@@ -3,7 +3,9 @@
 
 use crate::land::{FAR_GRID, FAR_HALF, FAR_STEP, GRID, HALF, Land, STEP, between};
 use crate::lang::{self, Oops};
-use crate::maths::{TAU, abs, atan2, clamp, cos, lerp, noise, round, sin, sqrt, stream, to_i32};
+use crate::maths::{
+    Dice, TAU, abs, atan2, clamp, cos, lerp, noise, round, sin, sqrt, stream, to_i32,
+};
 use crate::recipe::{Plants, Recipe, SEAS, at};
 use crate::run::{Machine, Program, compile, fixed};
 use crate::site::{Group, Phase, Site, part};
@@ -12,6 +14,12 @@ use crate::site::{Group, Phase, Site, part};
 /// codes are packed against, is a new version beside this one, not an edit:
 /// every code already shared was made by the old.
 pub const VERSION: u32 = 1;
+
+/// The version that is 1 with two more words in its language, both about
+/// random numbers ([`lang::Stmt::Mark`], [`lang::Stmt::Apart`]), so that a
+/// changed program can leave everything else where it was. A program with
+/// neither word stays version 1, and so does its code.
+pub const NEWEST: u32 = 2;
 
 /// Steps for the program's own lines, for all of `land()`, and for one call
 /// of it.
@@ -138,11 +146,11 @@ fn build_here(number: u32, recipe: &Recipe) -> World {
     let site = Site::new(
         sea,
         stream(number, "program noise").u32(),
-        stream(number, "program land"),
+        Dice::new(number, "land"),
     );
 
     // 1. Read the program.
-    let program = match read(&recipe.program, if wet { sea } else { -40.0 }) {
+    let program = match read(recipe, if wet { sea } else { -40.0 }) {
         Ok(p) => p,
         Err(oops) => {
             notes.push(Note {
@@ -162,7 +170,7 @@ fn build_here(number: u32, recipe: &Recipe) -> World {
         m.site.left = PEEK_STEPS;
         let _ = m.main();
         m.reset();
-        m.site.random = stream(number, "program land");
+        m.site.random = Dice::new(number, "land");
     }
     let mut left = LAND_STEPS;
     let mut height = |x: f64, z: f64| {
@@ -204,7 +212,7 @@ fn build_here(number: u32, recipe: &Recipe) -> World {
 
     // 3. Run the program's building part.
     m.site.phase = Phase::Build;
-    m.site.random = stream(number, "program build");
+    m.site.random = Dice::new(number, "build");
     m.site.left = BUILD_STEPS;
     if let Err(oops) = m.main() {
         notes.push(Note {
@@ -262,11 +270,11 @@ fn build_here(number: u32, recipe: &Recipe) -> World {
     world
 }
 
-fn read(program: &str, sea: f64) -> Result<Program, Oops> {
-    if program.is_empty() {
+fn read(recipe: &Recipe, sea: f64) -> Result<Program, Oops> {
+    if recipe.program.is_empty() {
         return Ok(Program::default());
     }
-    compile(&lang::parse(program)?, &fixed(sea))
+    compile(&lang::parse(&recipe.program, recipe.version)?, &fixed(sea))
 }
 
 fn free_area(site: &mut Site, x: f64, z: f64, r: f64) -> Vec<usize> {
@@ -596,7 +604,7 @@ pub fn fingerprint(w: &World) -> String {
         b: 0x7f4a_7c15,
         n: 0,
     };
-    s.eat(VERSION as i32);
+    s.eat(w.recipe.version as i32);
     s.eat(w.number as i32);
     for v in w.recipe.set.0 {
         s.eat(v);

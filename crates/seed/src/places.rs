@@ -8,6 +8,7 @@
 
 use crate::maths::{Pcg, clamp, round, stream};
 use crate::recipe::{FIELDS, Kind, Plants, Recipe, Settings, at, hex_color};
+use crate::world::VERSION;
 
 /// Settings by name, each a word, a number or a colour as text.
 type Row = (&'static str, &'static str);
@@ -562,6 +563,7 @@ impl Place {
             set: Settings(std::array::from_fn(|i| self.setting(i))),
             plants: self.plant_rows().collect(),
             program: String::new(),
+            version: VERSION,
         }
     }
 }
@@ -641,5 +643,6 @@ pub fn from_number(number: u32) -> Recipe {
         set,
         plants,
         program,
+        version: VERSION,
     }
 }

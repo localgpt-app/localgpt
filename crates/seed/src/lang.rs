@@ -88,7 +88,7 @@ fn starts(src: &[char], at: usize, with: &str) -> bool {
         .all(|(k, c)| src.get(at + k) == Some(&c))
 }
 
-fn lex(text: &str) -> Result<Vec<Token>, Oops> {
+fn lex(text: &str, version: u32) -> Result<Vec<Token>, Oops> {
     let long = text.encode_utf16().count();
     if long > MAX_PROGRAM {
         return Err(Oops::new(
@@ -248,6 +248,7 @@ fn lex(text: &str) -> Result<Vec<Token>, Oops> {
             t.text = match SIGNS.iter().find(|s| starts(&src, i, s)) {
                 Some(s) => (*s).to_string(),
                 None if "+-*/%<>=!&|^?:;,.(){}[]".contains(c) => c.to_string(),
+                None if c == '@' && version > 1 => c.to_string(),
                 None => {
                     let shown = if c > ' ' && c < '\x7f' { c } else { '?' };
                     return Err(Oops::new(
@@ -347,6 +348,22 @@ pub enum Stmt {
     Return(Option<Rc<Expr>>, u32),
     Break,
     Continue,
+    /// `@612,40,5312/590;` (version 2): the statements after it draw their
+    /// random numbers from the 612th on, 40 of them, then from the 5312th;
+    /// in the reading before `land()`, from the 590th.
+    Mark(Mark),
+    /// `apart chimney { … }` (version 2): what is inside draws from a stream
+    /// of its own, so it shifts nothing outside.
+    Apart(String, Box<Stmt>, u32),
+}
+
+/// Where in the program's stream of random numbers to go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub from: u64,
+    /// After so many, from there.
+    pub then: Option<(u64, u64)>,
+    pub before_land: u64,
 }
 
 #[derive(Debug)]
@@ -372,6 +389,7 @@ const RESERVED: [&str; 31] = [
 ];
 
 struct Parser {
+    version: u32,
     toks: Vec<Token>,
     closed: Vec<bool>,
     functions: Vec<Function>,
@@ -746,6 +764,18 @@ impl Parser {
         if self.is("{") {
             return self.block();
         }
+        if self.version > 1 && self.eat("@") {
+            return self.mark();
+        }
+        if self.version > 1
+            && self.is("apart")
+            && self.toks[self.p + 1].kind == Tok::Word
+            && self.toks[self.p + 2].text == "{"
+        {
+            self.p += 1;
+            let name = self.name()?;
+            return Ok(Stmt::Apart(name, Box::new(self.block()?), line));
+        }
         if self.is_declaration() {
             self.p += 1;
             let d = self.declaration()?;
@@ -862,6 +892,37 @@ impl Parser {
         })
     }
 
+    fn mark(&mut self) -> Parsed<Stmt> {
+        if self.in_function || self.in_loop || self.nest > 0 {
+            return self.fail("A mark only works at the top level");
+        }
+        let from = self.whole()?;
+        let then = if self.eat(",") {
+            let len = self.whole()?;
+            self.need(",")?;
+            Some((len, self.whole()?))
+        } else {
+            None
+        };
+        let before_land = if self.eat("/") { self.whole()? } else { from };
+        self.end_statement()?;
+        Ok(Stmt::Mark(Mark {
+            from,
+            then,
+            before_land,
+        }))
+    }
+
+    fn whole(&mut self) -> Parsed<u64> {
+        let t = self.cur();
+        if t.kind != Tok::Num || t.number != t.number.floor() || t.number > 1e9 {
+            return self.fail("A mark needs a whole number");
+        }
+        let n = t.number as u64;
+        self.p += 1;
+        Ok(n)
+    }
+
     fn function(&mut self) -> Parsed<Stmt> {
         if self.in_function || self.nest > 0 {
             return self.fail("A function can only be written at the top level");
@@ -909,9 +970,12 @@ fn one_more(a: Rc<Expr>, sign: Sign, old: bool, line: u32) -> Rc<Expr> {
     })
 }
 
-pub fn parse(text: &str) -> Result<Tree, Oops> {
-    let toks = lex(text)?;
+/// Read a program as a version of the core reads it: 2 has two words more
+/// than 1, [`Stmt::Mark`] and [`Stmt::Apart`].
+pub fn parse(text: &str, version: u32) -> Result<Tree, Oops> {
+    let toks = lex(text, version)?;
     let mut p = Parser {
+        version,
         closed: vec![false; toks.len()],
         toks,
         functions: Vec::new(),
@@ -937,9 +1001,22 @@ pub fn parse(text: &str) -> Result<Tree, Oops> {
 // The text again
 // ---------------------------------------------------------------------------
 
+/// The version a program needs: 1 unless it uses a word only 2 has, so that
+/// a world with neither keeps its code. For one that reads in neither, the
+/// one that gets further, whose complaint is the one to hear.
+pub fn version_of(text: &str) -> u32 {
+    let Err(first) = parse(text, 1) else {
+        return 1;
+    };
+    match parse(text, 2) {
+        Err(second) if second == first => 1,
+        _ => 2,
+    }
+}
+
 /// The smallest text with the same meaning: what goes into a share code.
-pub fn squeeze(text: &str) -> Result<String, Oops> {
-    let tree = parse(text)?;
+pub fn squeeze(text: &str, version: u32) -> Result<String, Oops> {
+    let tree = parse(text, version)?;
     Ok(joined(&tree, |_| None))
 }
 
@@ -1011,7 +1088,7 @@ fn knobs_in(tree: &Tree) -> Vec<Knob<'_>> {
         let word = t[i].kind == Tok::Word;
         if word && matches!(t[i].text.as_str(), "let" | "const" | "var") {
             naming = true;
-        } else if t[i].text == ";" || (word && tree.closed[i]) {
+        } else if t[i].text == ";" || tree.closed[i] {
             naming = false;
         }
         let begins = naming && (is(i, "let") || is(i, "const") || is(i, "var") || is(i, ","));
@@ -1036,8 +1113,8 @@ fn knobs_in(tree: &Tree) -> Vec<Knob<'_>> {
 }
 
 /// The numbers a program names at its top, in order: `let houses=8`.
-pub fn knobs(text: &str) -> Vec<(String, f64)> {
-    parse(text).map_or_else(
+pub fn knobs(text: &str, version: u32) -> Vec<(String, f64)> {
+    parse(text, version).map_or_else(
         |_| Vec::new(),
         |tree| {
             knobs_in(&tree)
@@ -1050,8 +1127,8 @@ pub fn knobs(text: &str) -> Vec<(String, f64)> {
 
 /// The program with one of its [`knobs`] set; `None` when it has none of
 /// that name.
-pub fn set_knob(text: &str, name: &str, value: f64) -> Option<String> {
-    let tree = parse(text).ok()?;
+pub fn set_knob(text: &str, version: u32, name: &str, value: f64) -> Option<String> {
+    let tree = parse(text, version).ok()?;
     let knob = knobs_in(&tree).into_iter().find(|k| k.name == name)?;
     // As the language writes a number: no exponent, no sign of its own.
     let digits = format!("{}", value.abs());
@@ -1081,7 +1158,7 @@ fn in_for_head(o: &str) -> bool {
 /// Laid out for reading, a statement to a line. Text that does not read is
 /// handed back as it was.
 pub fn pretty(text: &str) -> String {
-    let Ok(toks) = lex(text) else {
+    let Ok(toks) = lex(text, 2) else {
         return text.to_string();
     };
     let mut o = String::new();
@@ -1124,7 +1201,7 @@ pub fn pretty(text: &str) -> String {
         }
         let alone = matches!(
             v,
-            "(" | ")" | "[" | "]" | "{" | "}" | ";" | "," | "." | "!" | "++" | "--"
+            "(" | ")" | "[" | "]" | "{" | "}" | ";" | "," | "." | "!" | "@" | "++" | "--"
         );
         let pair =
             t.kind == Tok::Sign && !alone && !(matches!(v, "+" | "-") && opens(last.as_str()));
@@ -1183,23 +1260,23 @@ mod tests {
     fn squeezing_keeps_what_a_line_end_meant() {
         let src = "// a ring\nconst n = 3\nlet a = n - -1\nfor (let i = 0; i < n; i++) {\n  box(i, 0, 0, 1, 1, 1);\n}\nfor(;;){break;}";
         assert_eq!(
-            squeeze(src).unwrap(),
+            squeeze(src, 1).unwrap(),
             "let n=3;let a=n- -1;for(let i=0;i<n;i++){box(i,0,0,1,1,1)}for(;;){break}"
         );
     }
 
     #[test]
     fn a_program_says_where_it_stops_reading() {
-        let e = parse("let a = 1;\nbox(a, 0, 0").unwrap_err();
+        let e = parse("let a = 1;\nbox(a, 0, 0", 1).unwrap_err();
         assert_eq!(e.to_string(), "Line 2: Expected \")\" before the end");
-        let e = parse("let a = \"teapot\"").unwrap_err();
+        let e = parse("let a = \"teapot\"", 1).unwrap_err();
         assert_eq!(
             e.to_string(),
             "Line 1: \"teapot\" is not a #rrggbb colour or a plant name"
         );
-        assert!(parse(&"(".repeat(200)).is_err());
-        assert!(parse("window.alert(1)").is_err());
-        assert!(parse("let a = {b: 1}").is_err());
+        assert!(parse(&"(".repeat(200), 1).is_err());
+        assert!(parse("window.alert(1)", 1).is_err());
+        assert!(parse("let a = {b: 1}", 1).is_err());
     }
 
     #[test]
@@ -1207,27 +1284,48 @@ mod tests {
         let src = "let y=ground(0,0),n=irnd(3,5);function f(a,b=2){if(a>b)return -a;else{return b}}for(let i=0;i<n;i++){push();move(i*-2,y,0);box(0,0,0,1,f(i),1);pop()}";
         let laid = pretty(src);
         assert!(laid.lines().count() > 8, "{laid}");
-        assert_eq!(squeeze(&laid).unwrap(), squeeze(src).unwrap());
+        assert_eq!(squeeze(&laid, 1).unwrap(), squeeze(src, 1).unwrap());
     }
 
     #[test]
     fn a_number_named_at_the_top_can_be_set() {
         let p = "let houses=8,far=-2.5,A='#ff8800';let y=ground(0,0);const wide=3\nfunction f(a){let b=4;return a+b}\nfor(let i=0;i<houses;i++)f(i)";
         assert_eq!(
-            knobs(p),
+            knobs(p, 1),
             [
                 ("houses".into(), 8.0),
                 ("far".into(), -2.5),
                 ("wide".into(), 3.0)
             ]
         );
-        let set = |name, v| set_knob(p, name, v).unwrap();
+        let set = |name, v| set_knob(p, 1, name, v).unwrap();
         assert!(set("houses", 12.0).starts_with("let houses=12,far=-2.5,"));
         assert!(set("far", 4.0).starts_with("let houses=8,far=4,"));
         assert!(set("wide", -0.25).contains("let wide=-0.25;function"));
-        assert_eq!(set_knob(p, "b", 1.0), None);
-        assert_eq!(set_knob(p, "A", 1.0), None);
+        assert_eq!(set_knob(p, 1, "b", 1.0), None);
+        assert_eq!(set_knob(p, 1, "A", 1.0), None);
         // Setting it to what it is changes nothing but the spacing.
-        assert_eq!(set("houses", 8.0), squeeze(p).unwrap());
+        assert_eq!(set("houses", 8.0), squeeze(p, 1).unwrap());
+    }
+
+    #[test]
+    fn a_program_is_version_2_only_when_it_needs_to_be() {
+        assert_eq!(version_of("let apart = 3;\nbox(apart, 0, 0)"), 1);
+        assert_eq!(version_of("apart chimney { ball(rnd(9), 0, 0, 1) }"), 2);
+        assert_eq!(version_of("@612;\nball(rnd(9), 0, 0, 1)"), 2);
+        // Neither reads these. The complaint worth hearing is the one about
+        // what is wrong, not about the word that version 1 stops at.
+        assert_eq!(version_of("ball(1, 2"), 1);
+        assert_eq!(version_of("apart chimney { ball(1, 2 }"), 2);
+    }
+
+    #[test]
+    fn a_number_is_set_beside_the_marks_and_they_stay() {
+        let p = "@4;let houses=8;@9,3,70;let wide=2\n@12;f(houses)\nfunction f(a){apart x{a=1}}";
+        assert_eq!(knobs(p, 2), [("houses".into(), 8.0), ("wide".into(), 2.0)]);
+        assert_eq!(
+            set_knob(p, 2, "wide", 5.0).unwrap(),
+            "@4;let houses=8;@9,3,70;let wide=5;@12;f(houses);function f(a){apart x{a=1}}"
+        );
     }
 }

@@ -319,6 +319,9 @@ pub struct Recipe {
     pub set: Settings,
     pub plants: Vec<Plants>,
     pub program: String,
+    /// The core version that reads it: 1, or 2 when its program uses a word
+    /// only 2 has ([`lang::version_of`]).
+    pub version: u32,
 }
 
 /// The most kinds of plant a recipe keeps.
@@ -385,6 +388,10 @@ impl Recipe {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            version: match raw.get("v").and_then(Value::as_f64) {
+                Some(2.0) => 2,
+                _ => 1,
+            },
         }
     }
 
@@ -393,9 +400,14 @@ impl Recipe {
     /// same. A program that does not read is refused, with the line.
     pub fn accept(mut self) -> Result<Self, Oops> {
         if !self.program.is_empty() {
-            self.program = lang::squeeze(&self.program)?;
+            self.program = lang::squeeze(&self.program, self.version)?;
         }
         Ok(self)
+    }
+
+    /// The numbers its program names at the top, in order.
+    pub fn knobs(&self) -> Vec<(String, f64)> {
+        lang::knobs(&self.program, self.version)
     }
 
     /// This recipe with one setting changed: one of [`FIELDS`] by its name,
@@ -413,22 +425,20 @@ impl Recipe {
             let number = read_number(value)
                 .filter(|n| n.is_finite())
                 .ok_or_else(|| format!("\"{value}\" is not a number"))?;
-            out.program = lang::set_knob(&self.program, name, number).ok_or_else(|| {
-                let own: Vec<String> = lang::knobs(&self.program)
-                    .into_iter()
-                    .map(|(name, _)| name)
-                    .collect();
-                let fields: Vec<&str> = FIELDS.iter().map(|f| f.name).collect();
-                format!(
-                    "there is no \"{name}\" to set. The settings are {}{}",
-                    fields.join(", "),
-                    if own.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; the program's own are {}", own.join(", "))
-                    }
-                )
-            })?;
+            out.program =
+                lang::set_knob(&self.program, self.version, name, number).ok_or_else(|| {
+                    let own: Vec<String> = self.knobs().into_iter().map(|(name, _)| name).collect();
+                    let fields: Vec<&str> = FIELDS.iter().map(|f| f.name).collect();
+                    format!(
+                        "there is no \"{name}\" to set. The settings are {}{}",
+                        fields.join(", "),
+                        if own.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; the program's own are {}", own.join(", "))
+                        }
+                    )
+                })?;
             return Ok(out);
         };
         // A word it does not know, or a colour that is not one, would read
@@ -480,6 +490,9 @@ impl Recipe {
                 .collect::<Vec<Value>>()
                 .into(),
         );
+        if self.version > 1 {
+            out.insert("v".into(), json!(self.version));
+        }
         out
     }
 
@@ -539,6 +552,8 @@ impl Recipe {
                     .collect()
             },
             program: program.to_string(),
+            // The code's own first letters say which: see `decode`.
+            version: 1,
         })
     }
 }

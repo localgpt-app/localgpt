@@ -636,7 +636,7 @@ impl Tool for SeedTool {
                 "type": "object",
                 "properties": {
                     "world": {"type": "string", "description": "The seed file's text: one JSON object of settings, a line holding only ---, then the program."},
-                    "code": {"type": "string", "description": "A share code (w1-…) to rebuild, in place of `world`."},
+                    "code": {"type": "string", "description": "A share code (w1-… or w2-…) to rebuild, in place of `world`."},
                     "number": {"type": "integer", "minimum": 0, "description": "The number to make it with. Alone, the standing place with another number: a variation."},
                     "set": {"type": "object", "description": "Changes to the place that stands (or to `world`): settings by name, or numbers its program names at its top, e.g. {\"relief\": 60, \"houses\": 12}."},
                     "message": {"type": "string", "description": "The idea, in the person's words. It is the entry's message in the history."},

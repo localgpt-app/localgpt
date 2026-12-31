@@ -67,6 +67,11 @@ and people are 1.7 m tall. Build the main place within 70 m of 0,0.
   `noise(x,z)` (-1..1) and `ridge(x,z)` (0..1, sharp crests; divide x and z by
   10-60 first), `PI TAU`
 - Random: `rnd() rnd(max) rnd(a,b) irnd(a,b) chance(p) pick(a,b,...)`
+- `apart chimney {{ … }}` draws random numbers of its own, by the name you give
+  it, and shifts nothing outside. To change a world that stands, wrap what you
+  add in one, and everything else stays where it was. A line like `@612;` in a
+  program you are given does the same job, saying which random number to go on
+  from: leave it where it is
 - Ground: `ground(x,z)` height; `slope(x,z)`; `wet(x,z)` is it under the sea;
   `SEA` the sea level;
   `flatten(x,z,r)` or `flatten(x,z,r,height)`; `raise(x,z,r,metres)`;

@@ -4,7 +4,7 @@
 use crate::land::{GRID, HALF, STEP, between};
 use crate::lang::Oops;
 use crate::maths::{
-    self, Pcg, abs, atan, atan2, clamp, cos, exp, lerp, log, pow, round, sin, smooth, sqrt, to_i32,
+    self, Dice, abs, atan, atan2, clamp, cos, exp, lerp, log, pow, round, sin, smooth, sqrt, to_i32,
 };
 use crate::recipe::KINDS;
 use crate::run::{Api, Numbers};
@@ -109,7 +109,7 @@ pub struct Site {
     /// Plants the program placed: kind, x, z, size.
     pub planted: Vec<[f64; 4]>,
     pub start: Option<[f64; 5]>,
-    pub random: Pcg,
+    pub random: Dice,
     pub phase: Phase,
     /// The line being run, for a refusal.
     pub line: u32,
@@ -158,7 +158,7 @@ pub fn mix(a: f64, b: f64, t: f64) -> f64 {
 }
 
 impl Site {
-    pub fn new(sea: f64, noise: u32, random: Pcg) -> Self {
+    pub fn new(sea: f64, noise: u32, random: Dice) -> Self {
         Self {
             heights: vec![0; GRID * GRID],
             paint: vec![0; GRID * GRID],
@@ -447,7 +447,7 @@ impl Site {
                 }
             }
             Api::Rnd => {
-                let r = self.random.f();
+                let r = self.random.here().f();
                 match (n.given(0), n.given(1)) {
                     (false, _) => r,
                     (_, false) => at(0) * r,
@@ -460,10 +460,10 @@ impl Site {
                     std::mem::swap(&mut a, &mut b);
                 }
                 let a = a.floor();
-                a + (self.random.f() * (b.floor() - a + 1.0)).floor()
+                a + (self.random.here().f() * (b.floor() - a + 1.0)).floor()
             }
             Api::Chance => {
-                if self.random.f() < at(0) {
+                if self.random.here().f() < at(0) {
                     1.0
                 } else {
                     0.0

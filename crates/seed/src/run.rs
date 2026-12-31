@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::lang::{Expr, Names, Oops, Sign, Stmt, Tree};
+use crate::lang::{Expr, Mark, Names, Oops, Sign, Stmt, Tree};
 use crate::maths::{self, pow, to_i32};
-use crate::site::Site;
+use crate::site::{Phase, Site};
 
 /// The longest list.
 const MAX_LIST: usize = 4096;
@@ -218,6 +218,9 @@ enum St {
     Return(Option<Ex>, i64, u32),
     Break,
     Continue,
+    Mark(Mark),
+    /// Its name's place in [`Program::apart`].
+    Apart(usize, Box<St>, u32),
 }
 
 #[derive(Debug)]
@@ -233,6 +236,8 @@ pub struct Program {
     main: St,
     functions: Vec<Function>,
     globals: usize,
+    /// The names it sets apart, each with random numbers of its own.
+    apart: Vec<String>,
 }
 
 /// No program at all.
@@ -242,6 +247,7 @@ impl Default for Program {
             main: St::Run(Vec::new()),
             functions: Vec::new(),
             globals: 0,
+            apart: Vec::new(),
         }
     }
 }
@@ -266,6 +272,7 @@ struct Compiler<'t> {
     count: usize,
     most: usize,
     nodes: usize,
+    apart: Vec<String>,
 }
 
 type Compiled<T> = Result<T, Oops>;
@@ -487,6 +494,16 @@ impl Compiler<'_> {
             },
             Stmt::Break => St::Break,
             Stmt::Continue => St::Continue,
+            Stmt::Mark(m) => St::Mark(*m),
+            Stmt::Apart(name, body, line) => {
+                let body = Box::new(self.st(body)?);
+                let i = self.apart.iter().position(|n| n == name);
+                let i = i.unwrap_or_else(|| {
+                    self.apart.push(name.clone());
+                    self.apart.len() - 1
+                });
+                St::Apart(i, body, *line)
+            }
         })
     }
 }
@@ -502,6 +519,7 @@ pub fn compile(tree: &Tree, fixed: &[(&'static str, f64)]) -> Result<Program, Oo
         count: 0,
         most: 0,
         nodes: 0,
+        apart: Vec::new(),
     };
     // Top-level names first, so functions can use them.
     let main = c.run(&tree.body)?;
@@ -536,6 +554,7 @@ pub fn compile(tree: &Tree, fixed: &[(&'static str, f64)]) -> Result<Program, Oo
         main,
         functions,
         globals: c.globals,
+        apart: c.apart,
     })
 }
 
@@ -860,7 +879,7 @@ impl<'p> Machine<'p> {
         if from.is_empty() {
             return ZERO;
         }
-        match from[self.site.random.pick(from.len())] {
+        match from[self.site.random.here().pick(from.len())] {
             Value::Num(n) => Value::Num(finite(n)),
             list => list,
         }
@@ -939,6 +958,23 @@ impl<'p> Machine<'p> {
                     }
                     i += 1;
                 }
+            }
+            St::Mark(m) => {
+                let dice = self.site.random.here();
+                // The top lines run twice: once before `land()`, for the
+                // names it reads, and once to build.
+                if self.site.phase == Phase::Build {
+                    dice.at(m.from, m.then);
+                } else {
+                    dice.at(m.before_land, None);
+                }
+            }
+            St::Apart(i, body, line) => {
+                self.site.spend(1, *line)?;
+                let was = self.site.random.enter(*i, &self.program.apart[*i]);
+                let flow = self.st(body, frame)?;
+                self.site.random.leave(was);
+                return Ok(flow);
             }
             St::Return(e, price, line) => {
                 self.site.spend(*price, *line)?;

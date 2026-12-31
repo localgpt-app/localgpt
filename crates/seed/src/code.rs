@@ -3,6 +3,7 @@
 //! ```text
 //! w1-<number>-<print>              the core makes everything from the number
 //! w1-<number>-<packed>-<print>     and from what was written for it
+//! w2-<number>-<packed>-<print>     which uses a word only version 2 has
 //! ```
 //!
 //! The packed part is the recipe's text, squeezed by a small predicting
@@ -16,7 +17,7 @@ use std::sync::OnceLock;
 use crate::maths::{clamp, exp, hash2, log};
 use crate::places::{BUILDINGS, PLACES};
 use crate::recipe::Recipe;
-use crate::world::VERSION;
+use crate::world::{NEWEST, VERSION};
 
 /// What a code says.
 #[derive(Clone, Debug, PartialEq)]
@@ -327,7 +328,8 @@ pub fn encode(number: u32, recipe: Option<&Recipe>, print: &str) -> String {
     match recipe {
         None => format!("w{VERSION}-{number}-{print}"),
         Some(r) => format!(
-            "w{VERSION}-{number}-{}-{print}",
+            "w{}-{number}-{}-{print}",
+            r.version,
             to_letters(&pack(r.text().as_bytes()))
         ),
     }
@@ -393,24 +395,26 @@ pub fn decode(text: &str) -> Result<Code, String> {
     let Some((version, number, packed, print, whole)) = find(text).or_else(|| find(&joined()))
     else {
         return Err(
-            "That is not a world code. A code starts with w1- and ends with eight letters or digits."
+            "That is not a world code. A code starts with w1- or w2- and ends with eight letters or digits."
                 .into(),
         );
     };
-    if version != VERSION {
+    if !(VERSION..=NEWEST).contains(&version) {
         return Err(format!(
-            "This code was made by core version {version}. This app only has version {VERSION}."
+            "This code was made by core version {version}. This app only has versions {VERSION} and {NEWEST}."
         ));
     }
     let number: u32 = number
         .parse()
         .map_err(|_| "The number in this code is too big.".to_string())?;
     let recipe = match packed {
-        None => None,
+        None if version == VERSION => None,
+        None => return Err("This code is damaged. A part of it is missing.".into()),
         Some(packed) => Some(
             from_letters(&packed)
                 .and_then(|b| unpack(&b, crate::lang::MAX_PROGRAM + 1200))
                 .and_then(|b| Recipe::from_text(&String::from_utf8_lossy(&b)))
+                .map(|r| Recipe { version, ..r })
                 .ok_or("This code is damaged. A letter may be missing from the copy.")?,
         ),
     };

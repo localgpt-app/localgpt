@@ -134,7 +134,7 @@ fn an_edit_by_hand_stays_on_the_right_house_when_the_plan_changes() {
     // The same village on higher ground, with two more houses.
     let mut higher = village(5);
     let raise = "function land(x,z,h){return h+12}";
-    higher.program = lang::squeeze(&format!("{raise}\n{}", higher.program)).unwrap();
+    higher.program = lang::squeeze(&format!("{raise}\n{}", higher.program), 1).unwrap();
     let done = run(&mut live, 7, &higher).unwrap();
     assert!(done.warnings.is_empty(), "{:?}", done.warnings);
 
@@ -173,6 +173,53 @@ fn an_edit_by_hand_stays_on_the_right_house_when_the_plan_changes() {
     live.redo_at(None, "yi", UndoScope::Anyone).unwrap();
     assert!(at(&live, "mill-village/house-5").is_some());
     assert_eq!(live.runs()[0].inputs.program, Some(higher.program));
+}
+
+/// What is added in an `apart` draws from a stream of its own, so the houses
+/// stand where they stood though it comes before them.
+#[test]
+fn what_is_set_apart_leaves_everything_else_where_it_was() {
+    let village = |more: &str| {
+        let raw = json!({"name": "Mill village", "land": "flat", "relief": 0});
+        let mut recipe = Recipe::read(raw.as_object().unwrap());
+        recipe.program = format!(
+            "function house(x,z){{box(x,ground(x,z),z,6,4,6)}}\
+             function tower(x,z){{box(x,ground(x,z),z,3,rnd(9,20),3)}}\
+             {more}for(let i=0;i<4;i++)house(rnd(-60,60),rnd(-60,60))"
+        );
+        recipe.version = lang::version_of(&recipe.program);
+        recipe.accept().unwrap()
+    };
+    let dir = folder("apart");
+    let mut live = LiveWorld::open(&dir).unwrap();
+    run(&mut live, 7, &village("")).unwrap();
+    let houses = |live: &LiveWorld| {
+        (1..5)
+            .map(|i| at(live, &format!("mill-village/house-{i}")).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = houses(&live);
+    edit(
+        &mut live,
+        "mill-village/house-2",
+        json!({"transform": {"position": [80.0, 0.0, 80.0]}}),
+    );
+    let done = run(
+        &mut live,
+        7,
+        &village("apart towers{tower(rnd(-60,60),rnd(9))}"),
+    )
+    .unwrap();
+    assert!(done.warnings.is_empty(), "{:?}", done.warnings);
+    let after = houses(&live);
+    assert_eq!(after[1], [80.0, 0.0, 80.0]);
+    for i in [0, 2, 3] {
+        assert_eq!(after[i], before[i], "house {}", i + 1);
+    }
+    assert!(at(&live, "mill-village/tower-1").is_some());
+    // The same words without it, and the houses are somewhere else.
+    run(&mut live, 7, &village("tower(rnd(-60,60),rnd(9));")).unwrap();
+    assert_ne!(houses(&live)[0], before[0]);
 }
 
 #[test]

@@ -211,6 +211,11 @@ pub fn pow(a: f64, b: f64) -> f64 {
 pub struct Pcg {
     state: u64,
     inc: u64,
+    /// Where the stream began, how many numbers it has given, and where it
+    /// goes on once it has given so many: see [`Pcg::at`].
+    first: u64,
+    drawn: u64,
+    then: Option<(u64, u64)>,
 }
 
 impl Pcg {
@@ -218,10 +223,14 @@ impl Pcg {
         let mut p = Self {
             state: 0,
             inc: (sequence << 1) | 1,
+            first: 0,
+            drawn: 0,
+            then: None,
         };
         p.step();
         p.state = p.state.wrapping_add(seed);
         p.step();
+        p.first = p.state;
         p
     }
 
@@ -232,7 +241,35 @@ impl Pcg {
             .wrapping_add(self.inc);
     }
 
+    /// Go to the stream's `k`-th number without drawing the ones before it.
+    /// With `(len, on)`, once `len` more are drawn it goes on from the
+    /// `on`-th.
+    pub fn at(&mut self, k: u64, then: Option<(u64, u64)>) {
+        // Many steps at once: a step is `a * state + c`, and so are two.
+        let (mut a, mut c) = (1u64, 0u64);
+        let (mut by, mut plus) = (0x5851_F42D_4C95_7F2Du64, self.inc);
+        let mut left = k;
+        while left > 0 {
+            if left & 1 == 1 {
+                a = a.wrapping_mul(by);
+                c = c.wrapping_mul(by).wrapping_add(plus);
+            }
+            plus = by.wrapping_add(1).wrapping_mul(plus);
+            by = by.wrapping_mul(by);
+            left >>= 1;
+        }
+        self.state = a.wrapping_mul(self.first).wrapping_add(c);
+        self.drawn = k;
+        self.then = then.map(|(len, on)| (k + len, on));
+    }
+
     pub fn u32(&mut self) -> u32 {
+        if let Some((stop, on)) = self.then
+            && self.drawn == stop
+        {
+            self.at(on, None);
+        }
+        self.drawn += 1;
         let old = self.state;
         self.step();
         let x = (((old >> 18) ^ old) >> 27) as u32;
@@ -267,6 +304,55 @@ pub fn stream(number: u32, name: &str) -> Pcg {
         h = (h ^ u32::from(byte)).wrapping_mul(16777619);
     }
     Pcg::new(u64::from(number), u64::from(h))
+}
+
+/// What a program draws from: its own stream, and one more for each name it
+/// sets `apart`, which shifts nothing outside it.
+pub struct Dice {
+    number: u32,
+    stage: &'static str,
+    main: Pcg,
+    apart: Vec<Option<Pcg>>,
+    now: Option<usize>,
+}
+
+impl Dice {
+    /// The streams of one stage: `land` while the ground is shaped, `build`
+    /// after it.
+    pub fn new(number: u32, stage: &'static str) -> Self {
+        Self {
+            number,
+            stage,
+            main: stream(number, &format!("program {stage}")),
+            apart: Vec::new(),
+            now: None,
+        }
+    }
+
+    pub fn here(&mut self) -> &mut Pcg {
+        match self.now.and_then(|i| self.apart[i].as_mut()) {
+            Some(r) => r,
+            None => &mut self.main,
+        }
+    }
+
+    /// Draw from the `i`-th name's stream from now on, where it stands.
+    /// Hands back what [`Dice::leave`] takes.
+    pub fn enter(&mut self, i: usize, name: &str) -> Option<usize> {
+        if self.apart.len() <= i {
+            self.apart.resize_with(i + 1, || None);
+        }
+        let (number, stage) = (self.number, self.stage);
+        self.apart[i].get_or_insert_with(|| {
+            let before = if stage == "build" { "" } else { "land " };
+            stream(number, &format!("{before}apart {name}"))
+        });
+        self.now.replace(i)
+    }
+
+    pub fn leave(&mut self, was: Option<usize>) {
+        self.now = was;
+    }
 }
 
 pub fn hash2(x: i32, z: i32, s: i32) -> u32 {
@@ -362,6 +448,34 @@ mod tests {
                 assert!((pow(x, 0.37) / x.powf(0.37) - 1.0).abs() < 1e-9, "pow {x}");
             }
         }
+    }
+
+    #[test]
+    fn a_stream_goes_on_from_any_of_its_numbers() {
+        let mut p = stream(7, "program build");
+        let all: Vec<u32> = (0..3000).map(|_| p.u32()).collect();
+        for k in [0, 1, 2, 612, 2990] {
+            p.at(k, None);
+            assert_eq!(p.u32(), all[k as usize], "{k}");
+        }
+        p.at(5, Some((2, 40)));
+        let got: Vec<u32> = (0..4).map(|_| p.u32()).collect();
+        assert_eq!(got, [all[5], all[6], all[40], all[41]]);
+    }
+
+    #[test]
+    fn what_is_set_apart_shifts_nothing_outside_it() {
+        let mut plain = Dice::new(7, "build");
+        let mut dice = Dice::new(7, "build");
+        assert_eq!(dice.here().u32(), plain.here().u32());
+        let was = dice.enter(0, "chimney");
+        let first = dice.here().u32();
+        let inner = dice.enter(1, "smoke");
+        let _ = dice.here().u32();
+        dice.leave(inner);
+        assert_ne!(dice.here().u32(), first);
+        dice.leave(was);
+        assert_eq!(dice.here().u32(), plain.here().u32());
     }
 
     #[test]

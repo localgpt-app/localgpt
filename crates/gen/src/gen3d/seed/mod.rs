@@ -27,7 +27,6 @@ use bevy::mesh::PrimitiveTopology;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use localgpt_seed::ears::Ears;
-use localgpt_seed::lang::knobs;
 use localgpt_seed::look::Look;
 use localgpt_seed::made::{self, name};
 use localgpt_seed::recipe::at;
@@ -107,7 +106,7 @@ impl Seed {
             name: place.world.recipe.name.clone(),
             number: place.world.number,
             code: place.code.clone(),
-            settings: knobs(&place.world.recipe.program),
+            settings: place.world.recipe.knobs(),
             kept: place
                 .run
                 .kept

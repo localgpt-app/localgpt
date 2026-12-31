@@ -314,6 +314,15 @@ mod tests {
             assert_eq!(opened.code, made.code);
             assert!(opened.notes.is_empty(), "{:?}", opened.notes);
         }
+        // A code of version 2, whose program has a word version 1 has not:
+        // its record says so, and gives the same code back.
+        let text = "{\"name\": \"Two\"}\n---\nlet n=3;for(let i=0;i<n;i++)box(rnd(-20,20),0,0,1,1,1);\
+                    apart chimney{ball(rnd(9),20,0,1)}";
+        let made = seed_ask(None, &ask(text)).unwrap();
+        assert!(made.code.starts_with("w2-"), "{}", made.code);
+        assert_eq!(made.run["params"]["v"], 2);
+        let opened = seed_ask(None, &ask(&made.code)).unwrap();
+        assert_eq!((&opened.run, &opened.code), (&made.run, &made.code));
         // One thing changed, and the code carries the recipe.
         let set = SeedAsk {
             set: vec![("relief".into(), "9".into())],

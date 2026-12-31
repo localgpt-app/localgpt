@@ -139,7 +139,7 @@ impl Seed {
         });
         ui.horizontal(|ui| {
             let copy = ui.button("Copy code").on_hover_text(
-                "Rebuilds this place anywhere: here, on the command line, on the web page",
+                "Rebuilds this place anywhere: here, on the command line, on another computer",
             );
             if copy.clicked() {
                 ui.ctx().copy_text(here.code.clone());

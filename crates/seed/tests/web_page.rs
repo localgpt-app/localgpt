@@ -1,12 +1,12 @@
 //! A code made on the Seed worlds web page is the same world here, and the
-//! other way round. `web_page.json` is what the page's core (version 1, in
-//! JavaScript) made of the same numbers and programs: whole worlds stand in
-//! it as their fingerprints, which cover every number in them.
+//! other way round. `web_page.json` is what the page's core (in JavaScript)
+//! made of the same numbers and programs: whole worlds stand in it as their
+//! fingerprints, which cover every number in them.
 //!
 //! A difference here is a bug here: the codes are out in the world, and
-//! version 1 never changes.
+//! versions 1 and 2 never change.
 
-use localgpt_seed::{Recipe, answer, build, decode, encode, from_number};
+use localgpt_seed::{Recipe, answer, build, decode, encode, from_number, lang};
 use serde_json::Value;
 
 fn page() -> Value {
@@ -55,6 +55,40 @@ fn a_shared_code_opens_as_the_world_it_was_made_from() {
         let world = build(read.number, &recipe);
         assert_eq!(world.print, read.print, "{}", recipe.name);
         assert_eq!(encode(read.number, Some(&recipe), &world.print), code);
+    }
+}
+
+/// Version 2: worlds changed in words on the page, which marks where in the
+/// stream of random numbers each part goes on so that the rest stays, and
+/// programs that use its two words wherever they may stand.
+#[test]
+fn a_changed_worlds_code_opens_as_the_same_world() {
+    for c in list(&page()["second"]) {
+        let code = c["code"].as_str().unwrap();
+        let read = decode(code).unwrap();
+        let recipe = read.recipe.unwrap();
+        assert_eq!(recipe.version, 2);
+        let world = build(read.number, &recipe);
+        assert_eq!(world.print, read.print, "{}", recipe.name);
+        assert_eq!(world.steps, c["steps"], "{}", recipe.name);
+        assert_eq!(world.notes.len() as u64, c["notes"], "{}", recipe.name);
+        assert_eq!(encode(read.number, Some(&recipe), &world.print), code);
+        // Written out as a file, and read again without a word on versions.
+        let file = answer::write(&recipe, read.number);
+        let back = answer::read(&file).unwrap().recipe.accept().unwrap();
+        assert_eq!(back, recipe, "{file}");
+    }
+}
+
+#[test]
+fn a_program_reads_or_is_refused_in_the_same_words() {
+    for c in list(&page()["words"]) {
+        let program = c[0].as_str().unwrap();
+        for version in [1, 2] {
+            let read = lang::squeeze(program, version)
+                .unwrap_or_else(|e| format!("! {} {}", e.line, e.text));
+            assert_eq!(read, c[version as usize], "{program} in version {version}");
+        }
     }
 }
 

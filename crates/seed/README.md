@@ -11,6 +11,11 @@ and text make the same place on every machine.
 - **Small to share.** `encode` and `decode` turn a number and a recipe into a
   code of a line, with a print of the world in it, so whoever opens it can tell
   that it came out the same.
+- **Changed without moving.** Version 2 of the language has two words more: what
+  stands in `apart chimney { … }` draws chance of its own, and `@612;` says from
+  which number of the stream the lines after it go on, so a program can gain or
+  lose a part and leave the rest where it was. A program with neither is version
+  1, and so is its code.
 - **Things with names.** `made` gives the place as entities of the
   [Open World Format](https://openworldformat.org) and their files: each call of
   a function in the program is one thing (`mill-village/house-3`), so a program
