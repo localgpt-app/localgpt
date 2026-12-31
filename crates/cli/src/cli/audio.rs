@@ -89,6 +89,18 @@ pub enum AudioCommands {
         #[arg(required = true)]
         descriptions: Vec<String>,
     },
+
+    /// What a voice says in a recording (the `speech` model), a phrase at a time
+    Speech {
+        /// The recording: WAV, FLAC, Ogg Vorbis, MP3, AAC/M4A, ALAC or AIFF
+        file: PathBuf,
+        /// Print the answer as JSON, as the `audio_speech` tool gives it, with each word's times
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// The desktop app's dictation: a voice in on stdin, its words out on stdout, in JSON lines
+    Listen,
 }
 
 pub async fn run(command: AudioCommands) -> Result<()> {
@@ -152,6 +164,8 @@ pub async fn run(command: AudioCommands) -> Result<()> {
         AudioCommands::Match { file, descriptions } => {
             match_descriptions(&dir, file, descriptions).await
         }
+        AudioCommands::Speech { file, json } => speech(&dir, file, json).await,
+        AudioCommands::Listen => listen(&dir).await,
     }
 }
 
@@ -288,6 +302,45 @@ async fn match_descriptions(dir: &Path, file: PathBuf, descriptions: Vec<String>
         );
     }
     Ok(())
+}
+
+/// `localgpt audio speech`: what was said, each phrase after when it was.
+async fn speech(dir: &Path, file: PathBuf, json: bool) -> Result<()> {
+    let model = &models::catalog::SPEECH;
+    if !models::installed(dir, model) {
+        bail!("the speech model is not installed (localgpt audio install speech)");
+    }
+    let home = home(dir, model);
+    let said =
+        tokio::task::spawn_blocking(move || models::speech::transcribe(&home, &file)).await??;
+    if json {
+        println!("{:#}", said.to_json(true));
+        return Ok(());
+    }
+    if said.phrases.is_empty() {
+        eprintln!("nothing said in {:.1} s", said.seconds);
+    }
+    for phrase in &said.phrases {
+        println!("{}  {}", clock(phrase.start), phrase.text);
+    }
+    Ok(())
+}
+
+/// `localgpt audio listen`: the app's lines on stdin and stdout, until the
+/// app closes them (`localgpt_audio_models::dictation`).
+async fn listen(dir: &Path) -> Result<()> {
+    let model = &models::catalog::SPEECH;
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let asks = std::io::BufReader::new(std::io::stdin());
+        models::speech::listen::serve(asks, std::io::stdout(), || {
+            if !models::installed(&dir, model) {
+                bail!("the speech model is not installed");
+            }
+            models::speech::Recognizer::load(&home(&dir, model))
+        })
+    })
+    .await?
 }
 
 /// The models `ids` name, or all of them.

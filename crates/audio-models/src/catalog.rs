@@ -17,7 +17,7 @@ pub struct ModelFile {
 #[derive(Debug)]
 pub struct Model {
     /// What the command line, the app and the tools call it: `stems`,
-    /// `notes`, `tags` or `match`. Also its directory's name.
+    /// `notes`, `tags`, `match` or `speech`. Also its directory's name.
     pub id: &'static str,
     /// The model, by name.
     pub name: &'static str,
@@ -55,7 +55,7 @@ pub static NOTES: Model = Model {
 };
 
 /// Every model that can be installed.
-pub static MODELS: &[&Model] = &[&STEMS, &NOTES, &TAGS, &MATCH];
+pub static MODELS: &[&Model] = &[&STEMS, &NOTES, &TAGS, &MATCH, &SPEECH];
 
 /// Xiaomi's CED-tiny, its official ONNX export (int8 weights, its own mel
 /// front end inside the graph) and the AudioSet label names from the same
@@ -149,6 +149,44 @@ pub static MATCH: Model = Model {
             url: "https://huggingface.co/Xenova/larger_clap_music_and_speech/resolve/e9fd5ac1dbf3280936a7fc3ec8a020453ff184db/tokenizer.json",
             sha256: "dc239041d98de27ffc3975473a1a23e3db4c937b23c138c38bbc66588bd247e5",
             bytes: 2_108_774,
+        },
+    ],
+};
+
+/// NVIDIA's Parakeet TDT 0.6B v3 as the sherpa-onnx project's int8 export
+/// (`crate::speech`): the words in a recording, and the desktop app's
+/// dictation.
+pub static SPEECH: Model = Model {
+    id: "speech",
+    name: "Parakeet TDT 0.6B v3 (NVIDIA)",
+    does: "writes down what a voice says, in 25 European languages; the app's Voice types with it",
+    licence: "weights CC BY 4.0 (NVIDIA's model card), and the sherpa-onnx project's int8 ONNX \
+              export the same; checked 2026-12-31",
+    source: "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
+    files: &[
+        ModelFile {
+            name: "encoder.int8.onnx",
+            url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/2bda32ec70b097a55adaa07d9a7173915b43cc78/encoder.int8.onnx",
+            sha256: "acfc2b4456377e15d04f0243af540b7fe7c992f8d898d751cf134c3a55fd2247",
+            bytes: 652_184_281,
+        },
+        ModelFile {
+            name: "decoder.int8.onnx",
+            url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/2bda32ec70b097a55adaa07d9a7173915b43cc78/decoder.int8.onnx",
+            sha256: "179e50c43d1a9de79c8a24149a2f9bac6eb5981823f2a2ed88d655b24248db4e",
+            bytes: 11_845_275,
+        },
+        ModelFile {
+            name: "joiner.int8.onnx",
+            url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/2bda32ec70b097a55adaa07d9a7173915b43cc78/joiner.int8.onnx",
+            sha256: "3164c13fc2821009440d20fcb5fdc78bff28b4db2f8d0f0b329101719c0948b3",
+            bytes: 6_355_277,
+        },
+        ModelFile {
+            name: "tokens.txt",
+            url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/2bda32ec70b097a55adaa07d9a7173915b43cc78/tokens.txt",
+            sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+            bytes: 93_939,
         },
     ],
 };

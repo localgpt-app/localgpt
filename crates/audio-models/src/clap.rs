@@ -339,7 +339,7 @@ struct Frontend {
 impl Frontend {
     fn new() -> Self {
         Self {
-            filters: mel_filterbank(),
+            filters: crate::mel::filterbank(SAMPLE_RATE, N_FFT, MELS, FMIN, FMAX),
             window: hann(),
             fft: RealFftPlanner::<f32>::new().plan_fft_forward(N_FFT),
         }
@@ -383,55 +383,6 @@ impl Frontend {
         }
         out
     }
-}
-
-/// Slaney's mel scale (librosa's `htk=False`).
-fn hz_to_mel(f: f64) -> f64 {
-    const F_SP: f64 = 200.0 / 3.0;
-    const MIN_LOG_HZ: f64 = 1000.0;
-    let min_log_mel = MIN_LOG_HZ / F_SP;
-    let logstep = 6.4f64.ln() / 27.0;
-    if f < MIN_LOG_HZ {
-        f / F_SP
-    } else {
-        min_log_mel + (f / MIN_LOG_HZ).ln() / logstep
-    }
-}
-
-fn mel_to_hz(m: f64) -> f64 {
-    const F_SP: f64 = 200.0 / 3.0;
-    let min_log_mel = 1000.0 / F_SP;
-    let logstep = 6.4f64.ln() / 27.0;
-    if m < min_log_mel {
-        m * F_SP
-    } else {
-        1000.0 * (logstep * (m - min_log_mel)).exp()
-    }
-}
-
-/// The 64×513 filterbank (row-major, [mel][fft bin]), Slaney-scaled and
-/// area-normalised, as librosa and HF build it.
-fn mel_filterbank() -> Vec<f32> {
-    let bins = N_FFT / 2 + 1;
-    let fft_freqs: Vec<f64> = (0..bins)
-        .map(|k| k as f64 * f64::from(SAMPLE_RATE) / N_FFT as f64)
-        .collect();
-    let lo = hz_to_mel(FMIN);
-    let hi = hz_to_mel(FMAX);
-    let freqs: Vec<f64> = (0..MELS + 2)
-        .map(|i| mel_to_hz(lo + (hi - lo) * i as f64 / (MELS + 1) as f64))
-        .collect();
-
-    let mut weights = vec![0.0f32; MELS * bins];
-    for (i, row) in weights.chunks_exact_mut(bins).enumerate() {
-        let enorm = 2.0 / (freqs[i + 2] - freqs[i]);
-        for (w, &f) in row.iter_mut().zip(&fft_freqs) {
-            let lower = (f - freqs[i]) / (freqs[i + 1] - freqs[i]);
-            let upper = (freqs[i + 2] - f) / (freqs[i + 2] - freqs[i + 1]);
-            *w = (lower.min(upper).max(0.0) * enorm) as f32;
-        }
-    }
-    weights
 }
 
 /// Periodic Hann (numpy's `hanning(N + 1)[:-1]`).

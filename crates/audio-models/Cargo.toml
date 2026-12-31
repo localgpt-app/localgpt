@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Optional audio-analysis models for LocalGPT's agents: install them, then split stems, transcribe notes, tag sounds and match audio to descriptions, on the CPU"
+description = "Optional audio-analysis models for LocalGPT: install them, then split stems, transcribe notes and speech, tag sounds and match audio to descriptions, on the CPU"
 keywords = ["localgpt", "audio", "onnx", "agent"]
 categories = ["multimedia::audio"]
 
@@ -36,6 +36,8 @@ tokio = { workspace = true }
 reqwest = { workspace = true }
 futures = { workspace = true }
 sha2 = "0.11"
+# The audio in `dictation`'s lines.
+base64 = { workspace = true }
 
 # `run`. `ort` is pinned to the release candidate Verse's `stem-splitter-core`
 # pins, so the workspace links one ONNX Runtime.

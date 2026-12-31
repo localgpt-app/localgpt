@@ -3,9 +3,9 @@
 //! A coding agent reads text, not sound. These models turn a recording into
 //! text it can read and files it can place: a song split into drums, bass,
 //! vocals and other; the notes an instrument played; what a sound is, from a
-//! fixed set of labels; how well audio matches a description. None of them
-//! writes or chats: they analyse audio, on the CPU, in-process, through ONNX
-//! Runtime.
+//! fixed set of labels; how well audio matches a description; the words a
+//! voice says. None of them answers or chats: they turn audio into what it
+//! holds, on the CPU, in-process, through ONNX Runtime.
 //!
 //! Nothing is installed by default. A person installs a model from the
 //! desktop app or with `localgpt audio install <id>`; the files land under
@@ -14,11 +14,13 @@
 //! once the model is installed ([`tools::installed`]), and nothing touches the
 //! network after the install.
 //!
-//! Without features the crate is the [`catalog`] and the [`install`]er, which
-//! is all the desktop app needs. `run` adds the models themselves and `mcp`
-//! their tools.
+//! Without features the crate is the [`catalog`], the [`install`]er and
+//! [`dictation`]'s lines, which is all the desktop app needs: a person's
+//! voice goes to a `localgpt audio listen` it starts, which has the model.
+//! `run` adds the models themselves and `mcp` their tools.
 
 pub mod catalog;
+pub mod dictation;
 pub mod install;
 
 #[cfg(feature = "run")]
@@ -33,6 +35,12 @@ pub mod stems;
 
 #[cfg(feature = "run")]
 pub mod clap;
+
+#[cfg(feature = "run")]
+mod mel;
+
+#[cfg(feature = "run")]
+pub mod speech;
 
 #[cfg(feature = "mcp")]
 pub mod tools;

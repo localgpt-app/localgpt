@@ -277,6 +277,7 @@ Served by `localgpt world mcp` and `localgpt audio mcp`, in a `localgpt` built w
 | `audio_notes` | basic-pitch (`notes`) | The notes played: pitch, name, start, end, velocity. Best on one instrument; on a band mix, run it on a stem | `file` | `start`, `end`, `onset_threshold`, `frame_threshold`, `min_note_ms`, `max_notes` |
 | `audio_tags` | CED-tiny (`tags`) | What a sound or recording contains, from AudioSet's 527 labels, overall and per 10 s | `file` | `top`, `segments` |
 | `audio_match` | CLAP (`match`) | Score a recording against descriptions in plain English; relative among the descriptions given | `file`, `descriptions` | -- |
+| `audio_speech` | Parakeet TDT 0.6B v3 (`speech`) | What a voice says in a recording, with punctuation: the whole text, and each phrase with its start and end. 25 European languages, told apart by itself | `file` | `words` (each word's times too) |
 
 ## Authentication & Security
 
