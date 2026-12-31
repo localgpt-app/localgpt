@@ -95,6 +95,10 @@ impl Drive {
 
     /// This frame's events, for the world panel last drawn at `world`.
     pub fn inject(&mut self, ctx: &egui::Context, input: &mut egui::RawInput, world: egui::Rect) {
+        // The window is the hand's: on a display with no window manager (a
+        // check on a machine without a screen) nobody else says so, and egui
+        // gives a window without the focus no keys.
+        input.focused = true;
         let now = self.started.elapsed().as_secs_f64();
         let modifiers = egui::Modifiers::NONE;
         let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.later)

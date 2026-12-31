@@ -400,6 +400,8 @@ struct Scene<'w, 's> {
     children: Query<'w, 's, &'static Children>,
     globals: Query<'w, 's, &'static GlobalTransform>,
     drawn: Query<'w, 's, Drawn, With<Mesh3d>>,
+    /// Drawn, and as the pointer finds anything.
+    found: Query<'w, 's, (), (With<Mesh3d>, Without<Pickable>)>,
 }
 
 impl Scene<'_, '_> {
@@ -487,6 +489,22 @@ fn dress(
         }
         false
     });
+    // The ground and the sea are what one stands on and looks across: a
+    // click on them is a click on nothing, and a drag moves neither. The
+    // outliner selects them still.
+    for ground in [name::LAND, name::SEA] {
+        let Some(ground) = scene.registry.get_entity(&format!("{prefix}{ground}")) else {
+            continue;
+        };
+        for entity in scene.under(ground) {
+            if scene.found.contains(entity) {
+                commands.entity(entity).insert(Pickable {
+                    should_block_lower: true,
+                    is_hoverable: false,
+                });
+            }
+        }
+    }
     // The document's own sea lies still under the moving one.
     if let Some(sea) = scene.registry.get_entity(&format!("{prefix}{}", name::SEA))
         && place.sea.is_some()

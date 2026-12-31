@@ -18,7 +18,7 @@ The world is an ordinary `.world` package, kept in Gen's workspace under `seeds/
 
 ## In the window {#window}
 
-You start on foot: **W A S D** walks, **Shift** runs, **Space** jumps, a right-drag looks around, and **Tab** flies and lands again. What you hear changes with where you stand: wind on a ridge, leaves under trees, rain that is duller under a roof, water near a shore, birds by day and insects by night, and your own steps on grass, sand, stone, wood or snow.
+You start on foot: **W A S D** walks, **Shift** runs, **Space** jumps, a right-drag looks around, and **Tab** flies and lands again. A click selects a house, a lamp or a tree to change; the ground and the water are left alone, and the outliner has them. What you hear changes with where you stand: wind on a ridge, leaves under trees, rain that is duller under a roof, water near a shore, birds by day and insects by night, and your own steps on grass, sand, stone, wood or snow.
 
 **Seed**, in the bar, holds the rest:
 
