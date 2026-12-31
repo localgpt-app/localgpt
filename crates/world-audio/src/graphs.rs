@@ -82,12 +82,15 @@ pub fn infer_emitter_from_name(name: &str) -> Option<(wt::AudioSource, f32)> {
     }
 }
 
+/// Wind: pink noise under a low-pass that opens and closes with the gusts.
 fn build_wind(speed: f32, gustiness: f32) -> Box<dyn AudioUnit> {
     let base_cutoff = 200.0 + speed as f64 * 1000.0;
     let lfo_depth = gustiness as f64 * 400.0;
     Box::new(
-        (pink::<f32>() | lfo(move |t| (base_cutoff + lfo_depth * sin_hz(0.12, t)).max(100.0)))
-            >> (pass() + pass())
+        (pink::<f32>()
+            | lfo(move |t| (base_cutoff + lfo_depth * sin_hz(0.12, t)).max(100.0))
+            | dc(0.7_f32))
+            >> lowpass::<f32>()
             >> lowpole_hz(2000.0),
     )
 }
@@ -317,4 +320,73 @@ fn build_custom(
     net.set_output_source(0, Source::Local(id_filt, 0));
 
     Box::new(net)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A graph's mean, root mean square and highest peak over some seconds.
+    fn measure(source: &wt::AudioSource) -> (f64, f64, f64) {
+        const RATE: usize = 48_000;
+        let mut graph = build(source).expect("synthesis");
+        graph.set_sample_rate(RATE as f64);
+        graph.allocate();
+        let n = RATE * 12;
+        let (mut sum, mut square, mut peak) = (0.0, 0.0, 0.0f64);
+        for _ in 0..n {
+            let x = f64::from(graph.get_mono());
+            assert!(x.is_finite(), "{source:?} is not a number somewhere");
+            sum += x;
+            square += x * x;
+            peak = peak.max(x.abs());
+        }
+        (sum / n as f64, (square / n as f64).sqrt(), peak)
+    }
+
+    /// A sound swings about zero, is there, and does not run away: a control
+    /// signal let into what is heard shows as a level off zero, which
+    /// silences every other sound with it.
+    #[test]
+    fn every_graph_is_a_sound_and_not_a_level() {
+        use wt::AudioSource as S;
+        let sources = [
+            S::Wind {
+                speed: 0.0,
+                gustiness: 1.0,
+            },
+            S::Wind {
+                speed: 1.0,
+                gustiness: 0.3,
+            },
+            S::Rain { intensity: 0.5 },
+            S::Forest {
+                bird_density: 0.5,
+                wind: 0.5,
+            },
+            S::Ocean { wave_size: 0.5 },
+            S::Cave {
+                drip_rate: 0.5,
+                resonance: 0.5,
+            },
+            S::Stream { flow_rate: 0.5 },
+            S::Water { turbulence: 0.35 },
+            S::Fire {
+                intensity: 0.5,
+                crackle: 0.5,
+            },
+            S::Hum {
+                frequency: 293.66,
+                warmth: 0.3,
+            },
+            S::WindEmitter { pitch: 400.0 },
+        ];
+        for source in &sources {
+            let (mean, rms, peak) = measure(source);
+            println!("{source:?}: mean {mean:+.4} rms {rms:.4} peak {peak:.3}");
+            assert!(mean.abs() < 0.05, "{source:?} sits at {mean}");
+            assert!((0.001..1.0).contains(&rms), "{source:?} is {rms} loud");
+            assert!(peak < 4.0, "{source:?} peaks at {peak}");
+        }
+    }
 }
