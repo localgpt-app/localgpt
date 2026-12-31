@@ -14,8 +14,6 @@ use localgpt_seed::recipe::at;
 use localgpt_seed::soup::{V3, light_of, mix3, scale, tuft};
 use localgpt_seed::world::World as SeedWorld;
 
-use super::material::Windy;
-
 /// Metres to a side of the squares it grows in.
 const SQUARE: f64 = 8.0;
 /// How far from the eye it grows, in metres.
@@ -32,31 +30,32 @@ pub struct Grass {
 }
 
 impl Grass {
-    /// Grow what came near and mow what is far, for eyes at `x`, `z`.
-    pub fn follow(
-        &mut self,
-        [x, z]: [f64; 2],
-        w: &SeedWorld,
-        look: &Look,
-        material: &Handle<Windy>,
-        meshes: &mut Assets<Mesh>,
-        mut spawn: impl FnMut(Mesh3d, MeshMaterial3d<Windy>) -> Entity,
-        mut despawn: impl FnMut(Entity),
-    ) {
-        if w.recipe.set.0[at::GRASS] == 0 {
-            return;
-        }
-        let far = |s: Square| {
-            let mid = |i: i32| (f64::from(i) + 0.5) * SQUARE;
-            (mid(s.0) - x).hypot(mid(s.1) - z)
-        };
+    /// What is far from eyes at `x`, `z`, no longer kept: to be mown.
+    pub fn mown(&mut self, eyes: [f64; 2]) -> Vec<Entity> {
+        let mut mown = Vec::new();
         self.grown.retain(|&s, tufts| {
-            let keep = far(s) < REACH + SQUARE * 2.0;
-            if !keep && let Some(entity) = tufts {
-                despawn(*entity);
+            let keep = far(eyes, s) < REACH + SQUARE * 2.0;
+            if !keep {
+                mown.extend(*tufts);
             }
             keep
         });
+        mown
+    }
+
+    /// The squares that came near, a few a frame, nearest first, each with
+    /// its tufts: `None` where none grow. Say what stands of one with
+    /// [`Self::stands`].
+    pub fn wanted(
+        &self,
+        [x, z]: [f64; 2],
+        w: &SeedWorld,
+        look: &Look,
+    ) -> Vec<(Square, Option<Mesh>)> {
+        if w.recipe.set.0[at::GRASS] == 0 {
+            return Vec::new();
+        }
+        let far = |s: Square| far([x, z], s);
         let square = |v: f64| (v / SQUARE).floor() as i32;
         let n = (REACH / SQUARE).ceil() as i32;
         let (i0, j0) = (square(x), square(z));
@@ -65,12 +64,22 @@ impl Grass {
             .filter(|s| far(*s) < REACH + 6.0 && !self.grown.contains_key(s))
             .collect();
         want.sort_by(|a, b| far(*a).total_cmp(&far(*b)));
-        for s in want.into_iter().take(A_FRAME) {
-            let tufts = square_of(s, w, look)
-                .map(|m| spawn(Mesh3d(meshes.add(m)), MeshMaterial3d(material.clone())));
-            self.grown.insert(s, tufts);
-        }
+        want.into_iter()
+            .take(A_FRAME)
+            .map(|s| (s, square_of(s, w, look)))
+            .collect()
     }
+
+    /// A square is grown: by this entity, or bare.
+    pub fn stands(&mut self, square: Square, tufts: Option<Entity>) {
+        self.grown.insert(square, tufts);
+    }
+}
+
+/// How far a square's middle is from eyes at `x`, `z`.
+fn far([x, z]: [f64; 2], s: Square) -> f64 {
+    let mid = |i: i32| (f64::from(i) + 0.5) * SQUARE;
+    (mid(s.0) - x).hypot(mid(s.1) - z)
 }
 
 /// What a blade is drawn with, beside its mesh: it casts no shadow.

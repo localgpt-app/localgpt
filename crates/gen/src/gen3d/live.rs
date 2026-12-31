@@ -1982,7 +1982,7 @@ fn publish(live: &Live) -> LiveHistory {
                 parent: e.entry.parent.clone(),
                 revision: e.entry.revision,
                 author: e.entry.author.name.clone(),
-                summary: live::changes_of(&e.entry).join(", "),
+                summary: live::changes_of(e.entry).join(", "),
                 message: e.entry.message.clone(),
                 timestamp_ms: e.entry.timestamp_ms,
                 tip: tips.contains(e.id),

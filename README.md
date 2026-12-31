@@ -197,6 +197,7 @@ Every app reads and writes one format, so a document world, a song world and a d
 | [`localgpt-world-editor`](https://crates.io/crates/localgpt-world-editor) | The non-linear editing model: tips, forks, folds and deltas, fast enough to scrub. No engine, no I/O. |
 | [`localgpt-world-agent`](https://crates.io/crates/localgpt-world-agent) | The live authority (`LiveWorld`), packages, the headless commands behind `localgpt world`, the `Tool` trait and the MCP servers (stdio and HTTP) Gen and the shim run on, the environment an agent in a shell reads, and the shared paths for the apps' directories and the asset pack. |
 | [`localgpt-previs`](https://crates.io/crates/localgpt-previs) | Script to board, deterministic. |
+| `localgpt-seed` | A number, settings and a small program to a whole place to walk in, the same on every machine. |
 
 Two renderers draw the conformance worlds, Bevy and three.js; `website-world`'s headless render check runs in CI and is the automated check on the web renderer. The rule inside the workspace: add fields to `world-types`, never a parallel format.
 

@@ -21,6 +21,7 @@ crates/
 ├── verse/        # localgpt-verse — a 3D world for every song (lib + Bevy bin)
 ├── previs/       # localgpt-previs — screenplay → per-scene .world with set/cast/coverage, a board, a shot list (lib)
 ├── previs-web/   # localgpt-previs-web — previs's draft as WASM, for the localgpt.md page
+├── seed/         # localgpt-seed — a number, settings and a small program → a whole place to walk in, the same on every machine (lib)
 ├── world-types/  # localgpt-world-types — the world data model (serde only; the format's types re-exported)
 ├── world-bevy/   # localgpt-world-bevy — the one Bevy mapping of the format (Gen, Document, Verse, the app)
 ├── world-audio/  # localgpt-world-audio — the one mapping of the format's audio (kira + FunDSP)
@@ -70,6 +71,7 @@ xtask/            # cargo xtask fetch-assets — the one download every app shar
 | `localgpt-verse` | lib+bin | Song analysis → mood → a furnished, performing world; `song_world` is what the app calls |
 | `localgpt-previs` | lib | Screenplay → per-scene `.world`, board and shot list; deterministic, no model, no network |
 | `localgpt-previs-web` | lib | The same draft as WASM for localgpt.md (not published) |
+| `localgpt-seed` | lib | A number, settings and a small program → a place: land, buildings, plants, lamps, sounds, as entities and their files; deterministic, its own maths, no engine, no I/O. The authority runs it (`world-agent::generate`) |
 | `localgpt-world-types` | lib | The data model: the format's types re-exported, plus NPCs, behavior libraries, regions, sync drift. `schema` writes `world.schema.json` |
 | `localgpt-world-bevy` | lib | The only place a shape, material, light or environment becomes Bevy components |
 | `localgpt-world-audio` | lib | One kira `AudioManager`; FunDSP graphs as sources; ambience, spatial emitters, soundtracks |

@@ -33,7 +33,9 @@ struct Tab {
     attach: bool,
     /// Its open or attach has been asked, at the size its view fits.
     asked: bool,
-    /// Text from another panel, to paste once the tab is there.
+    /// Its program has said something: it is there to be typed to.
+    said: bool,
+    /// Text from another panel, to paste once it is.
     typed: String,
 }
 
@@ -93,6 +95,7 @@ impl Terminals {
             ended: false,
             attach: false,
             asked: false,
+            said: false,
             typed: String::new(),
         });
         self.active = Some(id);
@@ -133,6 +136,7 @@ impl Terminals {
                     ended: false,
                     attach: true,
                     asked: false,
+                    said: false,
                     typed: String::new(),
                 });
                 if self.active.is_none() {
@@ -144,6 +148,7 @@ impl Terminals {
             match event {
                 TermEvent::Data(id, bytes) => {
                     if let Some(tab) = self.tab(&id) {
+                        tab.said = true;
                         tab.screen.feed(&bytes);
                     }
                 }
@@ -285,7 +290,7 @@ impl Terminals {
                 FromPage::TermOpen { id, cols, rows }
             });
         }
-        if !tab.typed.is_empty() {
+        if tab.said && !tab.typed.is_empty() {
             let text = std::mem::take(&mut tab.typed);
             end.ask(FromPage::TermInput {
                 id: tab.id.clone(),
@@ -368,6 +373,38 @@ mod tests {
             FromPage::TermInput { id, data } if data == text => Some(id.clone()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn a_line_from_another_panel_waits_for_the_program_and_is_never_sent() {
+        let (mut harness, asked) = panel(600.0);
+        harness.run_steps(2);
+        let terminals = harness.state_mut().terminals.as_mut().unwrap();
+        terminals.type_in("make a mill");
+        harness.run_steps(3);
+        // With none open, a tab opens; nothing is typed at a shell that has
+        // not said anything yet.
+        let sent: Vec<FromPage> = asked.try_iter().collect();
+        let [(id, _)] = &opened(&sent)[..] else {
+            panic!("one tab: {sent:?}");
+        };
+        let typed = |sent: &[FromPage]| -> Vec<String> {
+            let data = |ask: &FromPage| match ask {
+                FromPage::TermInput { data, .. } => Some(data.clone()),
+                _ => None,
+            };
+            sent.iter().filter_map(data).collect()
+        };
+        assert!(typed(&sent).is_empty());
+        // A prompt that takes pastes as pastes: the line arrives as one.
+        let mut state = State::default();
+        let prompt = b"\x1b[?2004h$ ".to_vec();
+        state.terms.push(TermEvent::Data(id.clone(), prompt));
+        let terminals = harness.state_mut().terminals.as_mut().unwrap();
+        terminals.take(&mut state);
+        harness.run_steps(3);
+        let sent: Vec<FromPage> = asked.try_iter().collect();
+        assert_eq!(typed(&sent), ["\x1b[200~make a mill\x1b[201~"]);
     }
 
     #[test]

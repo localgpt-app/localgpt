@@ -120,6 +120,10 @@ fn tread(me: &Me, place: &super::Place, dt: f64, feet: &mut Feet, audio: &mut Au
         .or_insert_with(|| steps::step(ground, n).into())
         .clone();
     let volume = if landed { 0.5 } else { 0.3 };
-    let side = if feet.count % 2 == 0 { 0.18 } else { -0.18 };
+    let side = if feet.count.is_multiple_of(2) {
+        0.18
+    } else {
+        -0.18
+    };
     audio.play_once(step, steps::RATE, volume, side);
 }

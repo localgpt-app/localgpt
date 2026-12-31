@@ -376,23 +376,30 @@ fn undress(place: Option<Place>, commands: &mut Commands) {
     }
 }
 
+/// Everything the scene draws: with what material, and whether the dressing
+/// put it there or stands in for it.
+type Drawn = (
+    Entity,
+    Option<&'static MeshMaterial3d<StandardMaterial>>,
+    Has<Dressing>,
+    Has<Redrawn>,
+);
+
+/// The camera's own haze, and whether it is a seed world's.
+type Seeing = (
+    Entity,
+    &'static mut Projection,
+    Option<&'static bevy::pbr::DistanceFog>,
+    Has<Hazy>,
+);
+
 /// What the scene shows of the dressing that hangs on its entities.
 #[derive(bevy::ecs::system::SystemParam)]
 struct Scene<'w, 's> {
     registry: Res<'w, NameRegistry>,
     children: Query<'w, 's, &'static Children>,
     globals: Query<'w, 's, &'static GlobalTransform>,
-    drawn: Query<
-        'w,
-        's,
-        (
-            Entity,
-            Option<&'static MeshMaterial3d<StandardMaterial>>,
-            Has<Dressing>,
-            Has<Redrawn>,
-        ),
-        With<Mesh3d>,
-    >,
+    drawn: Query<'w, 's, Drawn, With<Mesh3d>>,
 }
 
 impl Scene<'_, '_> {
@@ -412,6 +419,7 @@ impl Scene<'_, '_> {
 
 /// Put the dressing on: the sky and the air at once, the rest on the
 /// entities they belong to, as those come into the scene.
+#[allow(clippy::too_many_arguments)] // a Bevy system; the repo's convention
 fn dress(
     mut seed: ResMut<Seed>,
     live: Option<Res<Live>>,
@@ -778,15 +786,7 @@ fn halos(w: &SeedWorld, groups: &[Option<String>], feet: &[V3]) -> Vec<(String, 
 fn see_far(
     seed: Res<Seed>,
     live: Option<Res<Live>>,
-    mut cameras: Query<
-        (
-            Entity,
-            &mut Projection,
-            Option<&bevy::pbr::DistanceFog>,
-            Has<Hazy>,
-        ),
-        With<Camera3d>,
-    >,
+    mut cameras: Query<Seeing, With<Camera3d>>,
     mut commands: Commands,
 ) {
     let Some(place) = &seed.place else {
@@ -849,25 +849,17 @@ fn grow_grass(
         return;
     };
     let eye = eye.translation;
-    let mut grown = Vec::new();
-    let mut mown = Vec::new();
-    place.grass.follow(
-        [f64::from(eye.x), f64::from(eye.z)],
-        &place.world,
-        &place.look,
-        &material,
-        &mut meshes,
-        |mesh, material| {
-            let entity = commands
-                .spawn((mesh, material, grass::blade_parts(), Dressing))
-                .id();
-            grown.push(entity);
-            entity
-        },
-        |entity| mown.push(entity),
-    );
-    place.loose.extend(grown);
-    for entity in mown {
+    let at = [f64::from(eye.x), f64::from(eye.z)];
+    for (square, tufts) in place.grass.wanted(at, &place.world, &place.look) {
+        let tufts = tufts.map(|mesh| {
+            let mesh = Mesh3d(meshes.add(mesh));
+            let drawn = (mesh, MeshMaterial3d(material.clone()));
+            commands.spawn((drawn, grass::blade_parts(), Dressing)).id()
+        });
+        place.loose.extend(tufts);
+        place.grass.stands(square, tufts);
+    }
+    for entity in place.grass.mown(at) {
         place.loose.retain(|e| *e != entity);
         commands.entity(entity).try_despawn();
     }

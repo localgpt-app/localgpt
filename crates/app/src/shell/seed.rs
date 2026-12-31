@@ -191,7 +191,8 @@ impl Seed {
         if field.changed() {
             self.held = Some((name.to_string(), now));
         }
-        let let_go = field.drag_stopped() || field.lost_focus();
+        let entered = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let let_go = field.drag_stopped() || field.lost_focus() || entered;
         if let_go && let Some((name, value_now)) = self.held.take_if(|(n, _)| n == name) {
             // As fine as it shows, so the number in the history is the one
             // that was read.

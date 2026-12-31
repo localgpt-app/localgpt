@@ -166,6 +166,7 @@ website-world/    # localgpt.world — the gallery and the one web viewer
 localgpt (CLI)  → world-agent (features: mcp), world-editor, previs (features: pdf); with `audio`, audio-models (features: mcp)
 localgpt-gen    → world-agent (features: mcp-http), previs, world-*
 localgpt-app    → gen, doc (lib only), verse, previs, world-agent, world-bevy, world-types, audio-models (installer only)
+world-agent     → seed, world-*
 doc, verse      → world-agent (paths), world-*; verse (ml) → audio-models (features: run)
 previs, relay, world-*  → no app crate
 ```
@@ -220,6 +221,22 @@ because a path is only an answer to an agent that shares the server's files.
 When a tool is added, removed or renamed, update `AGENTS.md` and the count
 wherever it is quoted (`git grep -nw 88`); when an argument is, update the
 tool's row, which a test holds to the schema.
+
+**Generators.** `world-agent::generate` makes a program's work one change.
+A batch asks for a `run` in place of `ops` (generator, number, settings,
+program); the authority works out what it makes, commits it as one entry
+whose first op is a `tool` record of the run (`Run`: its inputs, version,
+root, the ids it made by position, what it kept), and folds only the ordinary
+ops, so a reader needs no generator. `generate::plan` is the rerun: three-way
+by name and field between what the last run made, what stands and what this
+one makes; a hand's change wins, what a hand removed stays removed, and what
+a hand changed and the run no longer makes is kept, with what hangs under it,
+and named. A generator is pure and pinned by `version`: a change that alters
+what an old record makes is a new version, never an edit. `localgpt-seed` is
+the one there is; `Generator` is the trait for the next. In the app
+(`gen3d/seed`), a seed world is built again beside its document for what the
+format has no words for (sky, moving sea, grass, footsteps, how much of each
+sound is heard here), and none of that is ever written.
 
 **The checks an agent runs.** `world-agent::lint` is what a world looks like
 to its cameras, in numbers, and what in it is probably a mistake: arithmetic
