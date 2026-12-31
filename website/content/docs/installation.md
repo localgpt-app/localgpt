@@ -84,7 +84,7 @@ cargo xtask fetch-assets   # the 522 MB CC0 asset pack (Poly Haven models) → m
 
 The pack is what document and song worlds are furnished with; without it the worlds still build, with primitives only. `$LOCALGPT_WORLD_ASSETS` moves the folder.
 
-The [audio models](@/docs/audio-models.md) go beside it, in `models/audio/`, only when you install one: **Audio** in the app's bar, or `localgpt audio install`. They analyse sound for an agent; nothing in LocalGPT runs a language model.
+The [audio models](@/docs/audio-models.md) go beside it, in `models/audio/`, only when you install one: **Audio** in the app's bar, or `localgpt audio install`. They analyse sound for an agent, and one of them types what you say ([Voice](@/docs/app.md#voice)); nothing in LocalGPT runs a language model.
 
 ### The macOS app bundle
 

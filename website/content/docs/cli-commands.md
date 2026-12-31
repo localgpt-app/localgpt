@@ -197,7 +197,7 @@ The optional [audio models](/docs/audio-models/): nothing is installed until you
 
 ```bash
 localgpt audio list                       # each model, its download and licence, installed or not
-localgpt audio install <id>... | --all    # stems, notes, tags, match; each file checked against its pin
+localgpt audio install <id>... | --all    # stems, notes, tags, match, speech; each file checked against its pin
 localgpt audio remove <id>...
 localgpt audio mcp                        # the installed models' tools alone, over stdio
 
@@ -205,7 +205,10 @@ localgpt audio stems <file> [--out DIR]   # drums, bass, vocals and other WAVs
 localgpt audio notes <file> [--json]      # the notes played (--start, --end, thresholds)
 localgpt audio tags <file> [--json]       # AudioSet labels, overall and every 10 s
 localgpt audio match <file> <description>...
+localgpt audio speech <file> [--json]     # what a voice says, each phrase after its time
 ```
+
+`localgpt audio listen` is the desktop app's: its [Voice](/docs/app/#voice) starts it, sends it what the microphone hears and reads the words back, over stdin and stdout.
 
 These are in a `localgpt` built with its `audio` feature: the one inside `LocalGPT.app` on an Apple-silicon Mac, or `cargo install localgpt --features audio`. The one from npm and a plain `cargo install localgpt` leave the models and ONNX Runtime out, and `localgpt audio` there says [where a build with them is](/docs/audio-models/#platforms).
 

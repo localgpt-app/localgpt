@@ -25,8 +25,11 @@ the desktop bundle.
 - **Terminals.** Each tab is your login shell, started in the folder of what
   is open with `LOCALGPT_WORLD_DIR` set, so `localgpt world …` and
   `localgpt world mcp` find the world. Run whichever agent you like in it;
-  the app runs no model, holds no key, knows no agent by name and reads no
-  agent's configuration.
+  the app runs no language model, holds no key, knows no agent by name and
+  reads no agent's configuration.
+- **Voice.** Shift+⌘E, and what you say is typed where you were typing, by a
+  speech model on this computer: installed from **Voice** in the bar, run by
+  the `localgpt` beside the app, not on an Intel Mac. Enter stays yours.
 - **The login shell's `PATH`.** Opened from Finder, the app reads your login
   shell's `PATH` and keeps `Contents/MacOS` (where `localgpt` ships beside
   `localgpt-app`) on it, so programs installed with Homebrew, npm or into
@@ -55,9 +58,12 @@ signed before the app bundle) in a build of its own, so the app is never
 compiled with the CLI's features and links no ONNX Runtime. The CLI is built
 with its `audio` feature, which the crate leaves off, except on an Intel Mac,
 which ONNX Runtime has no build for: `localgpt audio` there says so, and the
-app's bar has no Audio button. The script renders the icon from `website/static/logo/localgpt-icon.svg`
+app's bar has no Audio or Voice button. The script renders the icon from `website/static/logo/localgpt-icon.svg`
 and writes `Info.plist` (bundle id `app.localgpt.desktop`, with the
-local-network usage string and Bonjour service collaborative sessions need).
+local-network usage string and Bonjour service collaborative sessions need, and
+the microphone usage string Voice needs). A Developer ID signature carries the
+hardened runtime's audio-input entitlement, without which macOS refuses the
+microphone and never asks.
 
 Without credentials the bundle is ad-hoc signed and runs on the Mac that
 built it. For a download anyone can open, sign with a Developer ID and

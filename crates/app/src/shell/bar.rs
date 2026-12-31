@@ -1,10 +1,10 @@
 //! The bar across the top: what is open, Open… for another document, song
 //! or world, the opener's or the history's status, the panels' menu, Gen's
-//! MCP relay, Share (`share.rs`), and the phone remote. The panels' menu
-//! shows and hides each panel and puts them back where they began. The
-//! phone's button names the attached devices; its panel turns the listener
-//! on and off, shows the pairing code and lists the devices, each of which
-//! can be forgotten.
+//! MCP relay, Audio and Voice (`audio.rs`, `voice.rs`), Share (`share.rs`),
+//! and the phone remote. The panels' menu shows and hides each panel and
+//! puts them back where they began. The phone's button names the attached
+//! devices; its panel turns the listener on and off, shows the pairing code
+//! and lists the devices, each of which can be forgotten.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,7 @@ pub struct Bar {
 }
 
 impl Bar {
+    #[allow(clippy::too_many_arguments)] // what each of its panels needs
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -37,6 +38,7 @@ impl Bar {
         layout: &mut tiles::Layout,
         keymap: &mut super::keys::KeyMap,
         news: &mut super::whats_new::WhatsNew,
+        speak: &mut super::voice::Speak,
     ) {
         ui.horizontal(|ui| {
             ui.strong("LocalGPT");
@@ -69,6 +71,7 @@ impl Bar {
                 self.share.ui(ui, state, end);
                 super::share::mcp(ui, state, end);
                 self.audio.ui(ui);
+                speak.bar(ui, &mut self.audio);
                 let keys = ui
                     .add(egui::Button::new("Keys").frame_when_inactive(false))
                     .on_hover_text("Every key, by where it works (?)");
@@ -329,6 +332,7 @@ mod tests {
         layout: tiles::Layout,
         keymap: super::super::keys::KeyMap,
         news: super::super::whats_new::WhatsNew,
+        speak: super::super::voice::Speak,
     }
 
     #[test]
@@ -353,6 +357,7 @@ mod tests {
             layout: tiles::Layout::open(false, None),
             keymap: Default::default(),
             news: Default::default(),
+            speak: super::super::voice::tests::silent(),
         };
         let mut harness = Harness::builder()
             .with_size(egui::vec2(960.0, 420.0))
@@ -366,6 +371,7 @@ mod tests {
                         &mut panel.layout,
                         &mut panel.keymap,
                         &mut panel.news,
+                        &mut panel.speak,
                     );
                 },
                 panel,

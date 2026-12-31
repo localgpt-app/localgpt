@@ -28,11 +28,14 @@ an agent's output) is wrong by construction, whatever it is for.
 
 The models that do run analyse audio, on the CPU, and none is installed by
 default: the **audio models** a person installs from the app's bar or with
-`localgpt audio install` (`crates/audio-models`: stems, notes, tags and
-match), which an agent then gets as tools, and Verse's opt-in `ml` feature
-(CLAP moods over the same `match` model, Demucs stems). They turn sound into
-what an agent can read and place: files, notes, labels, scores. CLAP's text
-side embeds a description to compare with audio; nothing writes or chats.
+`localgpt audio install` (`crates/audio-models`: stems, notes, tags, match
+and speech), which an agent then gets as tools, and Verse's opt-in `ml`
+feature (CLAP moods over the same `match` model, Demucs stems). They turn
+sound into what it holds: files, notes, labels, scores, the words said. The
+speech model is also the app's Voice: the person's own words, typed where
+they were typing and never sent for them, the same to every agent and to
+none. CLAP's text side embeds a description to compare with audio; nothing
+answers or chats.
 
 The assistant (chat, daemon, memory, providers, `config.toml`,
 `localgpt-core`) was removed on 2026-11-01; 0.4.2 is its last release. Text
@@ -69,7 +72,7 @@ cargo run -- world init demo.world  # also submit, undo, redo, log, tips, show, 
 cargo run -- world mcp              # a stdio MCP server over an app's open canvas
 cargo run -- previs script.fdx --out previs/   # a screenplay → per-scene .world packages, shot list and board
 cargo run --features audio -- audio list   # the optional audio models; also install, remove, mcp,
-                                    # and stems, notes, tags and match on a file
+                                    # and stems, notes, tags, match and speech on a file
 
 # Gen: the world builder. An agent outside the window drives it
 cargo run -p localgpt-gen -- --mcp-relay           # the window, with the relay an agent's
@@ -148,7 +151,7 @@ crates/
 ├── world-sync/   # localgpt-world-sync — room authority: shared doc, EditOps, presence
 ├── world-editor/ # localgpt-world-editor — the non-linear editing model: tips, forks, folds, deltas (no engine, no I/O)
 ├── world-agent/  # localgpt-world-agent — the live authority, headless commands, packages, `lint` and `find` (what an agent checks a world with), `inventory` (what is in a world, grouped and counted, with sizes), `presentation` (a world at a second: tracks, then behaviors), `mcp` (Tool trait + stdio/HTTP servers), `agent_env`, `paths`
-├── audio-models/ # localgpt-audio-models — the optional audio models: catalog, installer, stems/notes/tags/match over ONNX Runtime, their MCP tools
+├── audio-models/ # localgpt-audio-models — the optional audio models: catalog, installer, stems/notes/tags/match/speech over ONNX Runtime, their MCP tools, and dictation's lines between the app and `localgpt audio listen`
 └── relay/        # localgpt-relay — internet reach for collaborative rooms
 
 apps/app-desktop/ # the LocalGPT.app bundler (Developer ID + notarization when given)
@@ -161,7 +164,7 @@ website-world/    # localgpt.world — the gallery and the one web viewer
 ```
 localgpt (CLI)  → world-agent (features: mcp), world-editor, previs (features: pdf); with `audio`, audio-models (features: mcp)
 localgpt-gen    → world-agent (features: mcp-http), previs, world-*
-localgpt-app    → gen, doc (lib only), verse, previs, world-agent, world-bevy, world-types, audio-models (installer only)
+localgpt-app    → gen, doc (lib only), verse, previs, world-agent, world-bevy, world-types, audio-models (installer and dictation's lines only)
 doc, verse      → world-agent (paths), world-*; verse (ml) → audio-models (features: run)
 previs, relay, world-*  → no app crate
 ```
@@ -193,8 +196,8 @@ a mapping.
 | `verse` | `ml` | no | CLAP moods over the shared `match` model, and Demucs stems (`stem-splitter-core`) |
 | `world-types` | `schema` | no | Writes `world.schema.json` |
 | `cli` | `audio` | no | `localgpt audio`, and the installed models' tools in `world mcp`; links ONNX Runtime, which has no build for an Intel Mac and needs glibc 2.38 on Linux, so `cargo xtask bundle` asks for it (Apple silicon), CI lints and tests with it, and npm's build is without it |
-| `audio-models` | `run` | no | The models themselves (`ort`, decoding, resampling); without it the crate is the catalog and installer the app takes |
-| `audio-models` | `mcp` | no | The models' tools (`audio_stems`, `audio_notes`, `audio_tags`, `audio_match`) |
+| `audio-models` | `run` | no | The models themselves (`ort`, decoding, resampling); without it the crate is the catalog, the installer and dictation's lines, which the app takes |
+| `audio-models` | `mcp` | no | The models' tools (`audio_stems`, `audio_notes`, `audio_tags`, `audio_match`, `audio_speech`) |
 
 ### Key patterns
 
@@ -272,12 +275,25 @@ new model is all of: the entry, the module, its arm in `tools::tool_for`, a
 Weights whose licence is non-commercial or unclear stay out: Demucs's are
 unclear, which is why the agent's stems are Spleeter's.
 
+**Voice.** The window links no model runtime, so dictation is two processes:
+`crates/app/src/voice` records the microphone (cpal, on a thread of its own)
+and sends it as JSON lines (`audio-models::dictation`) to a `localgpt audio
+listen` it starts, which cuts the speech at its pauses, runs the model and
+answers with phrases; `shell/voice.rs` puts them where the person was typing,
+in a terminal as a bracketed paste, else in the field. Audio stays in memory
+and no Enter follows a phrase, ever. The two may be of different versions, so
+a change to the lines moves `dictation::PROTOCOL`. The listener is found
+beside the app, then on `PATH`: in a checkout, `cargo build -p localgpt
+--features audio` first, in a command of its own. `LOCALGPT_APP_VOICE_FILE`
+plays a recording in the microphone's place.
+
 ### The CLI (`crates/cli/src/cli/`)
 
 `world`, `previs`, `audio`, `gen` and `completion` are the whole binary: no
 chat, no config, no key. `audio` lists, installs and removes the audio models,
-runs each on a file and serves the installed ones' tools (`audio mcp`;
-`world mcp` adds them too, writing into the world's `assets/`). It is the
+runs each on a file, serves the installed ones' tools (`audio mcp`;
+`world mcp` adds them too, writing into the world's `assets/`) and hears the
+app's dictation (`audio listen`). It is the
 `audio` feature, off by default: without it the command is one answer, where
 a build with the models is (`cli::NO_AUDIO`).
 `world` is init, submit (`--at <id>` forks), undo, redo, log, tips,
@@ -401,7 +417,7 @@ app, and with `--phone` drives its page at an iPhone's and an iPad's size.
 There is no configuration file. What an app needs it takes from flags and
 environment variables, and it remembers only what was opened last
 (`gen-settings.json`) and, in the desktop app, where its panels were
-(`app-layout.json`). An agent's own configuration (its login, its model, its
+(`app-layout.json`) and which microphone was chosen (`app-voice.json`). An agent's own configuration (its login, its model, its
 MCP servers) is the agent's.
 
 ```
@@ -414,6 +430,7 @@ MCP servers) is the agent's.
 ├── gen-settings.json                    # what was opened last
 ├── app-remote.json                      # the phone remote's paired devices (key hashes, 0600)
 ├── app-layout.json                      # the panels as a hand left them (tiles, hidden, folded)
+├── app-voice.json                       # the microphone chosen for Voice, when not the system's
 └── logs/                                # application logs, when there is no terminal
 ```
 

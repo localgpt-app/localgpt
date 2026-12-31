@@ -15,7 +15,7 @@ use crate::webui::link::ShellEnd;
 
 /// A tab's label kept to `max` characters, its end kept: a title is often a
 /// path, and the end says where.
-fn shorten(label: &str, max: usize) -> String {
+pub(super) fn shorten(label: &str, max: usize) -> String {
     let count = label.chars().count();
     if count <= max {
         return label.to_string();
@@ -35,6 +35,12 @@ struct Tab {
     asked: bool,
 }
 
+impl Tab {
+    fn name(&self) -> &str {
+        self.label.as_deref().unwrap_or("Terminal")
+    }
+}
+
 pub struct Terminals {
     tabs: Vec<Tab>,
     active: Option<String>,
@@ -47,6 +53,10 @@ pub struct Terminals {
     focus: bool,
     /// The tab in front's screen, as egui knows it: whether it has the keys.
     screen: Option<egui::Id>,
+    /// The strip's microphone: shown where the speech model runs, lit while
+    /// a dictation is on, and whether it was pressed (`voice.rs`).
+    pub microphone: Option<bool>,
+    pub microphone_pressed: bool,
 }
 
 impl Terminals {
@@ -60,6 +70,8 @@ impl Terminals {
             made: 0,
             focus: false,
             screen: None,
+            microphone: None,
+            microphone_pressed: false,
         };
         if open {
             terminals.open();
@@ -71,6 +83,49 @@ impl Terminals {
     pub fn has_keys(&self, ctx: &egui::Context) -> bool {
         self.screen
             .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+    }
+
+    /// The tab in front that a program still runs in, and its label.
+    pub fn front(&self) -> Option<(&str, &str)> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| Some(&t.id) == self.active.as_ref())?;
+        (!tab.ended).then(|| (tab.id.as_str(), tab.name()))
+    }
+
+    /// The label of the tab `id`.
+    pub fn label(&self, id: &str) -> Option<&str> {
+        self.tabs.iter().find(|t| t.id == id).map(Tab::name)
+    }
+
+    /// Give the tab in front the keys, when it is `id`.
+    pub fn take_keys(&mut self, id: &str) {
+        if self.active.as_deref() == Some(id) {
+            self.focus = true;
+        }
+    }
+
+    /// Dictated words into the tab `id`, as if typed there and never with
+    /// Enter. Why not, when its program would not take them as words.
+    pub fn dictate(
+        &mut self,
+        id: &str,
+        text: &str,
+        first: bool,
+        end: &ShellEnd,
+    ) -> Result<(), &'static str> {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id && !t.ended) else {
+            return Err("The terminal you were speaking to is closed");
+        };
+        let Some(data) = tab.screen.words(text, first) else {
+            return Err("The program in that terminal takes single keys, not words");
+        };
+        end.ask(FromPage::TermInput {
+            id: id.to_string(),
+            data,
+        });
+        Ok(())
     }
 
     /// A tab id no other page has: a phone opens tabs too.
@@ -162,6 +217,7 @@ impl Terminals {
             // would widen the grid under it past what shows, its cursor
             // and its lines' ends out of sight.
             let plus = 2.0 * ui.spacing().button_padding.x + 16.0 + ui.spacing().item_spacing.x;
+            let plus = plus * if self.microphone.is_some() { 2.0 } else { 1.0 };
             egui::ScrollArea::horizontal()
                 .id_salt("the terminals' tabs")
                 .max_width((ui.available_width() - plus).max(0.0))
@@ -169,7 +225,7 @@ impl Terminals {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for tab in &self.tabs {
-                            let full = tab.label.as_deref().unwrap_or("Terminal");
+                            let full = tab.name();
                             let selected = self.active.as_deref() == Some(tab.id.as_str());
                             // The dot is painted, not a glyph: "●" is in
                             // none of egui's own fonts, and looking it up in
@@ -219,6 +275,11 @@ impl Terminals {
                     });
                 });
             new = ui.button("+").on_hover_text("New terminal").clicked();
+            if let Some(on) = self.microphone
+                && self.active.is_some()
+            {
+                self.microphone_pressed |= super::voice::button(ui, on).clicked();
+            }
         });
         if let Some(id) = picked {
             self.active = Some(id);

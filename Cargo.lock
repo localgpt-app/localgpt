@@ -5906,6 +5906,7 @@ dependencies = [
  "base64 0.22.1",
  "bevy",
  "blake3",
+ "cpal 0.18.2",
  "eframe",
  "egui_kittest",
  "egui_tiles",

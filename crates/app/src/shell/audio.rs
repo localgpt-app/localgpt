@@ -7,9 +7,11 @@
 //! The models run in the `localgpt` command an agent starts as its MCP
 //! server (`localgpt world mcp`), which offers a model's tool once the model
 //! is installed. A server already running lists its tools as it found them
-//! at its start, so the panel says to restart it. That `localgpt` is one
-//! built with its `audio` feature, which the one inside `LocalGPT.app` is
-//! and a plain `cargo install localgpt` is not, so the panel says that too.
+//! at its start, so the panel says to restart it. The speech model is the
+//! person's as well: Voice types with it (`voice.rs`), in that same command.
+//! That `localgpt` is one built with its `audio` feature, which the one
+//! inside `LocalGPT.app` is and a plain `cargo install localgpt` is not, so
+//! the panel says that too.
 //!
 //! This is the window's own: the panel is not part of the interface
 //! protocol, because the models belong to the machine, not to a paired
@@ -83,9 +85,8 @@ impl Audio {
             .color(theme::MUTED),
         );
         ui.separator();
-        let jobs = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
         for model in MODELS {
-            self.row(ui, dir, model, jobs.get(model.id));
+            self.row(ui, dir, model);
             ui.add_space(6.0);
         }
         ui.separator();
@@ -98,14 +99,26 @@ impl Audio {
         .on_hover_text(path);
     }
 
-    fn row(&mut self, ui: &mut egui::Ui, dir: &Path, model: &'static Model, job: Option<&Job>) {
+    /// One model's row in another panel: Voice shows its own there.
+    pub fn model(&mut self, ui: &mut egui::Ui, model: &'static Model) {
+        if let Some(dir) = models::models_dir() {
+            self.row(ui, &dir, model);
+        }
+    }
+
+    fn row(&mut self, ui: &mut egui::Ui, dir: &Path, model: &'static Model) {
+        let job = self
+            .jobs
+            .lock()
+            .ok()
+            .and_then(|jobs| jobs.get(model.id).cloned());
         let installed = models::installed(dir, model);
         ui.horizontal(|ui| {
             ui.label(RichText::new(model.name).color(theme::INK));
             ui.label(RichText::new(megabytes(model.bytes())).color(theme::FAINT));
             ui.with_layout(
                 egui::Layout::right_to_left(egui::Align::Center),
-                |ui| match job {
+                |ui| match &job {
                     Some(Job::Installing { done, total }) => {
                         let fraction = *done as f32 / (*total).max(1) as f32;
                         ui.add(
@@ -137,7 +150,7 @@ impl Audio {
         });
         ui.label(RichText::new(model.does).color(theme::MUTED));
         ui.label(RichText::new(model.licence).small().color(theme::FAINT));
-        if let Some(Job::Failed(reason)) = job {
+        if let Some(Job::Failed(reason)) = &job {
             ui.label(RichText::new(reason).small().color(theme::DANGER));
         }
     }

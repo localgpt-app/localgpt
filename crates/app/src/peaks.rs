@@ -10,6 +10,45 @@ pub const RATE: f32 = 40.0;
 /// The peaks of the file at `path`, scaled so the loudest is `1`; `None`
 /// when it doesn't decode.
 pub fn decode(path: &Path) -> Option<Vec<f32>> {
+    let mut peaks = Vec::new();
+    let (mut loudest, mut in_slice) = (0.0f32, 0usize);
+    frames(path, |rate, frame| {
+        let per_slice = ((rate as f32 / RATE).round() as usize).max(1);
+        loudest = frame.iter().fold(loudest, |m, s| m.max(s.abs()));
+        in_slice += 1;
+        if in_slice == per_slice {
+            peaks.push(loudest);
+            (loudest, in_slice) = (0.0, 0);
+        }
+    })?;
+    if in_slice > 0 {
+        peaks.push(loudest);
+    }
+    if peaks.is_empty() {
+        return None;
+    }
+    let top = peaks.iter().copied().fold(0.0f32, f32::max);
+    if top > 0.0 {
+        for peak in &mut peaks {
+            *peak = (*peak / top * 1000.0).round() / 1000.0;
+        }
+    }
+    Some(peaks)
+}
+
+/// The file at `path` as one channel, and its rate; `None` when it doesn't
+/// decode.
+pub fn mono(path: &Path) -> Option<(Vec<f32>, u32)> {
+    let mut samples = Vec::new();
+    let rate = frames(path, |_, frame| {
+        samples.push(frame.iter().sum::<f32>() / frame.len() as f32);
+    })?;
+    Some((samples, rate))
+}
+
+/// Every frame of the file at `path` to `each`, a sample a channel, with the
+/// file's rate, which it returns.
+fn frames(path: &Path, mut each: impl FnMut(u32, &[f32])) -> Option<u32> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
     use symphonia::core::formats::FormatOptions;
@@ -39,9 +78,6 @@ pub fn decode(path: &Path) -> Option<Vec<f32>> {
         .make(&track.codec_params, &DecoderOptions::default())
         .ok()?;
 
-    let per_slice = ((rate as f32 / RATE).round() as usize).max(1);
-    let mut peaks = Vec::new();
-    let (mut loudest, mut in_slice) = (0.0f32, 0usize);
     let mut buffer: Option<SampleBuffer<f32>> = None;
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != track_id {
@@ -58,27 +94,10 @@ pub fn decode(path: &Path) -> Option<Vec<f32>> {
         };
         buf.copy_interleaved_ref(decoded);
         for frame in buf.samples().chunks_exact(channels) {
-            loudest = frame.iter().fold(loudest, |m, s| m.max(s.abs()));
-            in_slice += 1;
-            if in_slice == per_slice {
-                peaks.push(loudest);
-                (loudest, in_slice) = (0.0, 0);
-            }
+            each(rate, frame);
         }
     }
-    if in_slice > 0 {
-        peaks.push(loudest);
-    }
-    if peaks.is_empty() {
-        return None;
-    }
-    let top = peaks.iter().copied().fold(0.0f32, f32::max);
-    if top > 0.0 {
-        for peak in &mut peaks {
-            *peak = (*peak / top * 1000.0).round() / 1000.0;
-        }
-    }
-    Some(peaks)
+    Some(rate)
 }
 
 #[cfg(test)]

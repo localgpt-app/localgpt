@@ -158,6 +158,38 @@ impl Screen {
         self.parser.advance(&mut self.term, bytes);
     }
 
+    /// Dictated words as this screen's program takes them, never with a new
+    /// line, so nothing runs on them alone: a paste where the program asks
+    /// for pastes marked, else as typed. `None` for a full-screen program
+    /// that asks for none, which would take each letter for a command
+    /// (`less`, `top`). `first` is the first of a dictation.
+    pub fn words(&self, text: &str, first: bool) -> Option<String> {
+        let mode = *self.term.mode();
+        let marked = mode.contains(TermMode::BRACKETED_PASTE);
+        if !marked && mode.contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        // A space from the word before, where the cursor shows one. A program
+        // that draws a cursor of its own hides the terminal's, wherever that
+        // is; there, one between a dictation's own phrases.
+        let apart = if mode.contains(TermMode::SHOW_CURSOR) {
+            let cursor = self.term.grid().cursor.point;
+            cursor.column.0 > 0 && self.term.grid()[cursor.line][cursor.column - 1].c != ' '
+        } else {
+            !first
+        };
+        let clean: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let words = format!("{}{}", if apart { " " } else { "" }, clean.trim());
+        Some(if marked {
+            format!("\x1b[200~{words}\x1b[201~")
+        } else {
+            words
+        })
+    }
+
     /// Another page set the PTY's size: draw at it until this one is
     /// clicked into again.
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -953,6 +985,32 @@ mod tests {
         );
         assert_eq!(grid[Line(0)][Column(5)].c, '好');
         assert!(grid[Line(1)][Column(0)].flags.contains(Flags::BOLD));
+    }
+
+    #[test]
+    fn dictated_words_are_a_paste_and_never_a_line() {
+        let mut screen = Screen::new(40, 4);
+        // A shell that marks no pastes: typed, apart from the word before.
+        screen.feed(b"$ ");
+        assert_eq!(
+            screen.words("Make it taller.", true).unwrap(),
+            "Make it taller."
+        );
+        screen.feed(b"echo");
+        assert_eq!(screen.words(" one\ntwo\x1b ", false).unwrap(), " one two");
+        // One that does.
+        screen.feed(b"\x1b[?2004h");
+        assert_eq!(screen.words("hi", true).unwrap(), "\x1b[200~ hi\x1b[201~");
+        // An agent's prompt, whose cursor is its own.
+        screen.feed(b"\x1b[?25l");
+        assert_eq!(screen.words("hi", true).unwrap(), "\x1b[200~hi\x1b[201~");
+        assert_eq!(screen.words("hi", false).unwrap(), "\x1b[200~ hi\x1b[201~");
+        // A pager takes letters for commands.
+        screen.feed(b"\x1b[?2004l\x1b[?1049h");
+        assert_eq!(screen.words("q", true), None);
+        // An editor on the whole screen that marks pastes is given one.
+        screen.feed(b"\x1b[?2004h");
+        assert!(screen.words("hi", true).is_some());
     }
 
     #[test]

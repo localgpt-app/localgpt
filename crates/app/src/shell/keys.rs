@@ -29,7 +29,8 @@ use crate::timeline::TrackView;
 /// them, to where the last click went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Where {
-    /// Nothing that types has the keys.
+    /// Nothing that types has the keys, except for a row that says it works
+    /// where something does.
     Anywhere,
     /// The world, in any mode.
     World,
@@ -86,6 +87,8 @@ pub enum When {
     Shots,
     /// The world keeps time: the timeline's keys need a clock.
     Clock,
+    /// This computer can run the speech model.
+    Voice,
 }
 
 impl When {
@@ -97,7 +100,7 @@ impl When {
             When::Several => 3,
             When::Selection => 2,
             When::Shots => 1,
-            When::Always | When::Clock => 0,
+            When::Always | When::Clock | When::Voice => 0,
         }
     }
 }
@@ -112,6 +115,14 @@ pub struct Row {
     pub when: When,
     /// A few words for the strip; a row without them is only in the map.
     pub hint: Option<&'static str>,
+}
+
+impl Row {
+    /// Whether this computer has it at all: the map leaves out what it
+    /// cannot run.
+    fn here(&self) -> bool {
+        self.when != When::Voice || crate::voice::RUNS_HERE
+    }
 }
 
 const fn row(
@@ -142,6 +153,14 @@ pub const KEYS: &[Row] = &[
         "Open or close this list of keys (Esc closes it too); not while a field, the document or a terminal has the keys",
         Always,
         None,
+    ),
+    // shell/voice.rs: Speak::frame.
+    row(
+        Anywhere,
+        &[super::voice::KEY],
+        "Speak, in every panel: your words are typed in the terminal or the field you were in, and never sent. Again ends it; held down, letting go does",
+        Voice,
+        Some("speak"),
     ),
     // gen3d/plugin.rs: fly_cam_movement, fly_cam_look, fly_cam_scroll_speed.
     row(
@@ -449,9 +468,11 @@ impl Now {
     }
 
     /// The panels whose rows apply: the world's on a live canvas are the
-    /// canvas's too, and the document's text is a text field.
+    /// canvas's too, the document's text is a text field, and what works
+    /// anywhere is worth a hint where something types.
     fn reaches(&self, at: Where) -> bool {
         at == self.keys
+            || (at == Anywhere && matches!(self.keys, Document | Find | Field | Terminal))
             || (self.keys == World && self.canvas && at == Canvas)
             || (self.keys == Document && at == Field)
     }
@@ -464,6 +485,7 @@ impl Now {
             Proposal => self.proposal,
             Shots => self.shots,
             Clock => self.clock,
+            Voice => crate::voice::RUNS_HERE,
         }
     }
 
@@ -565,7 +587,7 @@ impl KeyMap {
                             .num_columns(2)
                             .spacing([12.0, 4.0])
                             .show(ui, |ui| {
-                                for row in KEYS.iter().filter(|r| r.at == at) {
+                                for row in KEYS.iter().filter(|r| r.at == at && r.here()) {
                                     ui.horizontal(|ui| {
                                         for key in row.keys {
                                             cap(ui, key);
@@ -793,14 +815,19 @@ mod tests {
             })[0],
             "accept, reject"
         );
-        assert_eq!(shown(&now(Terminal)), ["new line", "copy, paste"]);
-        assert_eq!(
-            shown(&now(Document)),
-            ["find", "copy, cut, paste", "undo, redo"]
-        );
-        assert_eq!(shown(&now(Find)), ["next, before", "close"]);
-        assert_eq!(shown(&now(Field)), ["copy, cut, paste", "undo, redo"]);
-        assert!(shown(&now(Anywhere)).is_empty());
+        // Where something types, speaking comes first, on a computer that
+        // can run its model.
+        let typing = |keys| {
+            let mut hints = shown(&now(keys));
+            if crate::voice::RUNS_HERE {
+                assert_eq!(hints.remove(0), "speak");
+            }
+            hints
+        };
+        assert_eq!(typing(Terminal), ["new line", "copy, paste"]);
+        assert_eq!(typing(Document), ["find", "copy, cut, paste", "undo, redo"]);
+        assert_eq!(typing(Find), ["next, before", "close"]);
+        assert_eq!(typing(Field), ["copy, cut, paste", "undo, redo"]);
         // `?` opens the map only where nothing types.
         assert!(now(World).map_key_works() && now(Anywhere).map_key_works());
         assert!(!now(Terminal).map_key_works() && !now(Field).map_key_works());
@@ -858,7 +885,7 @@ mod tests {
                 at.name()
             );
         }
-        for row in KEYS {
+        for row in KEYS.iter().filter(|r| r.here()) {
             assert!(
                 harness.query_all_by_label(row.does).next().is_some(),
                 "the map leaves out {:?}",

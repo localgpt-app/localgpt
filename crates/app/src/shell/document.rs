@@ -68,6 +68,16 @@ impl Document {
         })
     }
 
+    /// The character before the caret, when `field` is the document's text.
+    pub fn before_caret(&self, ctx: &egui::Context, field: egui::Id) -> Option<char> {
+        if self.ids?.0 != field {
+            return None;
+        }
+        let state = egui::text_edit::TextEditState::load(ctx, field)?;
+        let at = state.cursor.char_range()?.as_sorted_char_range().start;
+        self.text.chars().nth(at.0.checked_sub(1)?)
+    }
+
     /// ⌘F's bar over the text, opened from the editor: what is looked for,
     /// how many there are and which is shown, and ↑ ↓ ×. Enter goes to the
     /// next match, Shift+Enter to the one before, and Esc closes the bar and

@@ -70,11 +70,23 @@ Under the tree the inspector shows the selected thing part by part. Its name, tr
 
 **+** at the top of the right-hand panel opens a terminal: your login shell, started in the folder of what is open — the package, the document's folder, or the song's world. Run whatever agent you have in it — `claude`, `codex`, `gemini`, `opencode`, or none — and it is a full terminal: the agent's own interface, its approvals, `/commands` and sign-in. An agent finds a package's `AGENTS.md` and `.live/endpoint.json` from where it starts, and the guide teaches it [`localgpt world`](/docs/cli-commands/#world), which sends each command to the open window. A tab opened on a package also carries the folder as `LOCALGPT_WORLD_DIR`, so those commands find the world from any folder the agent goes to; `--author`, or `LOCALGPT_WORLD_AUTHOR` in the agent's own environment, puts its name on its batches. `localgpt world mcp` gives an MCP agent the same calls as tools.
 
-**Audio**, in the top bar, installs optional [audio models](/docs/audio-models/): once one is, an agent's `localgpt world mcp` also has its tool — splitting a song into stems, hearing its notes, labelling its sounds, matching it to a description — and writes what it makes into the world's `assets/`.
+**Audio**, in the top bar, installs optional [audio models](/docs/audio-models/): once one is, an agent's `localgpt world mcp` also has its tool — splitting a song into stems, hearing its notes, labelling its sounds, matching it to a description, writing down what is said — and writes what it makes into the world's `assets/`.
 
 **MCP**, in the top bar, serves [Gen's tools](/docs/gen/mcp-server/) over the world in the window, for an agent whose MCP server is `localgpt gen mcp-server --connect` (the panel has the line to copy, and the configuration an MCP client takes). It is Gen's [relay](/docs/gen/cli-mode/): off until you turn it on, on localhost only, and gone when you turn it off or close the window. A document's, a song's or a world file's scene takes it; a package opened live does not, because a live world changes only through its API — there the agent's MCP server is `localgpt world mcp`, as above — and neither do a replay or a guest's window, whose worlds a log and a room drive.
 
 The app knows no agent by name: no keys, no language models, no settings, no presets — those stay with the agent, and a tab is labelled with what the program in it calls itself in its terminal title and nothing else. A link in a terminal opens in your browser. **Shift+Enter** sends a new line the way the agents' prompts expect one. A tab whose program has ended stays open to read; close it with its **×**.
+
+## Voice {#voice}
+
+**Shift+⌘E** (Ctrl+Shift+E off a Mac), or the microphone beside a terminal's **+**, and you speak instead of typing: to the agent in the terminal, or into the document, a search, any text field. What you say is typed where you were typing, a phrase at a time: each appears when you pause after it. Press the key again when you are done; or hold it down, and letting go ends it.
+
+- **Nothing is sent for you.** The words wait at the agent's prompt, or in the field, until you have read them and press **Enter** yourself. The terminal tab they go to is the one you started in, even if you look at another meanwhile. If it closed, or runs a program that would take the words as commands, they go to the clipboard and the app says so.
+- **It stays on your computer.** The sound is held in memory while it is written down, never in a file, and goes to no service: the model that hears it runs in the `localgpt` beside the app. Nothing listens until you start it, a line at the foot of the window shows while it does, and a minute of silence ends it.
+- **It is off until you install it.** **Voice**, in the top bar, has the model: Parakeet, by NVIDIA, a 670 MB download, [pinned and checked](/docs/audio-models/#install) like the other audio models. It writes 25 European languages, English among them, and tells them apart itself; it does not write Chinese, Japanese, Korean, Hindi or Arabic. The same panel picks the microphone.
+
+The first phrase waits a second or so for the model to load, and what you say meanwhile is kept. While it is loaded it takes about 1.2 GB of memory, given back five minutes after you last spoke. "Um" and "uh" are left out. It can mishear, names above all, and it hears a song playing beside you too: pause it first.
+
+macOS asks once whether LocalGPT may use the microphone. If you said no, turn it on in **System Settings › Privacy & Security › Microphone**; for an app started with `cargo run`, the name there is your terminal's. Voice runs [where the audio models do](/docs/audio-models/#platforms), which is not on an Intel Mac.
 
 ## A phone or a tablet {#phone}
 
@@ -113,6 +125,7 @@ Under it, **Join a session** takes an address, or finds the sessions on this net
 | Where | Key | What it does |
 |-------|-----|--------------|
 | Anywhere | **?** | Open or close this list of keys (Esc closes it too); not while a field, the document or a terminal has the keys |
+| Anywhere | **Shift+⌘E** | Speak, in every panel: your words are typed in the terminal or the field you were in, and never sent. Again ends it; held down, letting go does |
 | World | **W A S D** | Fly forward, left, back and right (not while looking through a shot) |
 | World | **Space**, **Q** | Rise, descend |
 | World | **Right-drag** | Look around |
@@ -170,9 +183,11 @@ cargo xtask bundle --dmg       # also dist/LocalGPT-<version>.dmg
 cargo xtask bundle --debug     # a quick bundle of the debug build
 ```
 
-The script builds a phone's page first (`crates/app/ui`, which needs node 22) and the release binary carries it inside. Without credentials the bundle is ad-hoc signed and runs on the Mac that built it. Given `APPLE_SIGNING_IDENTITY` and `APPLE_NOTARY_PROFILE`, the script signs with a Developer ID, enables the hardened runtime and notarizes. The asset pack is not in the bundle: `cargo xtask fetch-assets` fetches it once per machine. The four CC0 starter tracks are, so a first launch opens a song; the script takes them from a `localgpt-world-assets` checkout beside the repository, the pack, or the asset root `LOCALGPT_STARTER_MUSIC` names. No model is in the bundle; the optional [audio models](/docs/audio-models/) are installed from the app when wanted.
+The script builds a phone's page first (`crates/app/ui`, which needs node 22) and the release binary carries it inside. Without credentials the bundle is ad-hoc signed and runs on the Mac that built it. Given `APPLE_SIGNING_IDENTITY` and `APPLE_NOTARY_PROFILE`, the script signs with a Developer ID, enables the hardened runtime and notarizes. The asset pack is not in the bundle: `cargo xtask fetch-assets` fetches it once per machine. The four CC0 starter tracks are, so a first launch opens a song; the script takes them from a `localgpt-world-assets` checkout beside the repository, the pack, or the asset root `LOCALGPT_STARTER_MUSIC` names. No model is in the bundle; the optional [audio models](/docs/audio-models/), Voice's among them, are installed from the app when wanted. The bundle carries the line macOS shows when it asks for the microphone, and a signed one the entitlement to ask.
 
-For work on the interface itself: it is `crates/app/src/shell`, and `LOCALGPT_APP_SHELL_DRIVE` plays it a script of clicks, keys and pictures for a check without a hand; `LOCALGPT_APP_UI_OPEN=terminal` starts with a terminal open (`outliner` starts the left column on its Outliner tab). A phone's page is `crates/app/ui`: a debug build reads it from disk, so after `npm run build` a reload on the phone shows a change, and `npm run design` serves its design sheet with stand-in data.
+To try [Voice](#voice) from a checkout, build the command line with its models beside the app, in a command of its own so that the app does not link them: `cargo build -p localgpt --features audio`, then `cargo run -p localgpt-app`.
+
+For work on the interface itself: it is `crates/app/src/shell`, and `LOCALGPT_APP_SHELL_DRIVE` plays it a script of clicks, keys and pictures for a check without a hand; `LOCALGPT_APP_UI_OPEN=terminal` starts with a terminal open (`outliner` starts the left column on its Outliner tab), and `LOCALGPT_APP_VOICE_FILE` names a recording for Voice to hear in place of a microphone. A phone's page is `crates/app/ui`: a debug build reads it from disk, so after `npm run build` a reload on the phone shows a change, and `npm run design` serves its design sheet with stand-in data.
 
 `localgpt-gen` stays a binary of its own for the MCP server and headless generation where the app is not installed, and `cargo install localgpt-gen` keeps working; it takes no prompt of its own — an agent outside drives it over MCP or through a live package's API — and there is no second desktop bundle. What it does that the window did not — hosting, joining, replaying and exporting sessions, the MCP relay — the window now does too ([Share](#share), [MCP](#agents)).
 

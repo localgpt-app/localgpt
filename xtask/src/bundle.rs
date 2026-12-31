@@ -12,8 +12,9 @@
 //! implies `--dmg`, submits it, waits, and staples the ticket to it.
 //! `APP_FEATURES` names cargo features for the build (comma-separated).
 //!
-//! The app runs no model: it holds no model's configuration, and the agents
-//! in its terminals bring their own. The 522 MB asset pack is fetched once
+//! No model is in the bundle: the agents in the app's terminals bring their
+//! own, and the audio models, the one behind Voice among them, are installed
+//! from the app when wanted. The 522 MB asset pack is fetched once
 //! per machine (`cargo xtask fetch-assets`); the four starter tracks a
 //! first launch opens are carried inside.
 
@@ -133,36 +134,20 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     // Sign the nested CLI executable before the app bundle so codesign and
     // Apple notarization seal the bundle with a signed Contents/MacOS/localgpt.
     let cli_bin = macos.join("localgpt");
-    match &options.identity {
-        Some(identity) => {
-            println!("==> signing with {identity} (hardened runtime)");
-            for target_path in [&cli_bin, &app] {
-                run_in(
-                    root,
-                    "codesign",
-                    &[
-                        "--force",
-                        "--options",
-                        "runtime",
-                        "--timestamp",
-                        "--sign",
-                        identity,
-                        path(target_path),
-                    ],
-                )?;
-            }
-        }
-        None => {
-            println!("==> ad-hoc signing (this Mac only; see APPLE_SIGNING_IDENTITY)");
-            for target_path in [&cli_bin, &app] {
-                run_in(
-                    root,
-                    "codesign",
-                    &["--force", "--sign", "-", path(target_path)],
-                )?;
-            }
-        }
+    let entitlements = work.0.join("app.entitlements");
+    std::fs::write(&entitlements, ENTITLEMENTS)
+        .map_err(|e| format!("{}: {e}", entitlements.display()))?;
+    let identity = options.identity.as_deref();
+    match identity {
+        Some(identity) => println!("==> signing with {identity} (hardened runtime)"),
+        None => println!("==> ad-hoc signing (this Mac only; see APPLE_SIGNING_IDENTITY)"),
     }
+    run_in(root, "codesign", &signing(identity, None, path(&cli_bin)))?;
+    run_in(
+        root,
+        "codesign",
+        &signing(identity, Some(path(&entitlements)), path(&app)),
+    )?;
     run_in(root, "codesign", &["--verify", "--strict", path(&app)])?;
 
     if options.dmg {
@@ -330,6 +315,37 @@ fn icon(root: &Path, work: &Path, resources: &Path) -> bool {
     )
 }
 
+/// What the hardened runtime is to let the app do: open the microphone, for
+/// Voice. macOS still asks the person, with the usage line in the
+/// Info.plist; without this one it refuses and never asks.
+const ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.audio-input</key><true/>
+</dict>
+</plist>
+"#;
+
+/// codesign's arguments for `what`: with a Developer ID, the hardened
+/// runtime, a secure timestamp and the entitlements that runtime asks for;
+/// ad hoc without one, where nothing is held back.
+fn signing<'a>(
+    identity: Option<&'a str>,
+    entitlements: Option<&'a str>,
+    what: &'a str,
+) -> Vec<&'a str> {
+    let mut args = vec!["--force"];
+    if identity.is_some() {
+        args.extend(["--options", "runtime", "--timestamp"]);
+        if let Some(entitlements) = entitlements {
+            args.extend(["--entitlements", entitlements]);
+        }
+    }
+    args.extend(["--sign", identity.unwrap_or("-"), what]);
+    args
+}
+
 fn info_plist(version: &str, icon: bool) -> String {
     let icon = if icon {
         "<key>CFBundleIconFile</key><string>AppIcon</string>"
@@ -352,6 +368,8 @@ fn info_plist(version: &str, icon: bool) -> String {
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.graphics-design</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>LocalGPT listens while you use Voice, and a model on this Mac types what you say. The sound stays in this Mac's memory and goes to no service. A program you run in a terminal here asks under this name too.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>LocalGPT uses your local network to host and join collaborative world-building sessions.</string>
   <key>NSBonjourServices</key>
@@ -514,6 +532,32 @@ mod tests {
             "<key>CFBundleShortVersionString</key><string>{version}</string>"
         )));
         assert!(!info_plist(&version, false).contains("CFBundleIconFile"));
+    }
+
+    #[test]
+    fn a_signed_app_may_ask_for_the_microphone() {
+        // macOS ends a process that opens the microphone with no usage line,
+        // and under the hardened runtime refuses one with no entitlement.
+        assert!(info_plist("1.0.0", true).contains("<key>NSMicrophoneUsageDescription</key>"));
+        assert!(ENTITLEMENTS.contains("<key>com.apple.security.device.audio-input</key><true/>"));
+        assert_eq!(
+            signing(Some("Developer ID"), Some("e.plist"), "LocalGPT.app"),
+            [
+                "--force",
+                "--options",
+                "runtime",
+                "--timestamp",
+                "--entitlements",
+                "e.plist",
+                "--sign",
+                "Developer ID",
+                "LocalGPT.app"
+            ]
+        );
+        assert_eq!(
+            signing(None, Some("e.plist"), "LocalGPT.app"),
+            ["--force", "--sign", "-", "LocalGPT.app"]
+        );
     }
 
     #[test]

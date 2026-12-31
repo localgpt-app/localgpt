@@ -26,6 +26,7 @@ mod terminals;
 mod theme;
 mod tiles;
 mod timeline;
+mod voice;
 mod whats_new;
 pub mod world;
 
@@ -260,6 +261,8 @@ struct Shell {
     scene: scene::Scene,
     document: document::Document,
     history: history::History,
+    /// Speaking instead of typing.
+    speak: voice::Speak,
     /// Every key, opened from the bar or with `?`.
     keymap: keys::KeyMap,
     /// The short list of what each release changed, opened from the bar
@@ -312,6 +315,7 @@ impl Shell {
             scene: scene::Scene::new(),
             document: document::Document::new(),
             history: history::History::default(),
+            speak: voice::Speak::new(ctx),
             keymap: keys::KeyMap::default(),
             news: whats_new::WhatsNew::default(),
             layout,
@@ -384,6 +388,8 @@ impl eframe::App for Shell {
         // Who has the keys, as the panels left them last frame: the strip's
         // context, and whether `?` is a key here or a character typed.
         let holder = self.keys_holder(&ctx);
+        self.speak
+            .frame(&ctx, holder, &mut self.terminals, &self.document, &self.end);
         if self.keymap.asked(&ctx, holder == keys::Where::World) {
             self.keymap.toggle();
         }
@@ -395,6 +401,7 @@ impl eframe::App for Shell {
                 &mut self.layout,
                 &mut self.keymap,
                 &mut self.news,
+                &mut self.speak,
             )
         });
         let now = keys::Now::new(holder, &self.state);
@@ -437,6 +444,7 @@ impl eframe::App for Shell {
             self.news.toggle();
         }
         self.news.ui(&ctx);
+        self.speak.pill(&ctx, &mut self.terminals);
         // The world moves on its own: show its newest frame.
         ctx.request_repaint_after(Duration::from_millis(16));
     }

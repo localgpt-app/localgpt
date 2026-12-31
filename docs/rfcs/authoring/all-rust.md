@@ -87,7 +87,7 @@ The remote-page smoke test remains necessary while the paired-device page remain
 
 ### C dependencies and a future renderer
 
-Audit normal and build dependencies for remaining `-sys` crates, distinguishing operating-system bindings from optional bundled native libraries. Verse's optional ONNX-based audio analysis is the significant remaining native runtime; replacing it is separate work and must not remove the default model-free path.
+Audit normal and build dependencies for remaining `-sys` crates, distinguishing operating-system bindings from optional bundled native libraries. ONNX Runtime, under the optional audio models (Verse's analysis, the `localgpt` command's tools and the dictation it does for the app), is the significant remaining native runtime; replacing it is separate work and must not remove the default model-free path.
 
 A renderer written from scratch is **not** a prerequisite for this architecture. It becomes worth considering for WebAssembly payload size, measured render-graph limitations or compile-time constraints. Its acceptance test is format conformance: the same scenes and cameras must render consistently, and Gen's ECS-facing tools need a deliberate migration path.
 

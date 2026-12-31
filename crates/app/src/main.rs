@@ -37,6 +37,7 @@ mod shell;
 mod song;
 mod starter;
 mod timeline;
+mod voice;
 mod webui;
 
 use std::collections::VecDeque;
