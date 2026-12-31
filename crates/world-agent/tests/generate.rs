@@ -76,7 +76,7 @@ fn a_run_is_one_entry_that_holds_what_made_it_and_what_it_made() {
     let text = std::fs::read_to_string(dir.join("ops.jsonl")).unwrap();
     let entry: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
     let record = &entry["ops"][0];
-    assert_eq!(record["tool"], "seed-world");
+    assert_eq!(record["tool"], "localgpt-seed-world");
     assert_eq!(record["args"]["seed"], 7);
     assert_eq!(record["args"]["params"]["sunHeight"], 30);
     assert_eq!(
@@ -294,6 +294,94 @@ fn an_edited_house_the_plan_no_longer_has_is_kept_and_named() {
 }
 
 #[test]
+fn a_renamed_house_is_a_changed_one() {
+    let mut live = LiveWorld::open(&folder("renamed")).unwrap();
+    run(&mut live, 7, &village(5)).unwrap();
+    let id = live.runs()[0].made.clone();
+    edit(
+        &mut live,
+        "mill-village/house-5",
+        json!({"name": "Priya's house"}),
+    );
+    // A name alone, and the plan has no fifth house any more.
+    let done = run(&mut live, 7, &village(2)).unwrap();
+    let house = live.head().get_by_name("Priya's house").expect("it stands");
+    assert!(id.contains(&Some(house.id.0)));
+    assert!(live.runs()[0].kept.contains(&house.id.0));
+    assert!(at(&live, "mill-village/house-5/lamp").is_some());
+    let said = done.warnings.join("\n");
+    assert!(said.contains("Priya's house is no longer made"), "{said}");
+
+    // One that is still made keeps the name it was given, and moves.
+    edit(
+        &mut live,
+        "mill-village/house-1",
+        json!({"name": "The inn"}),
+    );
+    let mut moved = village(2);
+    moved.program = moved.program.replace("-30+", "-40+");
+    run(&mut live, 7, &moved).unwrap();
+    assert_eq!(at(&live, "The inn").unwrap()[0], -40.0);
+    assert!(at(&live, "mill-village/house-1").is_none());
+
+    // A fifth house again is a new one: hers is hers. And a plan whose
+    // name a person has used for something else takes the next.
+    edit(
+        &mut live,
+        "mill-village/house-2",
+        json!({"name": "mill-village/house-4"}),
+    );
+    run(&mut live, 7, &village(5)).unwrap();
+    assert!(at(&live, "Priya's house").is_some());
+    assert!(at(&live, "mill-village/house-5").is_some());
+    assert!(at(&live, "mill-village/house-4-2").is_some());
+    assert!(live.verify().is_empty());
+    // The name it had to take is not a hand's change.
+    run(&mut live, 7, &village(2)).unwrap();
+    assert!(at(&live, "mill-village/house-4-2").is_none());
+    assert!(at(&live, "mill-village/house-4").is_some());
+}
+
+/// The lamp is taken off the wall and the house pulled down. The plan still
+/// has the lamp, on that house.
+#[test]
+fn what_stands_stays_on_the_list_when_what_it_belongs_under_is_gone() {
+    let mut live = LiveWorld::open(&folder("off-the-wall")).unwrap();
+    run(&mut live, 7, &village(3)).unwrap();
+    edit(
+        &mut live,
+        "mill-village/house-2/lamp",
+        json!({"parent": null, "transform": {"position": [3.0, 1.0, 3.0]}}),
+    );
+    live.submit(
+        &json!([{"DeleteEntity": {"id": "mill-village/house-2"}}]),
+        "yi",
+        None,
+    )
+    .unwrap();
+    let lamp = "mill-village/house-2/lamp";
+    let id = live.head().get_by_name(lamp).unwrap().id.0;
+
+    let mut moved = village(3);
+    moved.program = moved.program.replace("-30+", "-40+");
+    run(&mut live, 7, &moved).unwrap();
+    assert_eq!(at(&live, lamp), Some([3.0, 1.0, 3.0]), "where it was put");
+    assert!(live.runs()[0].made.contains(&Some(id)), "and still known");
+    // So the plan that has no such house keeps it, and says so.
+    let done = run(&mut live, 7, &village(1)).unwrap();
+    assert_eq!(at(&live, lamp), Some([3.0, 1.0, 3.0]));
+    assert_eq!(live.runs()[0].kept, [id]);
+    assert!(
+        done.warnings
+            .join("\n")
+            .contains("house-2/lamp is no longer made"),
+        "{:?}",
+        done.warnings
+    );
+    assert!(live.verify().is_empty());
+}
+
+#[test]
 fn a_run_that_only_lets_go_of_what_a_hand_changed_is_recorded() {
     let mut live = LiveWorld::open(&folder("let-go")).unwrap();
     run(&mut live, 7, &village(3)).unwrap();
@@ -344,7 +432,7 @@ fn a_fresh_world_takes_the_old_ones_place_and_says_what_went_with_it() {
         "mill-village/house-1",
         json!({"transform": {"scale": [2.0, 1.0, 1.0]}}),
     );
-    let batch = json!({"run": {"generator": "seed-world", "seed": 42, "params": {},
+    let batch = json!({"run": {"generator": "localgpt-seed-world", "seed": 42, "params": {},
         "program": null, "fresh": true}});
     let done = live.submit(&batch, "agent", None).unwrap();
     assert!(at(&live, "mill-village/house-1").is_none());
@@ -380,12 +468,12 @@ fn a_run_that_cannot_be_read_or_reproduced_changes_nothing() {
         refused.errors.join("; ")
     };
     let e = send(json!({"generator": "riverside", "seed": 1}));
-    assert!(e.contains("this app has: seed-world"), "{e}");
-    let e = send(json!({"generator": "seed-world", "seed": 1, "program": "box(1,2"}));
+    assert!(e.contains("this app has: localgpt-seed-world"), "{e}");
+    let e = send(json!({"generator": "localgpt-seed-world", "seed": 1, "program": "box(1,2"}));
     assert!(e.contains("doesn't read"), "{e}");
-    let e = send(json!({"generator": "seed-world", "seeds": 1}));
+    let e = send(json!({"generator": "localgpt-seed-world", "seeds": 1}));
     assert!(e.contains("no \"seeds\""), "{e}");
-    let e = send(json!({"generator": "seed-world", "seed": 1u64 << 40}));
+    let e = send(json!({"generator": "localgpt-seed-world", "seed": 1u64 << 40}));
     assert!(e.contains("at most"), "{e}");
 
     // A record whose digest is not what this app makes: a hand's edits
@@ -406,12 +494,38 @@ fn a_run_that_cannot_be_read_or_reproduced_changes_nothing() {
     assert_eq!(live.entries().len(), 1);
 }
 
+/// The seed world was `seed-world` in the first records written.
+#[test]
+fn a_record_under_the_seed_worlds_first_name_is_still_its_record() {
+    let dir = folder("first-name");
+    let mut live = LiveWorld::open(&dir).unwrap();
+    run(&mut live, 7, &village(3)).unwrap();
+    drop(live);
+    let log = dir.join("ops.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let now = "\"tool\":\"localgpt-seed-world\"";
+    assert!(text.contains(now), "{text}");
+    std::fs::write(&log, text.replace(now, "\"tool\":\"seed-world\"")).unwrap();
+
+    let mut live = LiveWorld::open(&dir).unwrap();
+    assert_eq!(live.runs()[0].generator, "localgpt-seed-world");
+    assert!(seed_code(&live.runs()[0]).is_some());
+    edit(
+        &mut live,
+        "mill-village/house-3",
+        json!({"transform": {"scale": [2.0, 2.0, 2.0]}}),
+    );
+    run(&mut live, 7, &village(2)).unwrap();
+    assert_eq!(live.runs().len(), 1);
+    assert!(at(&live, "mill-village/house-3").is_some());
+}
+
 #[test]
 fn the_newest_runs_make_a_world_within_the_formats_limits() {
     for number in [2, 5, 11, 100] {
         let mut live = LiveWorld::open(&folder(&format!("limits-{number}"))).unwrap();
         live.submit(
-            &json!({"run": {"generator": "seed-world", "seed": number}}),
+            &json!({"run": {"generator": "localgpt-seed-world", "seed": number}}),
             "agent",
             None,
         )

@@ -12,8 +12,9 @@
 //! differently from what they make is what a hand did ([`plan`]). Each thing
 //! is matched by its name, which is its place in the generator's plan
 //! (`house-7`), so an edit to the seventh house stays on the seventh house.
-//! An edited thing the new run no longer makes is kept, never dropped, and
-//! listed ([`Run::kept`]).
+//! An edited thing the new run no longer makes, a renamed one too, is kept,
+//! never dropped, and listed ([`Run::kept`]). `tests.rs` beside this tries
+//! mixes of the two by the hundred.
 //!
 //! The record's shape is a draft: the format has no place for it yet, and
 //! its `tool` op is the one its log already has. When the format gives a
@@ -31,6 +32,8 @@ use openworldformat::sha256_hex;
 use serde_json::{Map, Value, json};
 
 mod seed;
+#[cfg(test)]
+mod tests;
 
 pub use seed::{
     SEED_WORLD, SeedAsk, SeedWork, new_number, seed_ask, seed_code, seed_package, seed_recipe,
@@ -69,7 +72,8 @@ impl Made {
 
 /// Something that makes part of a world, or all of it, from a seed.
 pub trait Generator: Sync {
-    /// Its name in a record. Never changed: records name it.
+    /// Its name in a record, its producer's first. Never changed: records
+    /// name it.
     fn name(&self) -> &'static str;
     /// The version it runs. A version never changes what it makes; a change
     /// is a new one, and the old goes on running.
@@ -80,14 +84,28 @@ pub trait Generator: Sync {
 }
 
 /// The generators this build has.
-pub fn generators() -> [&'static dyn Generator; 1] {
-    [&SEED_WORLD]
+pub fn generators() -> Vec<&'static dyn Generator> {
+    vec![
+        &SEED_WORLD,
+        #[cfg(test)]
+        &tests::BLOCKS,
+    ]
+}
+
+/// A generator's name today. The seed world's records had a shorter one
+/// before its producer's name went in front, and are read as if they had
+/// not.
+fn name_now(name: &str) -> &str {
+    match name {
+        "seed-world" => SEED_WORLD.name(),
+        name => name,
+    }
 }
 
 fn generator(name: &str) -> Result<&'static dyn Generator, String> {
     generators()
         .into_iter()
-        .find(|g| g.name() == name)
+        .find(|g| g.name() == name_now(name))
         .ok_or_else(|| {
             let known: Vec<&str> = generators().iter().map(|g| g.name()).collect();
             format!(
@@ -156,7 +174,7 @@ impl Run {
         let ids =
             |v: &Value| -> Option<Vec<u64>> { v.as_array()?.iter().map(Value::as_u64).collect() };
         Some(Self {
-            generator: generator.to_string(),
+            generator: name_now(generator).to_string(),
             version: u32::try_from(args.get("version")?.as_u64()?).ok()?,
             inputs: Inputs {
                 seed: args.get("seed")?.as_u64()?,
@@ -400,7 +418,8 @@ type Placed = (u64, String, Vec<Option<u64>>, Vec<u64>);
 /// The fields of an entity a hand's change is told apart in member by
 /// member: a repainted house still moves with the plan.
 const BY_MEMBER: [&str; 4] = ["transform", "material", "light", "audio"];
-/// What a patch cannot carry, or a hand cannot change.
+/// What a patch cannot carry, or a hand cannot change; and the name, which
+/// the run never sets again and [`Thing::by_hand`] looks at by itself.
 const NOT_COMPARED: [&str; 4] = ["id", "name", "chunk", "creation_id"];
 
 /// A typed value as JSON, its floats the way they were written: through
@@ -530,6 +549,7 @@ impl Work<'_> {
             base
         };
         let prefix = format!("{name}/");
+        let mut names = Names::new(self.doc, new, &prefix);
         let root = self.id();
         self.spawn(Map::from_iter([
             ("id".into(), json!(root)),
@@ -540,7 +560,7 @@ impl Work<'_> {
         for (e, id) in new.world.entities.iter().zip(&ids) {
             let mut thing = placed(e, &ids, root);
             thing.insert("id".into(), json!(id));
-            thing.insert("name".into(), json!(format!("{prefix}{}", e.name)));
+            thing.insert("name".into(), json!(names.free(e.name.as_str())));
             self.spawn(thing);
         }
         self.scene(new, None);
@@ -550,27 +570,16 @@ impl Work<'_> {
     /// Take a run's things out with everything under them, and say what of
     /// a person's goes too.
     fn take_out(&mut self, g: &dyn Generator, old: &Run) -> HashSet<u64> {
-        let children = children(self.doc);
-        let mut gone = HashSet::new();
-        let mut under = vec![old.root];
-        while let Some(id) = under.pop() {
-            gone.insert(id);
-            under.extend(children.get(&id).into_iter().flatten());
-        }
+        let gone: HashSet<u64> = under(old.root, &children(self.doc), |_| true)
+            .into_iter()
+            .collect();
         let ours: HashSet<u64> = old.made.iter().flatten().copied().collect();
         let mut hands = gone
             .iter()
             .filter(|id| **id != old.root && !ours.contains(id))
             .count();
         if let Ok((_, things)) = self.stands_as_made(g, old) {
-            hands += things
-                .iter()
-                .filter(|t| {
-                    t.stands
-                        .as_ref()
-                        .is_some_and(|s| !changed(&t.placed, s).is_empty())
-                })
-                .count();
+            hands += things.iter().filter(|t| t.by_hand()).count();
         }
         if hands > 0 {
             self.notes.push(format!(
@@ -605,13 +614,19 @@ impl Work<'_> {
             .entities
             .iter()
             .zip(&old.made)
-            .map(|(e, id)| Thing {
-                name: e.name.as_str().to_string(),
-                placed: placed(e, &old.made, old.root),
-                id: *id,
-                stands: id
-                    .and_then(|id| self.doc.get(id))
-                    .and_then(|e| as_json(e).as_object().cloned()),
+            .map(|(e, id)| {
+                let stands = id.and_then(|id| self.doc.get(id));
+                let full = format!("{}{}", old.prefix, e.name);
+                Thing {
+                    name: e.name.as_str().to_string(),
+                    placed: placed(e, &old.made, old.root),
+                    id: id.filter(|_| stands.is_some()),
+                    renamed: stands
+                        .map(|s| s.name.as_str())
+                        .filter(|name| !same_name(name, &full))
+                        .map(str::to_string),
+                    stands: stands.and_then(|e| as_json(e).as_object().cloned()),
+                }
             })
             .collect();
         Ok((was, things))
@@ -639,12 +654,14 @@ impl Work<'_> {
             .filter(|id| self.doc.contains(*id))
             .collect();
         let mut back = Vec::new();
+        // Things whose new place is under one that a hand removed: they
+        // keep the place they have.
+        let mut settled: HashSet<u64> = HashSet::new();
         for e in &new.world.entities {
-            let gone_with_parent = e.parent.is_some_and(|p| made[p.0 as usize - 1].is_none());
-            let id = if gone_with_parent {
-                None
-            } else if let Some(t) = was.get(e.name.as_str()) {
-                t.stands.as_ref().and(t.id)
+            let no_place = e.parent.is_some_and(|p| made[p.0 as usize - 1].is_none());
+            let id = if let Some(t) = was.get(e.name.as_str()) {
+                settled.extend(t.id.filter(|_| no_place));
+                t.id
             } else {
                 let full = format!("{}{}", old.prefix, e.name);
                 let again = self
@@ -652,18 +669,17 @@ impl Work<'_> {
                     .get_by_name(&full)
                     .map(|e| e.id.0)
                     .filter(|id| kept.contains(id));
-                Some(again.map_or_else(
-                    || {
-                        let id = self.id();
-                        fresh.insert(id);
-                        id
-                    },
-                    |id| {
-                        kept.retain(|k| *k != id);
-                        back.push(e.name.to_string());
-                        id
-                    },
-                ))
+                if let Some(id) = again {
+                    kept.retain(|k| *k != id);
+                    back.push(e.name.to_string());
+                    Some(id)
+                } else if no_place {
+                    None
+                } else {
+                    let id = self.id();
+                    fresh.insert(id);
+                    Some(id)
+                }
             };
             made.push(id);
         }
@@ -674,32 +690,84 @@ impl Work<'_> {
             ));
         }
 
+        // What the new run no longer makes goes, unless a hand was on it or
+        // on anything under it, or something has nowhere else to be: then
+        // it stays, with all it had under it but what the run moves away.
+        let children = children(self.doc);
+        let ours: HashMap<u64, &Thing> = things.iter().filter_map(|t| Some((t.id?, t))).collect();
+        let gone = |id: &u64| {
+            ours.get(id)
+                .is_some_and(|t| !new_names.contains(t.name.as_str()))
+        };
+        let held = |id: &u64| settled.contains(id) || ours.get(id).is_none_or(|t| t.by_hand());
+        let mut orphans = Vec::new();
+        let mut going: Vec<u64> = Vec::new();
+        for t in &things {
+            let Some(id) = t.id.filter(gone) else {
+                continue;
+            };
+            let parent = self.doc.get(id).and_then(|e| e.parent);
+            if parent.is_some_and(|p| gone(&p.0)) {
+                continue;
+            }
+            if under(id, &children, |_| true).iter().any(held) {
+                orphans.push(t.called(&old.prefix).to_string());
+                kept.extend(under(id, &children, gone));
+            } else {
+                going.push(id);
+            }
+        }
+
         // New things first, parents before children, so what moves under
-        // one finds it there.
+        // one finds it there; and who is under whom, as the batch goes on.
+        let mut above: HashMap<u64, u64> = self
+            .doc
+            .entities()
+            .filter_map(|e| Some((e.id.0, e.parent?.0)))
+            .collect();
+        let mut names = Names::new(self.doc, new, &old.prefix);
         for (e, id) in new.world.entities.iter().zip(&made) {
             let Some(id) = id.filter(|id| fresh.contains(id)) else {
                 continue;
             };
             let mut thing = placed(e, &made, old.root);
+            above.insert(id, parent_in(&thing).unwrap_or(old.root));
             thing.insert("id".into(), json!(id));
-            thing.insert("name".into(), json!(format!("{}{}", old.prefix, e.name)));
+            thing.insert("name".into(), json!(names.free(e.name.as_str())));
             self.spawn(thing);
         }
-        let mut won = Vec::new();
+        let (mut won, mut stayed) = (Vec::new(), Vec::new());
         for (e, id) in new.world.entities.iter().zip(&made) {
-            let (Some(id), Some(t)) = (id, was.get(e.name.as_str())) else {
+            let (Some(id), Some(t)) = (*id, was.get(e.name.as_str())) else {
                 continue;
             };
             let Some(stands) = &t.stands else { continue };
-            let will = placed(e, &made, old.root);
+            let mut will = placed(e, &made, old.root);
+            let by_hand = changed(&t.placed, stands);
+            // Where it goes is the run's to say, unless a hand said, or
+            // there is no such place: it was removed, or is under this.
+            let moved = by_hand.iter().any(|(field, _)| field == "parent");
+            let into = parent_in(&will).filter(|_| !moved);
+            if settled.contains(&id) || into.is_some_and(|p| line(p, &above).any(|a| a == id)) {
+                for field in ["parent", "transform"] {
+                    put(&mut will, &(field.into(), None), stands.get(field));
+                }
+                if by_hand.is_empty() {
+                    stayed.push(t.called(&old.prefix).to_string());
+                }
+            }
             let mut target = will.clone();
-            for u in changed(&t.placed, stands) {
+            for u in by_hand {
                 let hand = unit(stands, &u);
                 if unit(&t.placed, &u) != unit(&will, &u) && unit(&will, &u) != hand {
-                    won.push(format!("{} {}", e.name, say(&u)));
+                    won.push(format!("{} {}", t.called(&old.prefix), say(&u)));
                 }
                 put(&mut target, &u, hand);
             }
+            match parent_in(&target) {
+                Some(p) => above.insert(id, p),
+                None => above.remove(&id),
+            };
             if let Some(patch) = patch(stands, &target) {
                 self.ops
                     .push(json!({"ModifyEntity": {"id": id, "patch": patch}}));
@@ -713,70 +781,17 @@ impl Work<'_> {
                 won.join(", ")
             ));
         }
+        if !stayed.is_empty() {
+            self.notes.push(format!(
+                "{} left in place: your hand removed what the new run puts {} under",
+                list(&stayed, "is", "are"),
+                if stayed.len() == 1 { "it" } else { "them" }
+            ));
+        }
 
-        // What is no longer made: gone, unless a hand was on it.
-        let ours: HashSet<u64> = old
-            .made
-            .iter()
-            .flatten()
-            .chain(&old.kept)
-            .copied()
-            .collect();
-        let children = children(self.doc);
-        let gone: HashMap<u64, &Thing> = things
-            .iter()
-            .filter(|t| t.stands.is_some() && !new_names.contains(t.name.as_str()))
-            .filter_map(|t| Some((t.id?, t)))
-            .collect();
-        // A thing under one that a hand removed the new run may still make;
-        // it cannot stand in `gone`'s way, being gone itself.
-        let touched = |id: u64| -> bool {
-            fn held(
-                id: u64,
-                gone: &HashMap<u64, &Thing>,
-                ours: &HashSet<u64>,
-                children: &HashMap<u64, Vec<u64>>,
-            ) -> bool {
-                match gone.get(&id) {
-                    Some(t) => {
-                        let stands = t.stands.as_ref().expect("only what stands is here");
-                        if !changed(&t.placed, stands).is_empty() {
-                            return true;
-                        }
-                    }
-                    // Someone hung their own thing under it.
-                    None if !ours.contains(&id) => return true,
-                    None => return false,
-                }
-                children
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .any(|c| held(*c, gone, ours, children))
-            }
-            held(id, &gone, &ours, &children)
-        };
-        let mut orphans = Vec::new();
-        for t in &things {
-            let Some(id) = t.id.filter(|id| gone.contains_key(id)) else {
-                continue;
-            };
-            let parent = self.doc.get(id).and_then(|e| e.parent).map(|p| p.0);
-            if parent.is_some_and(|p| gone.contains_key(&p)) {
-                continue;
-            }
-            if touched(id) {
-                orphans.push(t.name.clone());
-                let mut under = vec![id];
-                while let Some(id) = under.pop() {
-                    if ours.contains(&id) && !kept.contains(&id) {
-                        kept.push(id);
-                    }
-                    under.extend(children.get(&id).into_iter().flatten());
-                }
-            } else {
-                self.ops.push(json!({"DeleteEntity": {"id": id}}));
-            }
+        // Out goes what is no longer made, once what moves has moved.
+        for id in going {
+            self.ops.push(json!({"DeleteEntity": {"id": id}}));
         }
         if !orphans.is_empty() {
             self.notes.push(format!(
@@ -863,10 +878,74 @@ impl Work<'_> {
 
 /// One thing a run made: as it was placed, and as it stands.
 struct Thing {
+    /// The name it was made with, its place in the plan.
     name: String,
     placed: Map<String, Value>,
+    /// `None` for one a hand removed.
     id: Option<u64>,
     stands: Option<Map<String, Value>>,
+    /// The name a hand gave it.
+    renamed: Option<String>,
+}
+
+impl Thing {
+    /// It stands, and otherwise than it was placed.
+    fn by_hand(&self) -> bool {
+        let differs = |s| self.renamed.is_some() || !changed(&self.placed, s).is_empty();
+        self.stands.as_ref().is_some_and(differs)
+    }
+
+    /// Its name for a person: the one it goes by, without the run's prefix.
+    fn called(&self, prefix: &str) -> &str {
+        match &self.renamed {
+            Some(name) => name.strip_prefix(prefix).unwrap_or(name),
+            None => &self.name,
+        }
+    }
+}
+
+/// `<name>-<n>`, from 2 up: what a name becomes where another thing has it.
+/// It is the format's own rule for a branch that is folded in.
+fn same_name(name: &str, made: &str) -> bool {
+    let after = name.strip_prefix(made);
+    after == Some("")
+        || after
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| {
+                !n.starts_with('0') && n != "1" && n.parse::<u32>().is_ok_and(|n| n > 1)
+            })
+}
+
+/// The names a run's new things take in a world where some may be taken.
+struct Names<'a> {
+    doc: &'a WorldDoc,
+    prefix: &'a str,
+    /// The plan's own, and those given out.
+    spoken_for: HashSet<String>,
+}
+
+impl<'a> Names<'a> {
+    fn new(doc: &'a WorldDoc, new: &Made, prefix: &'a str) -> Self {
+        let full = |e: &wt::WorldEntity| format!("{prefix}{}", e.name);
+        Self {
+            doc,
+            prefix,
+            spoken_for: new.world.entities.iter().map(full).collect(),
+        }
+    }
+
+    fn free(&mut self, name: &str) -> String {
+        let full = format!("{}{name}", self.prefix);
+        if self.doc.get_by_name(&full).is_none() {
+            return full;
+        }
+        let next = (2..)
+            .map(|n| format!("{full}-{n}"))
+            .find(|n| self.doc.get_by_name(n).is_none() && !self.spoken_for.contains(n))
+            .expect("there is always another number");
+        self.spoken_for.insert(next.clone());
+        next
+    }
 }
 
 /// A made entity as it is placed: its parent and what it points at by the
@@ -914,6 +993,28 @@ fn patch(stands: &Map<String, Value>, target: &Map<String, Value>) -> Option<Map
         out.insert(field, value);
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// The parent a placed thing has, as JSON has it.
+fn parent_in(thing: &Map<String, Value>) -> Option<u64> {
+    thing.get("parent").and_then(Value::as_u64)
+}
+
+/// A thing and what it stands under, up to the top.
+fn line(id: u64, above: &HashMap<u64, u64>) -> impl Iterator<Item = u64> + '_ {
+    std::iter::successors(Some(id), |id| above.get(id).copied())
+}
+
+/// A thing and everything under it, going no further than what is `in_it`.
+fn under(id: u64, children: &HashMap<u64, Vec<u64>>, in_it: impl Fn(&u64) -> bool) -> Vec<u64> {
+    let mut all = vec![id];
+    let mut next = 0;
+    while let Some(id) = all.get(next) {
+        next += 1;
+        let more = children.get(id).into_iter().flatten().copied();
+        all.extend(more.filter(&in_it));
+    }
+    all
 }
 
 fn children(doc: &WorldDoc) -> HashMap<u64, Vec<u64>> {

@@ -32,7 +32,7 @@ fn number(inputs: &Inputs) -> Result<u32, String> {
 
 impl Generator for SeedWorld {
     fn name(&self) -> &'static str {
-        "seed-world"
+        "localgpt-seed-world"
     }
 
     fn version(&self) -> u32 {

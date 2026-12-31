@@ -38,8 +38,8 @@ A seed world is one entry in the history, however many things it makes. The entr
 Turn a number, take another one, or have the agent change the program, and the place is made again as one more entry:
 
 - a thing keeps its identity by its name (`lantern-mill/house-3`), so what is made again is the same thing, changed
-- what you changed by hand stays as you left it, field by field: a house you moved keeps its new place and takes the program's new colour
-- what you deleted stays deleted
+- what you changed by hand stays as you left it, field by field: a house you moved keeps its new place and takes the program's new colour. A name you give counts as a change like any other
+- what you deleted stays deleted, and so does what the program would put under it. A lamp you took off a house before pulling the house down stays where you put it
 - what you changed and the program no longer makes stays too, with everything under it, and is named in the receipt and in the Seed panel. Nothing you touched disappears without a word
 - `--fresh` starts over: the new place in the old one's stead, hand edits and all. The old one is an entry back
 
