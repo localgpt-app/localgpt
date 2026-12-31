@@ -17,6 +17,7 @@
 //! cargo run -p localgpt-app -- --doc notes.md         # a document as a world
 //! cargo run -p localgpt-app -- --song track.mp3      # a song as a world that performs it
 //! cargo run -p localgpt-app -- --world harbour.world # a package, live: agents edit it
+//! cargo run -p localgpt-app -- --seed 14             # a place to walk in, from a number
 //! cargo run -p localgpt-app -- gen mcp-server        # Gen's MCP server / CLI mode
 //! ```
 //!
@@ -32,6 +33,7 @@ mod document;
 mod open;
 mod peaks;
 mod scene;
+mod seed;
 mod share;
 mod shell;
 mod song;
@@ -53,6 +55,9 @@ struct Args {
     md: Option<PathBuf>,
     song: Option<PathBuf>,
     world: Option<String>,
+    /// A seed world: a number, a share code or a seed file; `Some(None)` is
+    /// a number of chance's.
+    seed: Option<Option<String>>,
     /// A session played back: a name, a package, an `ops.jsonl` or a
     /// `.world` file.
     replay: Option<String>,
@@ -84,6 +89,8 @@ Options:
       --doc <PATH>          Open a Markdown document as a world (alias: --md)
       --song <PATH>         Open a song as a world that performs it
       --world <PATH>        Open a .world package (folder, workspace name, or URL)
+      --seed [WHAT]         Make a place to walk in, and open it: from a number, a
+                            share code or a seed file (nothing: a new number)
       --replay <SESSION>    Play a session back as a time-lapse: its name, its
                             package, an ops.jsonl or a .world file
       --replay-speed <N>    The replay's pace, in batches a second [default: 4]
@@ -124,7 +131,7 @@ where
 
     let mut args = Args::default();
     let mut iter = rest.into_iter().peekable();
-    const KNOWN: &str = "--doc, --song, --world, --replay, --join";
+    const KNOWN: &str = "--doc, --song, --world, --seed, --replay, --join";
     while let Some(arg) = iter.next() {
         let Some(flag) = arg.to_str() else {
             return Err(format!("unknown argument {arg:?} ({KNOWN})"));
@@ -135,6 +142,10 @@ where
             "--doc" | "--md" => args.md = iter.next().map(PathBuf::from),
             "--song" => args.song = iter.next().map(PathBuf::from),
             "--world" => args.world = iter.next().and_then(|s| s.into_string().ok()),
+            "--seed" => {
+                let what = iter.next_if(|next| !next.to_string_lossy().starts_with("--"));
+                args.seed = Some(what.and_then(|s| s.into_string().ok()));
+            }
             "--replay" => args.replay = iter.next().and_then(|s| s.into_string().ok()),
             "--replay-speed" => {
                 let speed = iter.next().and_then(|s| s.into_string().ok());
@@ -165,6 +176,9 @@ where
     }
     if args.join.is_some() && opens {
         return Err("--join opens on its own, without --doc, --song or --world".into());
+    }
+    if args.seed.is_some() && (opens || args.replay.is_some() || args.join.is_some()) {
+        return Err("--seed makes a world of its own, without another to open".into());
     }
     if args.replay_speed.is_some() && args.replay.is_none() {
         return Err("--replay-speed is the pace of a --replay".into());
@@ -254,6 +268,23 @@ fn main() -> anyhow::Result<()> {
         unsafe { std::env::set_var("PATH", merged) };
     }
 
+    // A seed world is a package, made here and opened as any is.
+    let mut args = args;
+    if let Some(what) = args.seed.take() {
+        let workspace = localgpt_gen::config::gen_config().workspace;
+        let made = seed::named(what.as_deref())
+            .and_then(|(ask, message)| seed::package(&workspace, &ask, &message));
+        match made {
+            Ok((name, dir)) => {
+                eprintln!("localgpt-app: {name} -> {}", dir.display());
+                args.world = Some(dir.to_string_lossy().into_owned());
+            }
+            Err(why) => {
+                eprintln!("localgpt-app: {why}");
+                std::process::exit(2);
+            }
+        }
+    }
     let opened = open_launch(&args, handed_pin)?;
 
     // The shell: eframe takes this thread, and the app is built and run on
@@ -589,6 +620,7 @@ fn assemble(app: &mut App, opened: Opened) -> anyhow::Result<()> {
         bridge,
         workspace,
     });
+    app.add_plugins(seed::SeedPlugin { canvas });
     // World time — the song, the shots, the tour — on one clock, in every
     // mode; and the world's things, from the same document.
     app.add_plugins((

@@ -16,6 +16,7 @@ use localgpt_gen::gen3d::live::{BookmarkAnswer, HistoryRow};
 use super::{FromPage, Host, ToPage, remote::RemoteView, term::Tab};
 use crate::document::DocumentView;
 use crate::scene::SceneView;
+use crate::seed::SeedPanelView;
 use crate::share::ShareView;
 use crate::timeline::TimelineView;
 
@@ -78,6 +79,7 @@ pub enum ShellEvent {
     },
     Remote(Box<RemoteView>),
     Share(Box<ShareView>),
+    Seed(Box<SeedPanelView>),
 }
 
 impl ShellEvent {
@@ -162,6 +164,7 @@ impl ShellEvent {
             },
             ToPage::Remote { view } => Self::Remote(Box::new((*view).clone())),
             ToPage::Share { view } => Self::Share(Box::new((*view).clone())),
+            ToPage::Seed { view } => Self::Seed(Box::new((*view).clone())),
         }
     }
 }

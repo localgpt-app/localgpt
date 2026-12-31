@@ -247,6 +247,29 @@ fn an_edited_house_the_plan_no_longer_has_is_kept_and_named() {
 }
 
 #[test]
+fn a_run_that_only_lets_go_of_what_a_hand_changed_is_recorded() {
+    let mut live = LiveWorld::open(&folder("let-go")).unwrap();
+    run(&mut live, 7, &village(3)).unwrap();
+    edit(
+        &mut live,
+        "mill-village/house-3",
+        json!({"transform": {"scale": [2.0, 2.0, 2.0]}}),
+    );
+    // The house stays, being a hand's now, so nothing looks different; and
+    // still the plan is another one, and says so.
+    let done = run(&mut live, 7, &village(2)).unwrap();
+    assert!(done.warnings[0].contains("house-3"), "{:?}", done.warnings);
+    let now = live.runs().pop().unwrap();
+    assert!(!now.kept.is_empty());
+    assert!(live.verify().is_empty());
+    // The same again is nothing at all.
+    let again = run(&mut live, 7, &village(2)).err().unwrap();
+    assert!(again.errors[0].starts_with("nothing would change"));
+    live.undo("yi").unwrap();
+    assert!(live.runs()[0].kept.is_empty());
+}
+
+#[test]
 fn what_a_hand_removed_stays_removed() {
     let mut live = LiveWorld::open(&folder("removed")).unwrap();
     run(&mut live, 7, &village(4)).unwrap();

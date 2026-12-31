@@ -56,6 +56,7 @@ use super::avatar;
 use super::plugin::FlyCam;
 use super::registry::{GenEntity, NameRegistry};
 use crate::inspector::{InspectorSelection, PanelIntents};
+use localgpt_world_agent::generate::SeedAsk;
 use localgpt_world_types as wt;
 
 /// How long a run of key presses waits for the next one before it commits.
@@ -171,6 +172,9 @@ pub enum PersonIntent {
     Patch { edits: Vec<Patched>, what: String },
     /// A scene-wide edit from a panel: a `ModifyWorld` patch.
     World { patch: Value, what: String },
+    /// A seed world made, or the standing one made again with something
+    /// changed, and what to call the change.
+    Seed { ask: SeedAsk, what: String },
     /// Undo on the path to the entry on screen: the person's own newest
     /// change, or anyone's.
     Undo { own: bool },

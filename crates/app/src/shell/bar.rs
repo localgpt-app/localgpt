@@ -1,6 +1,6 @@
 //! The bar across the top: what is open, Open… for another document, song
 //! or world, the opener's or the history's status, the panels' menu, Gen's
-//! MCP relay, Share (`share.rs`), and the phone remote. The panels' menu
+//! MCP relay, Share (`share.rs`), Seed (`seed.rs`), and the phone remote. The panels' menu
 //! shows and hides each panel and puts them back where they began. The
 //! phone's button names the attached devices; its panel turns the listener
 //! on and off, shows the pairing code and lists the devices, each of which
@@ -26,9 +26,16 @@ pub struct Bar {
     audio: super::audio::Audio,
     /// Share, join and the sessions kept; what is typed there.
     share: super::share::Share,
+    /// A seed world: its number, its code, an idea.
+    seed: super::seed::Seed,
 }
 
 impl Bar {
+    /// A line the Seed panel has for the terminal in front.
+    pub fn take_typed(&mut self) -> Option<String> {
+        self.seed.take_typed()
+    }
+
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -69,6 +76,9 @@ impl Bar {
                 self.share.ui(ui, state, end);
                 super::share::mcp(ui, state, end);
                 self.audio.ui(ui);
+                if !driven {
+                    self.seed.ui(ui, state, end);
+                }
                 let keys = ui
                     .add(egui::Button::new("Keys").frame_when_inactive(false))
                     .on_hover_text("Every key, by where it works (?)");

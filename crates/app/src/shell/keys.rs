@@ -86,6 +86,8 @@ pub enum When {
     Shots,
     /// The world keeps time: the timeline's keys need a clock.
     Clock,
+    /// A seed world stands on the canvas.
+    Seed,
 }
 
 impl When {
@@ -96,7 +98,7 @@ impl When {
             When::Proposal => 4,
             When::Several => 3,
             When::Selection => 2,
-            When::Shots => 1,
+            When::Shots | When::Seed => 1,
             When::Always | When::Clock => 0,
         }
     }
@@ -182,6 +184,14 @@ pub const KEYS: &[Row] = &[
         "Clear the selection",
         Selection,
         Some("deselect"),
+    ),
+    // gen3d/seed/walk.rs: walk, toggle.
+    row(
+        Canvas,
+        &["Tab"],
+        "In a seed world: walk on the ground, or fly. On foot, W A S D walks, Shift runs and Space jumps",
+        Seed,
+        Some("walk or fly"),
     ),
     // gen3d/live.rs: review_keys.
     row(
@@ -427,6 +437,8 @@ pub struct Now {
     pub proposal: bool,
     pub clock: bool,
     pub shots: bool,
+    /// A seed world stands on the canvas.
+    pub seed: bool,
 }
 
 impl Now {
@@ -445,6 +457,7 @@ impl Now {
                     |track| matches!(track, TrackView::Shots { shots, .. } if !shots.is_empty()),
                 )
             }),
+            seed: (state.seed.as_deref()).is_some_and(|s| s.world.here.is_some()),
         }
     }
 
@@ -464,6 +477,7 @@ impl Now {
             Proposal => self.proposal,
             Shots => self.shots,
             Clock => self.clock,
+            Seed => self.seed,
         }
     }
 
@@ -667,6 +681,7 @@ mod tests {
             proposal: false,
             clock: false,
             shots: false,
+            seed: false,
         }
     }
 
@@ -766,6 +781,12 @@ mod tests {
                 "look"
             ]
         );
+        // A seed world to walk in: its key too.
+        let seed = Now {
+            seed: true,
+            ..shots
+        };
+        assert!(shown(&seed).contains(&"walk or fly"));
         // A proposal waiting goes first.
         let proposal = Now {
             proposal: true,

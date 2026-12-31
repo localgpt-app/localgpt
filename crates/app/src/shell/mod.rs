@@ -19,6 +19,7 @@ mod drive;
 mod history;
 mod keys;
 mod scene;
+mod seed;
 mod share;
 mod state;
 mod terminal;
@@ -397,6 +398,11 @@ impl eframe::App for Shell {
                 &mut self.news,
             )
         });
+        // An idea from the Seed panel, for whoever runs in the terminal.
+        if let Some(text) = self.bar.take_typed() {
+            self.layout.show_terminals();
+            self.terminals.type_in(&text);
+        }
         let now = keys::Now::new(holder, &self.state);
         egui::Panel::bottom("hints").show(ui, |ui| keys::strip(ui, &now));
         // The rest are tiles: the left column (the document, a live

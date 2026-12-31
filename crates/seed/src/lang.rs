@@ -1020,7 +1020,9 @@ fn knobs_in(tree: &Tree) -> Vec<Knob<'_>> {
         }
         let minus = is(i + 3, "-");
         let at = i + 3 + usize::from(minus);
-        if t.get(at).is_some_and(|t| t.kind == Tok::Num) && ends(at + 1) {
+        // A quoted colour is a number to the program, but not one to turn.
+        let number = |t: &Token| t.kind == Tok::Num && !t.text.starts_with('"');
+        if t.get(at).is_some_and(number) && ends(at + 1) {
             let value = t[at].number;
             out.push(Knob {
                 name: &t[i + 1].text,
@@ -1210,7 +1212,7 @@ mod tests {
 
     #[test]
     fn a_number_named_at_the_top_can_be_set() {
-        let p = "let houses=8,far=-2.5;let y=ground(0,0);const wide=3\nfunction f(a){let b=4;return a+b}\nfor(let i=0;i<houses;i++)f(i)";
+        let p = "let houses=8,far=-2.5,A='#ff8800';let y=ground(0,0);const wide=3\nfunction f(a){let b=4;return a+b}\nfor(let i=0;i<houses;i++)f(i)";
         assert_eq!(
             knobs(p),
             [
@@ -1220,10 +1222,11 @@ mod tests {
             ]
         );
         let set = |name, v| set_knob(p, name, v).unwrap();
-        assert!(set("houses", 12.0).starts_with("let houses=12,far=-2.5;"));
-        assert!(set("far", 4.0).starts_with("let houses=8,far=4;"));
+        assert!(set("houses", 12.0).starts_with("let houses=12,far=-2.5,"));
+        assert!(set("far", 4.0).starts_with("let houses=8,far=4,"));
         assert!(set("wide", -0.25).contains("let wide=-0.25;function"));
         assert_eq!(set_knob(p, "b", 1.0), None);
+        assert_eq!(set_knob(p, "A", 1.0), None);
         // Setting it to what it is changes nothing but the spacing.
         assert_eq!(set("houses", 8.0), squeeze(p).unwrap());
     }

@@ -33,7 +33,7 @@ use bevy::picking::pointer::{Location, PointerAction, PointerButton, PointerId, 
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
-use localgpt_world_agent::generate::{Generator as _, Run, SEED_WORLD};
+use localgpt_world_agent::generate::{self, Generator as _, Run, SEED_WORLD};
 /// What the window and `POST /bookmark` ask of the authority.
 pub use localgpt_world_agent::headless::BookmarkChange;
 use localgpt_world_agent::lint;
@@ -201,6 +201,24 @@ impl Live {
         runs.into_iter()
             .rev()
             .find(|run| run.generator == SEED_WORLD.name())
+    }
+
+    /// Every seed world the history holds, oldest first: its entry, and its
+    /// run. One undone since is there too: its entry shows it.
+    pub(super) fn seed_runs(&self) -> Vec<(&localgpt_world_sync::OpLogEntry, Run)> {
+        let entries = self.world.entries().iter();
+        entries
+            .filter_map(|entry| Some((entry, Run::of(entry)?)))
+            .filter(|(_, run)| run.generator == SEED_WORLD.name())
+            .collect()
+    }
+
+    /// What an entity is called in the document on screen.
+    pub(super) fn name_of(&self, id: u64) -> Option<String> {
+        self.view
+            .doc()
+            .get(id)
+            .map(|entity| entity.name.as_str().to_string())
     }
 
     /// The light and the haze of the document on screen.
@@ -1582,6 +1600,19 @@ fn person_edit(
             }
             Err(why) => return refuse(live, applier, why),
         },
+        PersonIntent::Seed { ask, what } => {
+            match generate::seed_ask(live.seed_run().as_ref(), &ask) {
+                Ok(work) => {
+                    let batch = json!({"run": work.run, "message": what});
+                    let done = live
+                        .world
+                        .submit_at(at.as_deref(), &batch, &author, None)
+                        .map_err(|r| r.errors.join("; "));
+                    (done, what)
+                }
+                Err(why) => return refuse(live, applier, why),
+            }
+        }
         PersonIntent::Undo { own } => (
             live.world
                 .undo_scoped(at.as_deref(), &author, scope_of(own))
@@ -3950,6 +3981,114 @@ mod tests {
         near_v(canvas.drawn(1), [5.0, 1.0, 0.0]);
         let committed = canvas.live().view.doc().get(1).unwrap().transform.position;
         assert_eq!(committed, [5.0, 0.0, 0.0]);
+    }
+
+    /// A seed world on the canvas, from its panel: made, a house moved by
+    /// hand, made again with fewer houses, and undone.
+    #[test]
+    fn a_seed_world_is_made_again_around_a_hands_changes() {
+        use super::super::audio::{AmbienceHolder, AudioEngine};
+        use super::super::seed::Seed;
+        use generate::SeedAsk;
+        const ROW: &str = "{\"name\":\"Row\",\"land\":\"flat\",\"air\":\"rain\"}\n---\n\
+            let houses=4;\n\
+            function house(x){let y=ground(x,0);color(\"#d8c9a8\");box(x,y,0,4,3,4)}\n\
+            for(let i=0;i<houses;i++)house(i*10-15);\n\
+            start(0,30)";
+        let mut canvas = Canvas::open(json!([]), false, 0.0);
+        canvas
+            .app
+            .init_resource::<Seed>()
+            .add_systems(Update, super::super::seed::follow_history.after(live_world));
+        let ask = |canvas: &mut Canvas, ask: SeedAsk, what: &str| {
+            let what = what.to_string();
+            let intent = PersonIntent::Seed { ask, what };
+            canvas.app.world_mut().write_message(intent);
+            canvas.frame();
+            // The place is built beside the scene, on a thread of its own.
+            for _ in 0..500 {
+                std::thread::sleep(Duration::from_millis(10));
+                canvas.frame();
+                let seed = canvas.app.world().resource::<Seed>();
+                if !seed.view().building {
+                    break;
+                }
+            }
+        };
+        let view = |canvas: &Canvas| canvas.app.world().resource::<Seed>().view().clone();
+        let at = |canvas: &Canvas, name: &str| {
+            let doc = canvas.app.world().resource::<Live>().view.doc();
+            let found = doc.entities().find(|e| e.name.as_str() == name);
+            found.map(|e| (e.id.0, e.transform.position))
+        };
+
+        let made = SeedAsk {
+            what: Some(ROW.into()),
+            number: Some(7),
+            ..Default::default()
+        };
+        ask(&mut canvas, made, "a row of houses");
+        let here = view(&canvas).here.expect("it stands");
+        assert_eq!((here.name.as_str(), here.number), ("Row", 7));
+        assert_eq!(here.settings, [("houses".to_string(), 4.0)]);
+        assert_eq!(canvas.live().world.entries().len(), 1, "one entry");
+        let (fourth, _) = at(&canvas, "row/house-4").unwrap();
+        let (second, _) = at(&canvas, "row/house-2").unwrap();
+        // Its sounds heard all around are held by their entities.
+        let world = canvas.app.world_mut();
+        let holders = world.query::<&AmbienceHolder>().iter(world).count();
+        assert!(holders >= 2, "{holders} of wind and rain");
+        assert!(world.contains_resource::<AudioEngine>());
+
+        // Two houses moved by a hand.
+        for (id, name) in [(second, "row/house-2"), (fourth, "row/house-4")] {
+            let edits = vec![patched(
+                id,
+                name,
+                json!({"transform": {"position": [3, 1, 9]}}),
+            )];
+            let what = format!("move {name}");
+            let moved = PersonIntent::Patch { edits, what };
+            canvas.app.world_mut().write_message(moved);
+            canvas.frame();
+        }
+        // Three houses: the third is as it was, the second where the hand
+        // put it, and the fourth, which no longer has a place in the plan,
+        // stands on and is named.
+        let three = SeedAsk {
+            set: vec![("houses".into(), "3".into())],
+            ..Default::default()
+        };
+        ask(&mut canvas, three, "houses = 3");
+        let here = view(&canvas).here.unwrap();
+        assert_eq!(here.settings, [("houses".to_string(), 3.0)]);
+        assert_eq!(here.kept, ["row/house-4"]);
+        assert_eq!(at(&canvas, "row/house-2"), Some((second, [3.0, 1.0, 9.0])));
+        assert_eq!(at(&canvas, "row/house-4"), Some((fourth, [3.0, 1.0, 9.0])));
+        assert!(at(&canvas, "row/house-3").is_some());
+        // Untouched, a house the plan drops goes.
+        let two = SeedAsk {
+            set: vec![("houses".into(), "2".into())],
+            ..Default::default()
+        };
+        ask(&mut canvas, two, "houses = 2");
+        assert_eq!(at(&canvas, "row/house-3"), None);
+        assert_eq!(at(&canvas, "row/house-2"), Some((second, [3.0, 1.0, 9.0])));
+
+        let rows = view(&canvas).made;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].message.as_deref(), Some("a row of houses"));
+        assert_eq!(
+            rows.iter().map(|r| r.here).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+
+        // One undo takes the whole of it back.
+        let undo = PersonIntent::Undo { own: true };
+        canvas.app.world_mut().write_message(undo);
+        canvas.frame();
+        canvas.frame();
+        assert!(at(&canvas, "row/house-3").is_some());
     }
 
     /// A preview message for one entity: its position where the hand has it.

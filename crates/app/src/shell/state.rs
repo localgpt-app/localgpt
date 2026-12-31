@@ -9,6 +9,7 @@ use localgpt_gen::gen3d::live::{BookmarkAnswer, HistoryRow};
 
 use crate::document::DocumentView;
 use crate::scene::SceneView;
+use crate::seed::SeedPanelView;
 use crate::share::ShareView;
 use crate::timeline::TimelineView;
 use crate::webui::link::ShellEvent;
@@ -50,6 +51,8 @@ pub struct State {
     pub remote_at: Option<Instant>,
     /// Sharing, joining, the sessions kept and Gen's MCP relay.
     pub share: Option<Box<ShareView>>,
+    /// The seed world that stands, and those made before it.
+    pub seed: Option<Box<SeedPanelView>>,
 }
 
 impl State {
@@ -183,6 +186,7 @@ impl State {
                 self.remote_at = Some(Instant::now());
             }
             ShellEvent::Share(view) => self.share = Some(view),
+            ShellEvent::Seed(view) => self.seed = Some(view),
         }
     }
 }

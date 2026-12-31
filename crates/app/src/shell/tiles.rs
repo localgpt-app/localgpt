@@ -683,6 +683,13 @@ impl Layout {
         response.on_hover_text("Show, hide or put back the panels");
     }
 
+    /// The terminals, where a hand can see them: shown, and unfolded.
+    pub fn show_terminals(&mut self) {
+        if let Some(i) = Pane::ALL.iter().position(|p| *p == Pane::Terminals) {
+            self.show(i, true);
+        }
+    }
+
     /// Draws the tiles; false when the world was not among what they drew
     /// (folded, hidden, or behind another tab).
     pub fn ui(&mut self, ui: &mut egui::Ui, panels: Panels<'_>) -> bool {

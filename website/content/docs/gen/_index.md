@@ -61,6 +61,7 @@ localgpt-gen --replay session          # replay a session or package history
 - [World skills](/docs/gen/world-skills/) and [export](/docs/gen/export/)
 - [Collaborative sessions](/docs/gen/multiplayer/)
 - [Headless mode](/docs/gen/headless/)
+- [Seed worlds](/docs/gen/seed-worlds/): a place to walk in from a number, a share code or an idea
 - [Previs](/docs/gen/previs/)
 
 For the native window with document and song modes, terminals, history and the timeline, use the [LocalGPT desktop app](/docs/app/).

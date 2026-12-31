@@ -66,7 +66,7 @@ pub(super) fn listen(
         feet.beat = None;
         return;
     };
-    let me = if walking.on {
+    let me = if walking.on() {
         place.walker.me.clone()
     } else {
         let ahead = eyes.forward().as_vec3();

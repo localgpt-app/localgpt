@@ -643,7 +643,7 @@ fn window_command(exe: &Path, args: &[OsString], pin: Option<&str>) -> std::proc
     command
 }
 
-fn open_window(args: &[OsString], pin: Option<&str>) -> Result<(), String> {
+pub(crate) fn open_window(args: &[OsString], pin: Option<&str>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Couldn't find this app: {e}"))?;
     let mut child = window_command(&exe, args, pin)
         .spawn()

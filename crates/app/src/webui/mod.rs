@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use crate::document::{Document, DocumentAsk, DocumentView};
 use crate::open::{OpenFile, Opener, Showing};
 use crate::scene::{Scene, SceneAsk, SceneEdit, SceneView};
+use crate::seed::{SeedAsk, SeedPanel, SeedPanelView};
 use crate::share::{Share, ShareAsk, ShareView};
 use crate::timeline::{ShotTime, Thumbs, Timeline, TimelineAsk, TimelineView, WorldClock};
 use remote::{Frames, Inbound, Mirror, Remote};
@@ -78,6 +79,7 @@ impl Plugin for WebUiPlugin {
                 pump_terms,
                 remote::show,
                 push_share,
+                push_seed,
                 remote::tick,
             )
                 .chain(),
@@ -137,6 +139,7 @@ struct Sent {
     thumbs_rev: u64,
     remote_rev: Option<u64>,
     share_rev: Option<u64>,
+    seed_rev: Option<u64>,
 }
 
 /// The clock as the page was last told it, and when: while it plays, the
@@ -350,6 +353,18 @@ pub enum FromPage {
     /// A saved session as one `.world` file, where the save dialog says.
     #[serde(rename = "share.export")]
     ShareExport { dir: PathBuf },
+    /// Another number for the seed world that stands, or a world from one.
+    #[serde(rename = "seed.number")]
+    SeedNumber,
+    /// The world a share code or a number makes.
+    #[serde(rename = "seed.open")]
+    SeedOpen { code: String },
+    /// One of a seed world's own numbers, turned.
+    #[serde(rename = "seed.set")]
+    SeedSet { name: String, value: f64 },
+    /// Walk in a seed world, or fly.
+    #[serde(rename = "seed.walk")]
+    SeedWalk { on: bool },
     /// Make, rename or remove a bookmark from the history panel's menu.
     /// The window's alone ([`window_only`]): a paired device's is dropped.
     #[serde(rename = "history.bookmark")]
@@ -386,7 +401,7 @@ impl From<BookmarkEdit> for BookmarkChange {
 
 /// What belongs to this computer, or to the person at its window, is the
 /// window's to ask: Open…, a link for its browser, the listener, sharing,
-/// and bookmarks. A paired device's ask of one of these is dropped.
+/// seed worlds and bookmarks. A paired device's ask of one of these is dropped.
 pub fn window_only(message: &FromPage) -> bool {
     matches!(
         message,
@@ -403,6 +418,10 @@ pub fn window_only(message: &FromPage) -> bool {
             | FromPage::ShareJoin { .. }
             | FromPage::ShareReplay { .. }
             | FromPage::ShareExport { .. }
+            | FromPage::SeedNumber
+            | FromPage::SeedOpen { .. }
+            | FromPage::SeedSet { .. }
+            | FromPage::SeedWalk { .. }
             | FromPage::HistoryBookmark { .. }
     )
 }
@@ -496,6 +515,10 @@ enum ToPage<'a> {
     /// window's page alone.
     #[serde(rename = "share")]
     Share { view: &'a ShareView },
+    /// The seed world that stands and those made before it: the window's
+    /// page alone.
+    #[serde(rename = "seed")]
+    Seed { view: &'a SeedPanelView },
 }
 
 fn base64_bytes<S: serde::Serializer>(bytes: &&[u8], serializer: S) -> Result<S::Ok, S::Error> {
@@ -552,6 +575,7 @@ struct Asks<'w> {
     timeline: Option<ResMut<'w, Messages<TimelineAsk>>>,
     scene: Option<ResMut<'w, Messages<SceneAsk>>>,
     share: Option<ResMut<'w, Messages<ShareAsk>>>,
+    seed: Option<ResMut<'w, Messages<SeedAsk>>>,
 }
 
 fn ask<T: Message>(messages: &mut Option<ResMut<Messages<T>>>, message: T) {
@@ -778,6 +802,10 @@ fn read_page(
             FromPage::ShareJoin { addr, pin } => ask(&mut asks.share, ShareAsk::Join { addr, pin }),
             FromPage::ShareReplay { dir } => ask(&mut asks.share, ShareAsk::Replay(dir)),
             FromPage::ShareExport { dir } => ask(&mut asks.share, ShareAsk::Export(dir)),
+            FromPage::SeedNumber => ask(&mut asks.seed, SeedAsk::Number),
+            FromPage::SeedOpen { code } => ask(&mut asks.seed, SeedAsk::Open(code)),
+            FromPage::SeedSet { name, value } => ask(&mut asks.seed, SeedAsk::Set { name, value }),
+            FromPage::SeedWalk { on } => ask(&mut asks.seed, SeedAsk::Walk(on)),
         }
     }
 }
@@ -793,6 +821,19 @@ fn push_share(page: Option<NonSendMut<Page>>, share: Option<Res<Share>>) {
     }
     page.sent.share_rev = Some(rev);
     page.send_window(&ToPage::Share { view: share.view() });
+}
+
+/// The Seed panel's view, to the window alone, when it changed.
+fn push_seed(page: Option<NonSendMut<Page>>, seed: Option<Res<SeedPanel>>) {
+    let (Some(mut page), Some(seed)) = (page, seed) else {
+        return;
+    };
+    let rev = seed.rev();
+    if !page.ready || page.host.is_none() || page.sent.seed_rev == Some(rev) {
+        return;
+    }
+    page.sent.seed_rev = Some(rev);
+    page.send_window(&ToPage::Seed { view: seed.view() });
 }
 
 /// Where a step lands, in the order entries were written: `Some(None)` is

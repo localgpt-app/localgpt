@@ -33,7 +33,8 @@ use serde_json::{Map, Value, json};
 mod seed;
 
 pub use seed::{
-    SEED_WORLD, SeedAsk, SeedWork, new_number, seed_ask, seed_code, seed_recipe, seed_run,
+    SEED_WORLD, SeedAsk, SeedWork, new_number, seed_ask, seed_code, seed_package, seed_recipe,
+    seed_run,
 };
 
 /// The largest whole number every JSON reader keeps exactly.

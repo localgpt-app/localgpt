@@ -15,6 +15,7 @@ cargo run -p localgpt-app                             # reopens what was opened 
 cargo run -p localgpt-app -- --doc notes.md            # a document as a world
 cargo run -p localgpt-app -- --song track.mp3         # a song as a world that performs it
 cargo run -p localgpt-app -- --world scene-1.world    # a package, opened live
+cargo run -p localgpt-app -- --seed 14                # a place to walk in, from a number
 cargo run -p localgpt-app -- --replay castle          # a session played back as a time-lapse
 cargo run -p localgpt-app -- --join 192.168.1.5       # someone's shared session, as a guest
 cargo run -p localgpt-app -- gen mcp-server --headless # Gen's MCP / CLI mode (`localgpt gen …` forwards here)
@@ -45,6 +46,8 @@ A song opens as the world Verse builds for it. The on-device analysis — tempo,
 ### A package {#package}
 
 A folder holding a `.world`'s `manifest.json` opens as a **live canvas**: the window holds the world's authority and serves the folder's local API, and no agent runs in the window. Agents — Claude Code, Codex, `localgpt world`, a script — change the world through batches of ops, each committed whole or refused with a reason; you edit by hand with handles in the viewport. The history panel draws the log as a graph, newest at the top and one lane per branch, with **main**'s head marked; a click on an entry shows the world as it was then, and the transport under the graph steps through the entries in the order they were written, or plays them. Moving through history writes nothing. Each entry says how many entities the world holds there, and how that moved from the version before; the canvas counts them when it opens, quickly for a history that seldom branches, and for up to a few seconds for one with thousands of forks over a large world. A right-click on an entry bookmarks it — **Bookmark this version…**, a name that stays on that version while main moves — or renames or removes a bookmark on it; a refused name stays in the field with the reason under it. The name is written to the package's `package.json`, never its log, and shows as a badge on its entry. A paired phone or tablet's history shows neither the counts nor the bookmarks, and has no control for them. A previs package's shots are on the [timeline](#timeline), where they are trimmed and moved like clips. This is the mode previs boards open in; the whole of it is on the [Live canvas](/docs/gen/live-canvas/) page, and its editing keys are under [Keys](#keys).
+
+A package can be a place to walk in, made from a number, a share code or an idea: **Seed** in the bar makes one, and the [Seed worlds](/docs/gen/seed-worlds/) page has the whole of it.
 
 ## The timeline {#timeline}
 
@@ -120,6 +123,7 @@ Under it, **Join a session** takes an address, or finds the sessions on this net
 | World | **Wheel** | Fly faster or slower |
 | World | **Click**, **Shift-click**, **⌘-click** | Select a thing; with Shift or ⌘, add it to the selection or take it out |
 | World | **Esc** | Clear the selection |
+| Live canvas | **Tab** | In a seed world: walk on the ground, or fly. On foot, W A S D walks, Shift runs and Space jumps |
 | Live canvas | **Enter**, **Esc** | Accept or reject an agent's proposal, with review on (LOCALGPT_REVIEW=1) |
 | Live canvas | **1–9** | Look through a shot by its number; Esc hands the free camera back |
 | Live canvas | **Drag** | Move what is dragged along the ground; with ⌥ held, up and down |

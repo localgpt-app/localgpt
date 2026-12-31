@@ -4,11 +4,13 @@
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
+use std::path::Path;
 
 use localgpt_seed::{Recipe, World, answer, build, decode, encode, from_number, made};
 use serde_json::{Map, Value, json};
 
 use super::{Generator, Inputs, Made, Run};
+use crate::headless::{self, Command};
 
 pub struct SeedWorld;
 
@@ -104,12 +106,19 @@ pub fn seed_recipe(run: &Run) -> Option<(u32, Recipe)> {
         .flatten()
 }
 
+/// Whether a recipe is the number's own, so that a code needs to hold no
+/// more than the number: its program written in full or squeezed.
+fn is_own(number: u32, recipe: &Recipe) -> bool {
+    let own = from_number(number);
+    own == *recipe || own.accept().is_ok_and(|own| own == *recipe)
+}
+
 /// The code that rebuilds a seed world anywhere, as it was generated: what
 /// a hand changed since is in the package, not in the code.
 pub fn seed_code(run: &Run) -> Option<String> {
     let (number, recipe) = seed_recipe(run)?;
     let print = build(number, &recipe).print;
-    let own = from_number(number) == recipe;
+    let own = is_own(number, &recipe);
     Some(encode(number, (!own).then_some(&recipe), &print))
 }
 
@@ -125,7 +134,7 @@ pub fn new_number() -> u32 {
 
 /// What someone asks of a seed world. Nothing given is the standing world
 /// again.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeedAsk {
     /// A seed file's text (settings, `---`, program), a share code, or a
     /// number.
@@ -219,7 +228,7 @@ pub fn seed_ask(standing: Option<&Run>, ask: &SeedAsk) -> Result<SeedWork, Strin
             .push("this code's world came out differently here than where it was made".to_string());
     }
     let recipe = recipe.accept().map_err(|oops| oops.to_string())?;
-    let own = from_number(number) == recipe;
+    let own = is_own(number, &recipe);
     Ok(SeedWork {
         run: seed_run(number, &recipe, ask.fresh),
         name: recipe.name.clone(),
@@ -228,6 +237,30 @@ pub fn seed_ask(standing: Option<&Run>, ask: &SeedAsk) -> Result<SeedWork, Strin
         line: line_of(&world),
         notes,
     })
+}
+
+/// A new package at `dir`, holding the seed world asked for: for a program
+/// that opens it next. The folder must not be there yet.
+pub fn seed_package(
+    dir: &Path,
+    ask: &SeedAsk,
+    author: &str,
+    message: &str,
+) -> Result<SeedWork, String> {
+    // Worked out first: a program with a mistake in it leaves no folder.
+    let work = seed_ask(None, ask)?;
+    if dir.exists() {
+        return Err(format!("{} is there already", dir.display()));
+    }
+    let run = |command| headless::run(dir, command).map_err(|e| e.to_string());
+    run(Command::Init { git: false })?;
+    run(Command::Submit {
+        batch: json!({ "run": work.run, "message": message }),
+        author: author.to_string(),
+        message: None,
+        at: None,
+    })?;
+    Ok(work)
 }
 
 /// A world in a line: `Mill village, number 7: 42 shapes (3 house, well), 120
@@ -261,4 +294,33 @@ fn line_of(w: &World) -> String {
         w.plants.len(),
         w.lamps.len()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_alone_is_a_short_code_that_opens_as_the_same_world() {
+        let ask = |what: &str| SeedAsk {
+            what: Some(what.to_string()),
+            ..Default::default()
+        };
+        for number in ["14", "2", "19"] {
+            let made = seed_ask(None, &ask(number)).unwrap();
+            assert!(made.code.len() < 32, "{}", made.code);
+            let opened = seed_ask(None, &ask(&made.code)).unwrap();
+            assert_eq!(opened.run, made.run);
+            assert_eq!(opened.code, made.code);
+            assert!(opened.notes.is_empty(), "{:?}", opened.notes);
+        }
+        // One thing changed, and the code carries the recipe.
+        let set = SeedAsk {
+            set: vec![("relief".into(), "9".into())],
+            ..ask("14")
+        };
+        let made = seed_ask(None, &set).unwrap();
+        assert!(made.code.len() > 200);
+        assert_eq!(seed_ask(None, &ask(&made.code)).unwrap().run, made.run);
+    }
 }

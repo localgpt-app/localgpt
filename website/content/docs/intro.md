@@ -15,6 +15,7 @@ The desktop app is native Rust: eframe and egui draw the panels, and Bevy render
 | I want to… | Start here |
 |---|---|
 | Open a document, song or world | [The desktop app](/docs/app/) |
+| Walk in a place made from a number or an idea | `localgpt-app --seed`, then [seed worlds](/docs/gen/seed-worlds/) |
 | Turn a screenplay into a previs board | [localgpt.md](https://localgpt.md), then [the previs workflow](/docs/gen/previs/) |
 | Build a world with my coding agent | [Quick start](/docs/quick-start/) and [MCP server](/docs/gen/mcp-server/) |
 | Edit a `.world` from a script or CI | [`localgpt world`](/docs/cli-commands/) |

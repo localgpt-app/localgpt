@@ -67,6 +67,8 @@ cargo run -- world init demo.world  # also submit, undo, redo, log, tips, show, 
                                     # lint, find, link; screenshot, selection, goto and proposals
                                     # need an open app
 cargo run -- world mcp              # a stdio MCP server over an app's open canvas
+cargo run -- world seed guide       # a place to walk in from an idea, a code or a number: guide, check,
+                                    # make, number, set, code, file, list
 cargo run -- previs script.fdx --out previs/   # a screenplay → per-scene .world packages, shot list and board
 cargo run --features audio -- audio list   # the optional audio models; also install, remove, mcp,
                                     # and stems, notes, tags and match on a file
@@ -91,6 +93,7 @@ cargo run -p localgpt-app -- --doc notes.md         # a document; the world rebu
 cargo run -p localgpt-app -- --song track.mp3      # a song as a world that performs it
 cargo run -p localgpt-app -- --world harbour.world # a package as a live canvas: agents edit through
                                                    # its API, the history panel draws the branches
+cargo run -p localgpt-app -- --seed 14             # a place to walk in, from a number, a code or a seed file
 cargo run -p localgpt-app -- --replay castle       # a session played back (--replay-speed); the bar's
 cargo run -p localgpt-app -- --join 192.168.1.5    # Share opens these, and someone's session, in a
                                                    # window of their own (src/share.rs)
@@ -129,7 +132,7 @@ formula`), and the tap fetches it.
 
 ### Workspace
 
-Sixteen crates and `xtask`. Document and Verse are members, not separate
+Seventeen crates and `xtask`. Document and Verse are members, not separate
 repositories, so the world format cannot drift between apps.
 
 ```
@@ -138,6 +141,7 @@ crates/
 ├── gen/          # localgpt-gen — the world builder: Bevy window, 88 tools over MCP (stdio, HTTP, the relay), live canvas, sessions
 ├── app/          # localgpt-app — the one desktop app: Gen's world, documents and songs as modes; its interface is the egui shell in src/shell, and the page in ui/ is a paired phone's
 ├── doc/          # localgpt-doc — a Markdown file as a walkable world (pure lib + Bevy bin)
+├── seed/         # localgpt-seed — a number, settings and a small program → a whole place, the same on every machine (lib: no Bevy, no I/O)
 ├── verse/        # localgpt-verse — a 3D world for every song (lib + Bevy bin)
 ├── previs/       # localgpt-previs — a screenplay (Fountain, Final Draft .fdx, PDF or Markdown pages) → per-scene .world packages and a board, deterministic (lib)
 ├── previs-web/   # localgpt-previs-web — previs's draft as WASM for the localgpt.md page

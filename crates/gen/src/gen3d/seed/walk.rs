@@ -10,7 +10,7 @@ use crate::gen3d::plugin::FlyCam;
 /// Whether the camera walks, where there is a seed world to walk in.
 #[derive(Resource, Debug)]
 pub struct Walking {
-    pub on: bool,
+    on: bool,
     /// Where walking last left the eyes: a camera found elsewhere was moved
     /// by something else.
     left_at: Option<Vec3>,
@@ -22,6 +22,18 @@ impl Default for Walking {
             on: true,
             left_at: None,
         }
+    }
+}
+
+impl Walking {
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
+    /// Set down on the ground, or lift off it.
+    pub fn set(&mut self, on: bool) {
+        self.on = on;
+        self.left_at = None;
     }
 }
 
@@ -39,8 +51,8 @@ pub(super) fn toggle(
     mut walking: ResMut<Walking>,
 ) {
     if keys.just_pressed(KeyCode::Tab) && seed.place.is_some() && player.is_empty() {
-        walking.on = !walking.on;
-        walking.left_at = None;
+        let on = !walking.on;
+        walking.set(on);
     }
 }
 

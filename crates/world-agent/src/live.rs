@@ -474,9 +474,19 @@ impl LiveWorld {
                 )
                 .map_err(Rejected::one)?;
                 if plan.ops.is_empty() {
-                    return Err(Rejected::one(
-                        "nothing would change: this run makes the world that already stands",
-                    ));
+                    if standing.contains(&plan.run) {
+                        return Err(Rejected::one(
+                            "nothing would change: this run makes the world that already stands",
+                        ));
+                    }
+                    // Asked for otherwise, and yet nothing looks different:
+                    // what it would have taken away, a hand had changed. The
+                    // record is the news, and an edit is what carries one,
+                    // so the root is told the name it has.
+                    let root = plan.run.root;
+                    let name = start.get(root).map(|root| root.name.clone());
+                    plan.ops
+                        .push(json!({"ModifyEntity": {"id": root, "patch": {"name": name}}}));
                 }
                 (std::mem::take(&mut plan.ops), Some(plan))
             }
@@ -3330,6 +3340,29 @@ entry it builds on — the branch is the treatment.
   entry, `?tip=head` for main's tip. Add `&vs=<id>` to put two tips' boards
   side by side, changed shots marked — how two treatments get compared.
 
+## A whole place from an idea
+
+Asked for a place rather than a thing ("a night market on stilts over a
+swamp"), write a **seed world**: a page of settings and a small program that
+make the land, the sky, the buildings, the plants, the light and the sound,
+in one entry of the history. It is the same world every time from the same
+text and number, and a person walks in it.
+
+- `localgpt world seed guide` first: every setting and command, with an
+  example. Do not guess them.
+- `localgpt world seed check place.seed` builds it and says what it makes, or
+  which line is wrong.
+- `localgpt world seed make place.seed -m "<the idea>"` commits it; `set
+  houses=12` changes a setting or a number the program names at its top;
+  `number` is a variation; `code` is the share code; `file` gives the seed
+  file of the world that stands, to change and make again.
+
+Making it again replaces what the program made and keeps what was edited
+since, by a person or by you: a moved lamp stays moved. A thing edited that
+the program no longer makes stays too, and the receipt names it. To change
+one thing, edit it with ops; to change the plan, change the seed file. Over
+MCP the tool is `world_seed`.
+
 ## Dialogue shots
 
 Do not work out the line, the side or a lens distance by hand:
@@ -3508,6 +3541,23 @@ mod tests {
     /// The guide's dialogue section says what `shots` does, with its lenses,
     /// and names the tool: an agent reads it there before it reaches for the
     /// arithmetic itself.
+    #[test]
+    fn the_guide_sends_an_idea_for_a_place_to_the_seed_worlds() {
+        let section = AGENTS_GUIDE
+            .split("## A whole place from an idea")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .expect("a section on seed worlds");
+        for said in [
+            "localgpt world seed guide",
+            "localgpt world seed check",
+            "localgpt world seed make",
+            "world_seed",
+        ] {
+            assert!(section.contains(said), "it does not say {said}");
+        }
+    }
+
     #[test]
     fn the_guide_teaches_the_shot_helpers_with_their_numbers() {
         use crate::shots;

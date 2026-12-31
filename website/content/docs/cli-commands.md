@@ -49,6 +49,7 @@ localgpt world find [<dir>] <phrase…> [--camera <entity>]   # which entities "
 localgpt world shots coverage [<dir>] <a> <b> --scene <s> --in <s> --out <s>   # five dialogue shots of two people, as a batch
     [--side <camera>] [--time-s <seconds>] [--at <entry>] [--submit] [--json]
 localgpt world shots reverse [<dir>] <camera> [--partner <entity>] [--at <entry>] [--submit] [--json]   # a shot mirrored across the line
+localgpt world seed <guide|check|make|number|set|code|file|list>   # a whole place from a seed file, a share code or a number, as one change
 localgpt world link [<dir>] [--at <entry>]    # the world as a link that opens in a browser, nothing uploaded
 localgpt world screenshot [<dir>] [--time-s <seconds>] [--camera <entity>]   # a PNG of the open app's view, or of a moment through a camera
 localgpt world selection [<dir>]              # what the person has selected in the open app
@@ -58,8 +59,10 @@ localgpt world bookmark [<dir>] <name> [--at <entry>]   # name a version (the he
     --rename <old> <new> | --remove <name>    #   written to package.json alone, never the log; "main" is the head's and refused
 localgpt world proposals [<dir>]              # with review on, the batches waiting for the person
 localgpt world history [<dir>] [<rev>]        # the git history, when the world is in git
-localgpt world mcp [<dir>]                    # serve the open canvas's tools over stdio (submit, undo, log, tips, show, goto, bookmark, verify, lint, find, shots, link, screenshot, selection)
+localgpt world mcp [<dir>]                    # serve the open canvas's tools over stdio (submit, undo, log, tips, show, goto, bookmark, verify, lint, find, shots, seed, link, screenshot, selection)
 ```
+
+`localgpt world seed` makes a [seed world](/docs/gen/seed-worlds/): land, buildings, plants, light and sound from a page of settings, a small program and a number, the same every time. `make`, `number` and `set` take `-m`, `--author`, `--at` and `--json` as `submit` does.
 
 The folder is the first argument when it's given; else `$LOCALGPT_WORLD_DIR`, which the desktop app sets in its terminals; else the folder you're in, or the nearest one above it that is a world. A bookmark's name that is also a world folder needs the world's folder before it: `localgpt world bookmark <dir> <name>`, with `.` as `<dir>` when you are in the world's own folder. A batch is JSON: `[op, …]` or `{"ops": [op, …]}`, inline, a file, or stdin, with the op kinds `SpawnEntity`, `ModifyEntity`, `DeleteEntity`, `SetEnvironment`, `SetCamera`, `ModifyWorld` (the world's scene-wide fields: its song, tours, environment) and `Batch`. Names bind wherever the format marks a reference and commit as ids; a refusal names the op and the reason, on stderr with exit status 1. The folder's `AGENTS.md` describes the same rules for an agent.
 

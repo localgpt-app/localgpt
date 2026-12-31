@@ -33,6 +33,8 @@ struct Tab {
     attach: bool,
     /// Its open or attach has been asked, at the size its view fits.
     asked: bool,
+    /// Text from another panel, to paste once the tab is there.
+    typed: String,
 }
 
 pub struct Terminals {
@@ -91,8 +93,25 @@ impl Terminals {
             ended: false,
             attach: false,
             asked: false,
+            typed: String::new(),
         });
         self.active = Some(id);
+        self.focus = true;
+    }
+
+    /// Paste a text into the tab in front, or into a new one with none
+    /// open. Enter is the person's.
+    pub fn type_in(&mut self, text: &str) {
+        let front = self.active.clone();
+        let live = front.is_some_and(|id| self.tab(&id).is_some_and(|t| !t.ended));
+        if !live {
+            self.open();
+        }
+        if let Some(id) = self.active.clone()
+            && let Some(tab) = self.tab(&id)
+        {
+            tab.typed.push_str(text);
+        }
         self.focus = true;
     }
 
@@ -114,6 +133,7 @@ impl Terminals {
                     ended: false,
                     attach: true,
                     asked: false,
+                    typed: String::new(),
                 });
                 if self.active.is_none() {
                     self.active = Some(listed.id.clone());
@@ -263,6 +283,13 @@ impl Terminals {
                 FromPage::TermAttach { id, cols, rows }
             } else {
                 FromPage::TermOpen { id, cols, rows }
+            });
+        }
+        if !tab.typed.is_empty() {
+            let text = std::mem::take(&mut tab.typed);
+            end.ask(FromPage::TermInput {
+                id: tab.id.clone(),
+                data: tab.screen.pasted(&text),
             });
         }
         let id = ui.scope_id().with(("terminal", &tab.id));

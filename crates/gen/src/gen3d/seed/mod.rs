@@ -27,6 +27,7 @@ use bevy::mesh::PrimitiveTopology;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use localgpt_seed::ears::Ears;
+use localgpt_seed::lang::knobs;
 use localgpt_seed::look::Look;
 use localgpt_seed::made::{self, name};
 use localgpt_seed::recipe::at;
@@ -35,7 +36,9 @@ use localgpt_seed::walk::{Moved, Walker};
 use localgpt_seed::world::World as SeedWorld;
 use localgpt_seed::{Recipe, build};
 use localgpt_world_agent::generate::{Run, seed_code, seed_recipe};
+use localgpt_world_agent::live::message_of;
 use localgpt_world_types as wt;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::audio::AudioEngine;
@@ -89,25 +92,75 @@ pub struct Seed {
     read_at: Option<(Option<String>, usize)>,
     building: Option<(Run, Mutex<Receiver<Place>>)>,
     pub(crate) place: Option<Place>,
+    view: SeedView,
 }
 
 impl Seed {
-    /// What stands, for a panel: its name, its number and its code.
-    pub fn standing(&self) -> Option<Standing> {
-        let place = self.place.as_ref()?;
-        Some(Standing {
+    /// For a panel: what stands here, and every seed world the history has.
+    pub fn view(&self) -> &SeedView {
+        &self.view
+    }
+
+    /// Read again: what a panel shows of what stands.
+    fn show(&mut self, live: &Live) {
+        self.view.here = self.place.as_ref().map(|place| Standing {
             name: place.world.recipe.name.clone(),
             number: place.world.number,
             code: place.code.clone(),
-            kept: place.run.kept.len(),
+            settings: knobs(&place.world.recipe.program),
+            kept: place
+                .run
+                .kept
+                .iter()
+                .filter_map(|id| live.name_of(*id))
+                .collect(),
             notes: place
                 .world
                 .notes
                 .iter()
                 .map(|n| n.oops.to_string())
                 .collect(),
-        })
+        });
     }
+}
+
+/// See [`Seed::view`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct SeedView {
+    pub here: Option<Standing>,
+    /// Another is being built, to be shown in a moment.
+    pub building: bool,
+    /// Oldest first.
+    pub made: Vec<MadeRow>,
+}
+
+/// The seed world that stands where the canvas is.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Standing {
+    pub name: String,
+    pub number: u32,
+    /// The code that rebuilds it anywhere.
+    pub code: String,
+    /// The numbers its program names at the top, to turn.
+    pub settings: Vec<(String, f64)>,
+    /// What a hand had changed and the program no longer makes: it stands
+    /// on, by its name.
+    pub kept: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// A seed world the history holds.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MadeRow {
+    pub entry: String,
+    pub name: String,
+    pub number: u32,
+    pub author: String,
+    /// The idea it was made from, or what was changed.
+    pub message: Option<String>,
+    pub at_ms: u64,
+    /// The one on the canvas.
+    pub here: bool,
 }
 
 /// What the live canvas reports of the person in a seed world.
@@ -125,7 +178,7 @@ impl Here<'_> {
             return Value::Null;
         };
         let me = &place.walker.me;
-        let walking = self.walking.as_ref().is_some_and(|w| w.on);
+        let walking = self.walking.as_ref().is_some_and(|w| w.on());
         let heard: serde_json::Map<String, Value> = self
             .audio
             .iter()
@@ -146,18 +199,6 @@ impl Here<'_> {
             "heard": heard,
         })
     }
-}
-
-/// See [`Seed::standing`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct Standing {
-    pub name: String,
-    pub number: u32,
-    pub code: String,
-    /// How many things a hand had changed stand on, though the plan no
-    /// longer has them.
-    pub kept: usize,
-    pub notes: Vec<String>,
 }
 
 /// A seed world built again, beside the document it made.
@@ -252,13 +293,34 @@ fn lean_of(name: &str) -> f32 {
 
 /// Read what stands where the canvas is, and build it when it is another
 /// place than the one shown.
-fn follow_history(mut seed: ResMut<Seed>, live: Option<Res<Live>>, mut commands: Commands) {
+pub(super) fn follow_history(
+    mut seed: ResMut<Seed>,
+    live: Option<Res<Live>>,
+    mut commands: Commands,
+) {
     let Some(live) = live else { return };
     let seed = &mut *seed;
     let at = live.entry_on_screen();
     if seed.read_at.as_ref() != Some(&at) {
         let run = live.seed_run();
+        seed.view.made = live
+            .seed_runs()
+            .into_iter()
+            .filter_map(|(entry, made)| {
+                let (number, recipe) = seed_recipe(&made)?;
+                Some(MadeRow {
+                    entry: entry.id.clone()?,
+                    name: recipe.name,
+                    number,
+                    author: entry.author.name.clone(),
+                    message: message_of(entry),
+                    at_ms: entry.timestamp_ms,
+                    here: run.as_ref() == Some(&made),
+                })
+            })
+            .collect();
         seed.read_at = Some(at);
+        seed.show(&live);
         let shown = seed.place.as_ref().map(|p| &p.run);
         let same =
             |a: &Run, b: &Run| (&a.inputs, &a.prefix, a.root) == (&b.inputs, &b.prefix, b.root);
@@ -300,6 +362,10 @@ fn follow_history(mut seed: ResMut<Seed>, live: Option<Res<Live>>, mut commands:
             undress(seed.place.take(), &mut commands);
             seed.place = built;
         }
+        seed.show(&live);
+    }
+    if seed.view.building != seed.building.is_some() {
+        seed.view.building = seed.building.is_some();
     }
 }
 

@@ -271,6 +271,15 @@ impl Screen {
         )
     }
 
+    /// A text as this tab's program takes a paste.
+    pub fn pasted(&self, text: &str) -> String {
+        if self.term.mode().contains(TermMode::BRACKETED_PASTE) {
+            format!("\x1b[200~{text}\x1b[201~")
+        } else {
+            text.to_string()
+        }
+    }
+
     fn input(
         &mut self,
         ui: &egui::Ui,
@@ -296,11 +305,7 @@ impl Screen {
                     }
                 }
                 egui::Event::Paste(text) => {
-                    if mode.contains(TermMode::BRACKETED_PASTE) {
-                        asks.input.push(format!("\x1b[200~{text}\x1b[201~"));
-                    } else {
-                        asks.input.push(text);
-                    }
+                    asks.input.push(self.pasted(&text));
                 }
                 egui::Event::Copy => {
                     if let Some(text) = self.term.selection_to_string() {
